@@ -26,10 +26,9 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use zbus::{
-    Connection, MatchRule, MessageStream,
+    Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Type as ZType, Variant,
     connection::Builder,
     message::{Builder as MessageBuilder, Message, Type},
-    zvariant::{OwnedObjectPath, OwnedValue, Type as ZType, Value},
 };
 
 use crate::{POLICY_TIMEOUT, RelayError, rewrite_message_with_destination};
@@ -67,7 +66,6 @@ const ALLOWED_INTERFACES: [&str; 8] = [
 const ERROR_ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
 const ERROR_IS_LOCKED: &str = "org.freedesktop.Secret.Error.IsLocked";
 const ERROR_NO_SUCH_OBJECT: &str = "org.freedesktop.Secret.Error.NoSuchObject";
-const ERROR_UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const RESOLVE_PACKAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -185,13 +183,13 @@ struct PropertiesGetAllArgs {
 struct PropertiesSetArgs {
     interface: String,
     property: String,
-    value: OwnedValue,
+    value: OwnedVariant,
 }
 
 #[derive(Debug, Serialize, Deserialize, ZType)]
 struct PropertiesChangedArgs {
     interface: String,
-    changed: HashMap<String, OwnedValue>,
+    changed: HashMap<String, OwnedVariant>,
     invalidated: Vec<String>,
 }
 
@@ -228,7 +226,7 @@ struct GetSecretsArgs {
 
 #[derive(Debug, Serialize, Deserialize, ZType)]
 struct CreateItemArgs {
-    properties: HashMap<String, OwnedValue>,
+    properties: HashMap<String, OwnedVariant>,
     secret: RawSecret,
     replace: bool,
 }
@@ -281,20 +279,20 @@ impl SecretsMediator {
             return Ok(Self { active: None });
         }
 
-        let side_channel = Builder::address(upstream_address.as_str())?.build().await?;
+        let side_channel = Builder::address(upstream_address.as_str()).build().await?;
 
-        let watch_stream = Builder::address(upstream_address.as_str())?
+        let watch_stream = Builder::address(upstream_address.as_str())
             .build_message_stream()
             .await?;
         let watch_conn = Connection::from(&watch_stream);
 
         let match_rule = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(DBUS_SERVICE)?
-            .interface(DBUS_SERVICE)?
-            .member("NameOwnerChanged")?
-            .arg(0, SECRETS_WELL_KNOWN_NAME)?
-            .build();
+            .sender(DBUS_SERVICE)
+            .interface(DBUS_SERVICE)
+            .member("NameOwnerChanged")
+            .arg(0, SECRETS_WELL_KNOWN_NAME)
+            .build()?;
 
         watch_conn
             .call_method(
@@ -987,7 +985,7 @@ impl ActiveMediator {
         let normalized_attrs = normalize_attributes(&client_attrs);
         let partition = if let Some(pkg) = self.package.clone() {
             client_attrs.insert(OWNERSHIP_ATTRIBUTE.to_owned(), pkg);
-            let Ok(encoded) = OwnedValue::try_from(Value::from(client_attrs)) else {
+            let Ok(encoded) = OwnedVariant::try_from(Variant::from(client_attrs)) else {
                 return Ok(access_denied("failed to encode CreateItem attributes"));
             };
             args.properties
@@ -1188,7 +1186,7 @@ impl ActiveMediator {
                 if let Some(tag) = existing_tag {
                     proposed_attrs.insert(OWNERSHIP_ATTRIBUTE.to_owned(), tag);
                 }
-                let Ok(encoded) = OwnedValue::try_from(Value::from(proposed_attrs)) else {
+                let Ok(encoded) = OwnedVariant::try_from(Variant::from(proposed_attrs)) else {
                     return Ok(access_denied("failed to encode Item.Attributes update"));
                 };
                 let rewritten = PropertiesSetArgs {
@@ -1369,20 +1367,21 @@ impl ActiveMediator {
             }
 
             PendingReplyKind::CollectionItemsProp { owner } => {
-                let Ok(raw_value) = msg.body().deserialize::<OwnedValue>() else {
+                let Ok(raw_value) = msg.body().deserialize::<OwnedVariant>() else {
                     return Ok(UpstreamAction::Drop);
                 };
                 let Ok(items) = Vec::<OwnedObjectPath>::try_from(raw_value) else {
                     return Ok(UpstreamAction::Drop);
                 };
                 let filtered = self.filter_and_sort_items(&owner, items).await;
-                let value = Value::from(filtered);
+                let value = Variant::from(filtered);
                 let rebuilt = rebuild_reply(msg, reply_serial, &value)?;
                 Ok(UpstreamAction::Forward(rebuilt))
             }
 
             PendingReplyKind::CollectionGetAllProps { owner } => {
-                let Ok(mut props) = msg.body().deserialize::<HashMap<String, OwnedValue>>() else {
+                let Ok(mut props) = msg.body().deserialize::<HashMap<String, OwnedVariant>>()
+                else {
                     return Ok(UpstreamAction::Drop);
                 };
                 if let Some(items_val) = props.remove("Items") {
@@ -1390,7 +1389,7 @@ impl ActiveMediator {
                         return Ok(UpstreamAction::Drop);
                     };
                     let filtered = self.filter_and_sort_items(&owner, items).await;
-                    let Ok(encoded) = OwnedValue::try_from(Value::from(filtered)) else {
+                    let Ok(encoded) = OwnedVariant::try_from(Variant::from(filtered)) else {
                         return Ok(UpstreamAction::Drop);
                     };
                     props.insert("Items".to_owned(), encoded);
@@ -1475,7 +1474,7 @@ impl ActiveMediator {
                             return Ok(UpstreamAction::Drop);
                         };
                         let filtered = self.filter_and_sort_items(owner, items).await;
-                        let Ok(encoded) = OwnedValue::try_from(Value::from(filtered)) else {
+                        let Ok(encoded) = OwnedVariant::try_from(Variant::from(filtered)) else {
                             return Ok(UpstreamAction::Drop);
                         };
                         args.changed.insert("Items".to_owned(), encoded);
@@ -1663,7 +1662,7 @@ impl ActiveMediator {
         item_path: &str,
         interface: &str,
         property: &str,
-    ) -> Result<OwnedValue, LookupError> {
+    ) -> Result<OwnedVariant, LookupError> {
         let args = PropertiesGetArgs {
             interface: interface.to_owned(),
             property: property.to_owned(),
@@ -1715,12 +1714,18 @@ async fn await_side_channel_call(
 ) -> Result<Message, LookupError> {
     match tokio::time::timeout(LOOKUP_TIMEOUT, call).await {
         Ok(Ok(reply)) => Ok(reply),
+        // zbus reports `org.freedesktop.DBus.Error.*` replies as typed errors.
+        Ok(Err(zbus::Error::FDO(error)))
+            if matches!(*error, zbus::fdo::Error::UnknownObject(_)) =>
+        {
+            Err(LookupError::NoSuchObject)
+        }
         Ok(Err(zbus::Error::MethodError(name, detail, _))) => {
             let err_name = name.as_str();
             if err_name == ERROR_IS_LOCKED {
                 return Err(LookupError::IsLocked);
             }
-            if err_name == ERROR_NO_SUCH_OBJECT || err_name == ERROR_UNKNOWN_OBJECT {
+            if err_name == ERROR_NO_SUCH_OBJECT {
                 return Err(LookupError::NoSuchObject);
             }
             Err(LookupError::Other(format!(
@@ -1869,7 +1874,7 @@ fn rebuild_method_call<B: Serialize + ZType>(
     let header = original.header();
     let builder = MessageBuilder::from(header)
         .serial(serial)
-        .destination(destination)?
+        .destination(destination)
         .endian(original.body().data().context().endian());
 
     Ok(builder.build(body)?)
@@ -1904,13 +1909,13 @@ fn rebuild_signal<B: Serialize + ZType>(
         .member()
         .ok_or_else(|| RelayError::Message("upstream signal missing member".into()))?;
 
-    let mut builder = Message::signal(path.clone(), interface.clone(), member.clone())?
+    let mut builder = Message::signal(path.clone(), interface.clone(), member.clone())
         .serial(header.primary().serial_num());
     if let Some(sender) = header.sender() {
-        builder = builder.sender(sender.clone())?;
+        builder = builder.sender(sender.clone());
     }
     if let Some(destination) = header.destination() {
-        builder = builder.destination(destination.clone())?;
+        builder = builder.destination(destination.clone());
     }
 
     Ok(builder.build(body)?)
@@ -1971,10 +1976,7 @@ fn spawn_owner_watcher(
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
-    use zbus::{
-        message::Message,
-        zvariant::{OwnedObjectPath, OwnedValue, Value},
-    };
+    use zbus::{OwnedObjectPath, OwnedVariant, Variant, message::Message};
 
     use super::{
         CollectionTarget, CreateItemArgs, CreateItemReply, GetSecretsArgs, ItemOwnership,
@@ -2090,7 +2092,6 @@ mod tests {
             .expect("valid prompt path");
 
         let search_msg = Message::method_call("/org/freedesktop/secrets", "Dummy")
-            .expect("builder")
             .build(&ServiceSearchItemsReply {
                 unlocked: vec![path.clone()],
                 locked: Vec::new(),
@@ -2102,7 +2103,6 @@ mod tests {
         );
 
         let unlock_msg = Message::method_call("/org/freedesktop/secrets", "Dummy")
-            .expect("builder")
             .build(&UnlockReply {
                 unlocked: vec![path.clone()],
                 prompt: prompt.clone(),
@@ -2112,11 +2112,10 @@ mod tests {
 
         let create_msg =
             Message::method_call("/org/freedesktop/secrets/collection/c", "CreateItem")
-                .expect("builder")
                 .build(&CreateItemArgs {
                     properties: HashMap::from([(
                         "org.freedesktop.Secret.Item.Label".to_owned(),
-                        OwnedValue::try_from(Value::from("Token")).expect("label"),
+                        OwnedVariant::try_from(Variant::from("Token")).expect("label"),
                     )]),
                     secret: RawSecret {
                         session: session.clone(),
@@ -2133,7 +2132,6 @@ mod tests {
         );
 
         let create_reply = Message::method_call("/org/freedesktop/secrets", "Dummy")
-            .expect("builder")
             .build(&CreateItemReply {
                 item: path.clone(),
                 prompt,
@@ -2152,12 +2150,10 @@ mod tests {
         };
         let tuple_set_secret =
             Message::method_call("/org/freedesktop/secrets/collection/c/1", "SetSecret")
-                .expect("builder")
                 .build(&(&raw_secret,))
                 .expect("build tuple SetSecret");
         let struct_set_secret =
             Message::method_call("/org/freedesktop/secrets/collection/c/1", "SetSecret")
-                .expect("builder")
                 .build(&SetSecretArgs {
                     secret: RawSecret {
                         session: session.clone(),
@@ -2191,7 +2187,6 @@ mod tests {
         assert_eq!(decoded_raw.value, vec![6, 7]);
 
         let get_secrets_msg = Message::method_call("/org/freedesktop/secrets", "GetSecrets")
-            .expect("builder")
             .build(&GetSecretsArgs {
                 items: vec![path],
                 session,

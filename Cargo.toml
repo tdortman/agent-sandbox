@@ -96,9 +96,9 @@ default-features = false
 features = ["static_secrets", "zeroize"]
 
 [workspace.dependencies.zbus]
-version = "5.18"
+version = "6.5.0"
 default-features = false
-features = ["bus-impl", "p2p", "tokio"]
+features = ["bus-impl", "p2p", "tokio", "tracing"]
 
 [workspace.lints.clippy]
 # ──────────────────────────────────────────────────────────────────────────────
@@ -189,8 +189,6 @@ rama-http-core = { path = "vendor/rama-http-core-0.4.0" }
 quinn = { path = "vendor/quinn-0.11.12" }
 quinn-proto = { path = "vendor/quinn-proto-0.11.19" }
 rustls = { path = "vendor/rustls-0.23.46" }
-rustix = { path = "vendor/rustix-1.1.6" }
-zbus = { path = "vendor/zbus-5.19.0" }
 
 [patch."https://github.com/hyperium/h3.git"]
 h3 = { path = "vendor/h3" }

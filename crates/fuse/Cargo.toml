@@ -17,7 +17,8 @@ agent-sandbox-core.workspace = true
 agent-sandbox-sysutil.workspace = true
 
 clap.workspace = true
-rustix = { workspace = true, features = ["fs", "mount", "net", "process", "stdio", "thread"] }
+nix = { workspace = true, features = ["socket"] }
+rustix = { workspace = true, features = ["fs", "mount", "process", "stdio", "thread"] }
 serde_json.workspace = true
 thiserror.workspace = true
 

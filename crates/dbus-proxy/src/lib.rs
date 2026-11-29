@@ -27,10 +27,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
 use url::{Host, Url};
 use zbus::{
-    Connection, Guid, MatchRule, MessageStream,
+    Connection, Fd, Guid, MatchRule, MessageStream, OwnedVariant,
     connection::Builder,
     message::{Builder as MessageBuilder, Message, Type},
-    zvariant::{Fd, OwnedValue},
 };
 
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -222,9 +221,9 @@ impl AcceptedClient {
         self.config.context.pid = Some(pid);
         self.config.context.uid = Some(credentials.uid);
 
-        let client_stream = Builder::unix_stream(self.socket)
+        let client_stream = Builder::unix_stream(self.socket.into_std()?)
             .p2p()
-            .server(Guid::generate())?
+            .server(Guid::generate())
             .build_message_stream()
             .await?;
 
@@ -237,7 +236,7 @@ impl AcceptedClient {
 
 impl AuthenticatedClient {
     async fn connect_upstream(self) -> Result<ReadyRelay, RelayError> {
-        let upstream_stream = Builder::address(self.config.upstream_address.as_str())?
+        let upstream_stream = Builder::address(self.config.upstream_address.as_str())
             .build_message_stream()
             .await?;
 
@@ -313,7 +312,7 @@ async fn relay_loop(
                 let Some(client_message) = client_message else { return Ok(()); };
                 let client_message = client_message?;
                 if is_hello(&client_message) {
-                    let reply = Message::method_return(&client_message.header())?
+                    let reply = Message::method_return(&client_message.header())
                         .build(&(upstream_name.as_str(),))?;
                     client_connection.send(&reply).await?;
                     hello_complete = true;
@@ -440,11 +439,11 @@ async fn policy_check(
 }
 
 /// Body of `org.freedesktop.portal.OpenURI.OpenURI`.
-#[derive(Debug, Serialize, Deserialize, zbus::zvariant::Type)]
+#[derive(Debug, Serialize, Deserialize, zbus::Type)]
 struct OpenUriCall {
     parent_window: String,
     uri: String,
-    options: HashMap<String, OwnedValue>,
+    options: HashMap<String, OwnedVariant>,
 }
 
 /// Open a clicked OAuth link through the session relay of the sandbox
@@ -464,7 +463,7 @@ pub async fn open_terminal_oauth(foreground: u32, uri: String) -> Result<bool, R
     let Some(stream) = terminal_relay(foreground).await? else {
         return Ok(false);
     };
-    let connection = Builder::unix_stream(stream).build().await?;
+    let connection = Builder::unix_stream(stream.into_std()?).build().await?;
     connection
         .call_method(
             Some(PORTAL_DESTINATION),
@@ -651,7 +650,7 @@ async fn send_dbus_error(
     error_name: &str,
     detail: &str,
 ) -> Result<(), zbus::Error> {
-    let reply = Message::error(&message.header(), error_name)?.build(&(detail,))?;
+    let reply = Message::error(&message.header(), error_name).build(&(detail,))?;
 
     connection.send(&reply).await
 }
@@ -671,8 +670,9 @@ fn is_match_rule_control(message: &Message) -> bool {
 
 /// Accept signal subscriptions narrowed to a sender or interface.
 ///
-/// zbus's parser rejects keys it does not know, including `eavesdrop`, so an
-/// accepted rule cannot observe messages addressed to other connections.
+/// zbus's parser rejects keys it does not know, and `eavesdrop` is refused
+/// here, so an accepted rule cannot observe messages addressed to other
+/// connections.
 fn is_scoped_signal_match(message: &Message) -> bool {
     let body = message.body();
     let Ok(rule) = body.deserialize::<&str>() else {
@@ -681,6 +681,7 @@ fn is_scoped_signal_match(message: &Message) -> bool {
 
     MatchRule::try_from(rule).is_ok_and(|rule| {
         rule.msg_type() == Some(Type::Signal)
+            && !rule.eavesdrop()
             && (rule.sender().is_some() || rule.interface().is_some())
     })
 }
@@ -736,7 +737,7 @@ fn rewrite_message_inner(
         .iter()
         .map(Fd::try_to_owned)
         .map(|fd| fd.map(Into::into))
-        .collect::<Result<Vec<zbus::zvariant::OwnedFd>, _>>()
+        .collect::<Result<Vec<zbus::OwnedFd>, _>>()
         .map_err(|error| RelayError::Message(format!("duplicating D-Bus fd: {error}")))?;
 
     let mut builder = MessageBuilder::from(message.header())
@@ -745,7 +746,7 @@ fn rewrite_message_inner(
         .endian(body.data().context().endian());
 
     if let Some(destination) = destination {
-        builder = builder.destination(destination)?;
+        builder = builder.destination(destination);
     }
 
     Ok(build_raw_body(
@@ -760,8 +761,8 @@ fn rewrite_message_inner(
 fn build_raw_body(
     builder: MessageBuilder<'_>,
     body: &[u8],
-    signature: &zbus::zvariant::Signature,
-    fds: Vec<zbus::zvariant::OwnedFd>,
+    signature: &zbus::Signature,
+    fds: Vec<zbus::OwnedFd>,
 ) -> Result<Message, zbus::Error> {
     // SAFETY: the bytes and signature originate from a validated zbus
     // message, and cloned FDs preserve the indices referenced by the body.
@@ -782,10 +783,7 @@ mod tests {
 
     use serde::{Deserialize, Serialize};
     use tokio::net::UnixListener;
-    use zbus::{
-        message::Message,
-        zvariant::{Endian, ObjectPath, Type},
-    };
+    use zbus::{ObjectPath, Type, message::Message, wire::Endian};
 
     use super::{
         AcceptedClient, DbusBus, OpenUriCall, RelayConfig, is_forbidden_bus_control,
@@ -794,11 +792,8 @@ mod tests {
 
     fn open_uri(uri: &str) -> Message {
         Message::method_call("/org/freedesktop/portal/desktop", "OpenURI")
-            .expect("builder")
             .destination("org.freedesktop.portal.Desktop")
-            .expect("destination")
             .interface("org.freedesktop.portal.OpenURI")
-            .expect("interface")
             .build(&OpenUriCall {
                 parent_window: String::new(),
                 uri: uri.to_owned(),
@@ -885,11 +880,8 @@ mod tests {
             "/org/freedesktop/secrets/collection/kdewallet/9",
             "GetSecret",
         )
-        .expect("builder")
         .destination("org.freedesktop.secrets")
-        .expect("destination")
         .interface("org.freedesktop.Secret.Item")
-        .expect("interface")
         .serial(NonZeroU32::new(7).expect("non-zero"))
         .endian(Endian::Little)
         .build(&(session.clone(),))
@@ -899,7 +891,6 @@ mod tests {
         assert_eq!(token.len(), 40);
 
         let reply = Message::method_return(&call.header())
-            .expect("builder")
             .build(&GetSecretReply {
                 session: session.clone(),
                 parameters: Vec::new(),
@@ -927,11 +918,8 @@ mod tests {
     #[test]
     fn target_extracts_header_fields_and_signature() {
         let message = Message::method_call("/org/example/Object", "Ping")
-            .expect("builder")
             .destination("org.example.Service")
-            .expect("destination")
             .interface("org.example.Interface")
-            .expect("interface")
             .serial(NonZeroU32::new(7).expect("non-zero"))
             .endian(Endian::Little)
             .build(&("hello",))
@@ -949,11 +937,8 @@ mod tests {
     #[test]
     fn bus_control_methods_are_denied_before_policy() {
         let message = Message::method_call("/org/freedesktop/DBus", "RequestName")
-            .expect("builder")
             .destination("org.freedesktop.DBus")
-            .expect("destination")
             .interface("org.freedesktop.DBus")
-            .expect("interface")
             .build(&("org.example.Agent", 0_u32))
             .expect("message");
 
@@ -964,11 +949,8 @@ mod tests {
     fn add_match_requires_scoped_signal_rule_without_eavesdrop() {
         let add_match = |rule: &str| {
             Message::method_call("/org/freedesktop/DBus", "AddMatch")
-                .expect("builder")
                 .destination("org.freedesktop.DBus")
-                .expect("destination")
                 .interface("org.freedesktop.DBus")
-                .expect("interface")
                 .build(&(rule,))
                 .expect("message")
         };

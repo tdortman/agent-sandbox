@@ -20,11 +20,8 @@ fn relay_config_new_preserves_socket_endpoints_and_defaults() {
 #[test]
 fn target_from_message_extracts_method_call_identity() {
     let message = Message::method_call("/org/example/Object", "Ping")
-        .expect("message builder")
         .destination("org.example.Service")
-        .expect("destination")
         .interface("org.example.Interface")
-        .expect("interface")
         .build(&())
         .expect("message build");
 

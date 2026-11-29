@@ -32,10 +32,9 @@ use tokio::{
     task::JoinHandle,
 };
 use zbus::{
-    Connection, MatchRule, MessageStream,
+    Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Type as ZType, Variant,
     connection::Builder,
     message::{Message, Type},
-    zvariant::{OwnedObjectPath, OwnedValue, Type as ZType, Value},
 };
 
 use crate::{RelayConfig, run_for_test};
@@ -58,19 +57,19 @@ const PROMPT_CREATE: &str = "/org/freedesktop/secrets/prompt/p_create";
 const PROMPT_DELETE: &str = "/org/freedesktop/secrets/prompt/p_delete";
 const PROMPT_UNTRACKED: &str = "/org/freedesktop/secrets/prompt/p_other";
 
-fn owned_str(s: &str) -> OwnedValue {
-    OwnedValue::try_from(Value::from(s)).expect("owned string value")
+fn owned_str(s: &str) -> OwnedVariant {
+    OwnedVariant::try_from(Variant::from(s)).expect("owned string value")
 }
 
 #[derive(Debug, Serialize, Deserialize, ZType)]
 struct OpenSessionArgs {
     algorithm: String,
-    input: OwnedValue,
+    input: OwnedVariant,
 }
 
 #[derive(Debug, Serialize, Deserialize, ZType)]
 struct OpenSessionReply {
-    output: OwnedValue,
+    output: OwnedVariant,
     result: OwnedObjectPath,
 }
 
@@ -96,20 +95,20 @@ struct PropertiesGetArgs {
 struct PropertiesSetArgs {
     interface: String,
     property: String,
-    value: OwnedValue,
+    value: OwnedVariant,
 }
 
 #[derive(Debug, Serialize, Deserialize, ZType)]
 struct PropertiesChangedArgs {
     interface: String,
-    changed: HashMap<String, OwnedValue>,
+    changed: HashMap<String, OwnedVariant>,
     invalidated: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ZType)]
 struct PromptCompletedArgs {
     dismissed: bool,
-    result: OwnedValue,
+    result: OwnedVariant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ZType)]
@@ -127,7 +126,7 @@ struct SetSecretArgs {
 
 #[derive(Debug, Serialize, Deserialize, ZType)]
 struct CreateItemArgs {
-    properties: HashMap<String, OwnedValue>,
+    properties: HashMap<String, OwnedVariant>,
     secret: RawSecret,
     replace: bool,
 }
@@ -510,7 +509,6 @@ struct FakeSecretsService {
 impl FakeSecretsService {
     async fn start(bus_address: &str) -> Self {
         let stream = Builder::address(bus_address)
-            .expect("valid bus address")
             .build_message_stream()
             .await
             .expect("connect fake secret service");
@@ -567,7 +565,6 @@ impl FakeSecretsService {
         body: &B,
     ) {
         let sig = Message::signal(path, interface, member)
-            .expect("signal builder")
             .build(body)
             .expect("build signal");
         self.connection.send(&sig).await.expect("send signal");
@@ -598,7 +595,6 @@ async fn send_item_lookup_error(conn: &Connection, header: &zbus::message::Heade
         "org.freedesktop.Secret.Error.NoSuchObject"
     };
     let err = Message::error(header, err_name)
-        .expect("err")
         .build(&("no such item",))
         .expect("build");
     let _ = conn.send(&err).await;
@@ -616,16 +612,12 @@ async fn handle_fake_service_call(
 
     match (iface, member) {
         ("org.freedesktop.DBus.Peer", "Ping") => {
-            let reply = Message::method_return(&header)
-                .expect("reply")
-                .build(&())
-                .expect("build");
+            let reply = Message::method_return(&header).build(&()).expect("build");
             let _ = conn.send(&reply).await;
         }
 
         ("org.freedesktop.DBus.Introspectable", "Introspect") => {
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&("<node/>",))
                 .expect("build");
             let _ = conn.send(&reply).await;
@@ -633,7 +625,6 @@ async fn handle_fake_service_call(
 
         ("org.freedesktop.Secret.Service", "OpenSession") => {
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&OpenSessionReply {
                     output: owned_str(""),
                     result: OwnedObjectPath::try_from(SESSION_PATH).expect("session path"),
@@ -643,10 +634,7 @@ async fn handle_fake_service_call(
         }
 
         ("org.freedesktop.Secret.Session", "Close") => {
-            let reply = Message::method_return(&header)
-                .expect("reply")
-                .build(&())
-                .expect("build");
+            let reply = Message::method_return(&header).build(&()).expect("build");
             let _ = conn.send(&reply).await;
         }
 
@@ -658,7 +646,6 @@ async fn handle_fake_service_call(
                 _ => "/",
             };
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&(OwnedObjectPath::try_from(target).expect("alias target"),))
                 .expect("build");
             let _ = conn.send(&reply).await;
@@ -678,7 +665,6 @@ async fn handle_fake_service_call(
                 .collect();
             drop(guard);
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&ServiceSearchItemsReply {
                     unlocked: matched,
                     locked: Vec::new(),
@@ -702,7 +688,6 @@ async fn handle_fake_service_call(
                 .collect();
             drop(guard);
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&(matched,))
                 .expect("build");
             let _ = conn.send(&reply).await;
@@ -773,7 +758,6 @@ async fn handle_fake_service_call(
             drop(guard);
 
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&CreateItemReply {
                     item: OwnedObjectPath::try_from(item_path.as_str()).expect("item path"),
                     prompt: OwnedObjectPath::try_from(prompt_path).expect("prompt path"),
@@ -787,13 +771,11 @@ async fn handle_fake_service_call(
             if let Some(item) = guard.items.get(path) {
                 if item.locked {
                     let err = Message::error(&header, "org.freedesktop.Secret.Error.IsLocked")
-                        .expect("err")
                         .build(&("item is locked",))
                         .expect("build");
                     let _ = conn.send(&err).await;
                 } else {
                     let reply = Message::method_return(&header)
-                        .expect("reply")
                         .build(&SetSecretArgs {
                             secret: item.secret.clone(),
                         })
@@ -818,7 +800,6 @@ async fn handle_fake_service_call(
             }
             drop(guard);
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&(out,))
                 .expect("build");
             let _ = conn.send(&reply).await;
@@ -830,10 +811,7 @@ async fn handle_fake_service_call(
             if let Some(item) = guard.items.get_mut(path) {
                 item.secret = args.secret;
                 drop(guard);
-                let reply = Message::method_return(&header)
-                    .expect("reply")
-                    .build(&())
-                    .expect("build");
+                let reply = Message::method_return(&header).build(&()).expect("build");
                 let _ = conn.send(&reply).await;
             } else {
                 drop(guard);
@@ -852,7 +830,6 @@ async fn handle_fake_service_call(
                 };
                 drop(guard);
                 let reply = Message::method_return(&header)
-                    .expect("reply")
                     .build(&(OwnedObjectPath::try_from(prompt_path).expect("prompt path"),))
                     .expect("build");
                 let _ = conn.send(&reply).await;
@@ -864,7 +841,6 @@ async fn handle_fake_service_call(
 
         ("org.freedesktop.Secret.Service", "Unlock") => {
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&UnlockReply {
                     unlocked: Vec::new(),
                     prompt: OwnedObjectPath::try_from(PROMPT_TRACKED).expect("prompt path"),
@@ -874,18 +850,14 @@ async fn handle_fake_service_call(
         }
 
         ("org.freedesktop.Secret.Prompt", "Prompt") => {
-            let reply = Message::method_return(&header)
-                .expect("reply")
-                .build(&())
-                .expect("build");
+            let reply = Message::method_return(&header).build(&()).expect("build");
             let _ = conn.send(&reply).await;
 
             // Emit Prompt.Completed on the prompted object path.
             let sig = Message::signal(path, "org.freedesktop.Secret.Prompt", "Completed")
-                .expect("signal")
                 .build(&PromptCompletedArgs {
                     dismissed: false,
-                    result: OwnedValue::try_from(Value::from(vec![
+                    result: OwnedVariant::try_from(Variant::from(vec![
                         OwnedObjectPath::try_from(COLL_PATH).expect("coll"),
                     ]))
                     .expect("owned object path array"),
@@ -895,10 +867,7 @@ async fn handle_fake_service_call(
         }
 
         ("org.freedesktop.Secret.Prompt", "Dismiss") => {
-            let reply = Message::method_return(&header)
-                .expect("reply")
-                .build(&())
-                .expect("build");
+            let reply = Message::method_return(&header).build(&()).expect("build");
             let _ = conn.send(&reply).await;
         }
 
@@ -908,20 +877,14 @@ async fn handle_fake_service_call(
                 ("org.freedesktop.Secret.Collection", "Items") => {
                     let seg = collection_segment_from_path(path).unwrap_or("kdewallet");
                     let items = state.lock().await.collection_items(seg);
-                    let val = Value::from(items);
-                    let reply = Message::method_return(&header)
-                        .expect("reply")
-                        .build(&val)
-                        .expect("build");
+                    let val = Variant::from(items);
+                    let reply = Message::method_return(&header).build(&val).expect("build");
                     let _ = conn.send(&reply).await;
                 }
                 ("org.freedesktop.Secret.Collection", "Label") => {
                     let seg = collection_segment_from_path(path).unwrap_or("kdewallet");
-                    let val = Value::from(seg);
-                    let reply = Message::method_return(&header)
-                        .expect("reply")
-                        .build(&val)
-                        .expect("build");
+                    let val = Variant::from(seg);
+                    let reply = Message::method_return(&header).build(&val).expect("build");
                     let _ = conn.send(&reply).await;
                 }
                 ("org.freedesktop.Secret.Item", "Attributes") => {
@@ -930,16 +893,12 @@ async fn handle_fake_service_call(
                         if item.locked {
                             let err =
                                 Message::error(&header, "org.freedesktop.Secret.Error.IsLocked")
-                                    .expect("err")
                                     .build(&("item is locked",))
                                     .expect("build");
                             let _ = conn.send(&err).await;
                         } else {
-                            let val = Value::from(item.attributes.clone());
-                            let reply = Message::method_return(&header)
-                                .expect("reply")
-                                .build(&val)
-                                .expect("build");
+                            let val = Variant::from(item.attributes.clone());
+                            let reply = Message::method_return(&header).build(&val).expect("build");
                             let _ = conn.send(&reply).await;
                         }
                     } else {
@@ -953,16 +912,12 @@ async fn handle_fake_service_call(
                         if item.locked {
                             let err =
                                 Message::error(&header, "org.freedesktop.Secret.Error.IsLocked")
-                                    .expect("err")
                                     .build(&("item is locked",))
                                     .expect("build");
                             let _ = conn.send(&err).await;
                         } else {
-                            let val = Value::from(item.label.as_str());
-                            let reply = Message::method_return(&header)
-                                .expect("reply")
-                                .build(&val)
-                                .expect("build");
+                            let val = Variant::from(item.label.as_str());
+                            let reply = Message::method_return(&header).build(&val).expect("build");
                             let _ = conn.send(&reply).await;
                         }
                     } else {
@@ -972,7 +927,6 @@ async fn handle_fake_service_call(
                 }
                 _ => {
                     let err = Message::error(&header, "org.freedesktop.DBus.Error.InvalidArgs")
-                        .expect("err")
                         .build(&("unknown property",))
                         .expect("build");
                     let _ = conn.send(&err).await;
@@ -982,7 +936,7 @@ async fn handle_fake_service_call(
 
         ("org.freedesktop.DBus.Properties", "GetAll") => {
             let iface_arg: String = msg.body().deserialize().expect("Properties.GetAll args");
-            let mut props: HashMap<String, OwnedValue> = HashMap::new();
+            let mut props: HashMap<String, OwnedVariant> = HashMap::new();
             match iface_arg.as_str() {
                 "org.freedesktop.Secret.Collection" => {
                     let seg = collection_segment_from_path(path).unwrap_or("kdewallet");
@@ -990,7 +944,7 @@ async fn handle_fake_service_call(
                     props.insert("Label".to_owned(), owned_str(seg));
                     props.insert(
                         "Items".to_owned(),
-                        OwnedValue::try_from(Value::from(items)).expect("Items value"),
+                        OwnedVariant::try_from(Variant::from(items)).expect("Items value"),
                     );
                 }
                 "org.freedesktop.Secret.Item" => {
@@ -999,7 +953,7 @@ async fn handle_fake_service_call(
                         props.insert("Label".to_owned(), owned_str(&item.label));
                         props.insert(
                             "Attributes".to_owned(),
-                            OwnedValue::try_from(Value::from(item.attributes.clone()))
+                            OwnedVariant::try_from(Variant::from(item.attributes.clone()))
                                 .expect("Attributes value"),
                         );
                     }
@@ -1007,7 +961,6 @@ async fn handle_fake_service_call(
                 _ => {}
             }
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&props)
                 .expect("build");
             let _ = conn.send(&reply).await;
@@ -1029,10 +982,7 @@ async fn handle_fake_service_call(
                     _ => {}
                 }
                 drop(guard);
-                let reply = Message::method_return(&header)
-                    .expect("reply")
-                    .build(&())
-                    .expect("build");
+                let reply = Message::method_return(&header).build(&()).expect("build");
                 let _ = conn.send(&reply).await;
             } else {
                 drop(guard);
@@ -1044,7 +994,6 @@ async fn handle_fake_service_call(
         // be blocked by the interface allowlist!
         ("org.kde.kwallet.Internal", "MasterSecret") => {
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&("LEAKED-MASTER-SECRET",))
                 .expect("build");
             let _ = conn.send(&reply).await;
@@ -1052,7 +1001,6 @@ async fn handle_fake_service_call(
 
         _ => {
             let reply = Message::method_return(&header)
-                .expect("reply")
                 .build(&("SHOULD-NOT-REACH-SERVICE",))
                 .expect("build");
             let _ = conn.send(&reply).await;
@@ -1102,16 +1050,14 @@ fn assert_dbus_error<T: std::fmt::Debug>(
     expected_name: &str,
     context: &str,
 ) {
-    match result {
-        Err(zbus::Error::MethodError(name, ..)) => {
-            assert_eq!(
-                name.as_str(),
-                expected_name,
-                "expected {expected_name} for {context}, got {name}"
-            );
-        }
+    let name = match result {
+        Err(zbus::Error::MethodError(name, ..)) => name.to_string(),
+        // zbus reports `org.freedesktop.DBus.Error.*` replies as typed errors.
+        Err(zbus::Error::FDO(error)) => zbus::DBusError::name(&*error).to_string(),
         other => panic!("expected {expected_name} for {context}, got {other:?}"),
-    }
+    };
+
+    assert_eq!(name, expected_name, "wrong error for {context}");
 }
 
 fn assert_access_denied<T: std::fmt::Debug>(result: zbus::Result<T>, context: &str) {
@@ -1149,7 +1095,7 @@ fn secret_rule(
     }
 }
 
-fn make_item_properties(label: &str, attrs: &[AttrPair<'_>]) -> HashMap<String, OwnedValue> {
+fn make_item_properties(label: &str, attrs: &[AttrPair<'_>]) -> HashMap<String, OwnedVariant> {
     let map: HashMap<String, String> = attrs
         .iter()
         .map(|pair| (pair.key.to_owned(), pair.value.to_owned()))
@@ -1161,7 +1107,7 @@ fn make_item_properties(label: &str, attrs: &[AttrPair<'_>]) -> HashMap<String, 
         ),
         (
             "org.freedesktop.Secret.Item.Attributes".to_owned(),
-            OwnedValue::try_from(Value::from(map)).expect("encode attrs"),
+            OwnedVariant::try_from(Variant::from(map)).expect("encode attrs"),
         ),
     ])
 }
@@ -1197,7 +1143,6 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
 
     let codex_addr = format!("unix:path={}", codex_relay_sock.display());
     let codex_stream = Builder::address(codex_addr.as_str())
-        .expect("codex relay address")
         .build_message_stream()
         .await
         .expect("connect codex client to relay");
@@ -1207,8 +1152,8 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(owner.as_str())
-        .expect("sender rule")
-        .build();
+        .build()
+        .expect("match rule");
     codex
         .call_method(
             Some("org.freedesktop.DBus"),
@@ -1339,7 +1284,7 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
                 SERVICE_PATH,
                 Some("org.freedesktop.Secret.Service"),
                 "CreateCollection",
-                &(HashMap::<String, OwnedValue>::new(), ""),
+                &(HashMap::<String, OwnedVariant>::new(), ""),
             )
             .await,
         "Service.CreateCollection",
@@ -1524,7 +1469,7 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
     let coll_paths: Vec<String> = coll_search.iter().map(|p| p.as_str().to_owned()).collect();
     assert_eq!(coll_paths, expected_codex_order);
 
-    let items_prop_raw: OwnedValue = codex
+    let items_prop_raw: OwnedVariant = codex
         .call_method(
             Some(SECRETS_NAME),
             COLL_PATH,
@@ -1550,7 +1495,7 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
         expected_codex_order
     );
 
-    let all_props: HashMap<String, OwnedValue> = codex
+    let all_props: HashMap<String, OwnedVariant> = codex
         .call_method(
             Some(SECRETS_NAME),
             COLL_PATH,
@@ -1575,7 +1520,7 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
     );
 
     // Item Properties.Get/GetAll allow own & host, deny other package.
-    let codex_label: OwnedValue = codex
+    let codex_label: OwnedVariant = codex
         .call_method(
             Some(SECRETS_NAME),
             ITEM_CODEX,
@@ -1596,7 +1541,7 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
         "Codex Token"
     );
 
-    let host_props: HashMap<String, OwnedValue> = codex
+    let host_props: HashMap<String, OwnedVariant> = codex
         .call_method(
             Some(SECRETS_NAME),
             ITEM_HOST,
@@ -1799,7 +1744,7 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
                 interface: "org.freedesktop.Secret.Collection".into(),
                 changed: HashMap::from([(
                     "Items".to_owned(),
-                    OwnedValue::try_from(Value::from(vec![
+                    OwnedVariant::try_from(Variant::from(vec![
                         OwnedObjectPath::try_from(ITEM_HOST).expect("host"),
                         OwnedObjectPath::try_from(ITEM_OMP).expect("omp"),
                         OwnedObjectPath::try_from(ITEM_CODEX).expect("codex"),
@@ -1931,7 +1876,6 @@ async fn secret_service_trap_isolates_partitions_pins_owner_and_tracks_prompts()
     .await;
     let unattr_addr = format!("unix:path={}", unattr_relay_sock.display());
     let unattr = Builder::address(unattr_addr.as_str())
-        .expect("unattr relay address")
         .build()
         .await
         .expect("connect unattr client");
@@ -2042,7 +1986,6 @@ async fn gated_create_get_set_delete_and_renumbering_work_with_durable_rules() {
 
     let addr = format!("unix:path={}", relay_sock.display());
     let mut stream = Builder::address(addr.as_str())
-        .expect("relay addr")
         .build_message_stream()
         .await
         .expect("connect client");
@@ -2051,8 +1994,8 @@ async fn gated_create_get_set_delete_and_renumbering_work_with_durable_rules() {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(owner.as_str())
-        .expect("sender rule")
-        .build();
+        .build()
+        .expect("match rule");
     codex
         .call_method(
             Some("org.freedesktop.DBus"),
@@ -2516,7 +2459,6 @@ async fn get_secrets_enforces_all_or_nothing_batch_info_and_cap() {
 
     let addr = format!("unix:path={}", relay_sock.display());
     let codex = Builder::address(addr.as_str())
-        .expect("relay addr")
         .build()
         .await
         .expect("connect");
@@ -2692,7 +2634,6 @@ async fn properties_set_enforces_dual_identity_preserves_tag_and_rejects_reserve
 
     let addr = format!("unix:path={}", relay_sock.display());
     let codex = Builder::address(addr.as_str())
-        .expect("relay addr")
         .build()
         .await
         .expect("connect");
@@ -2734,7 +2675,7 @@ async fn properties_set_enforces_dual_identity_preserves_tag_and_rejects_reserve
                 &PropertiesSetArgs {
                     interface: "org.freedesktop.Secret.Item".into(),
                     property: "Attributes".into(),
-                    value: OwnedValue::try_from(Value::from(HashMap::from([
+                    value: OwnedVariant::try_from(Variant::from(HashMap::from([
                         ("service".to_owned(), "gh:github.com".to_owned()),
                         ("agent-sandbox:custom".to_owned(), "bad".to_owned()),
                     ])))
@@ -2759,7 +2700,7 @@ async fn properties_set_enforces_dual_identity_preserves_tag_and_rejects_reserve
                 &PropertiesSetArgs {
                     interface: "org.freedesktop.Secret.Item".into(),
                     property: "Attributes".into(),
-                    value: OwnedValue::try_from(Value::from(HashMap::from([(
+                    value: OwnedVariant::try_from(Variant::from(HashMap::from([(
                         "service".to_owned(),
                         "other".to_owned(),
                     )])))
@@ -2800,7 +2741,7 @@ async fn properties_set_enforces_dual_identity_preserves_tag_and_rejects_reserve
             &PropertiesSetArgs {
                 interface: "org.freedesktop.Secret.Item".into(),
                 property: "Attributes".into(),
-                value: OwnedValue::try_from(Value::from(HashMap::from([(
+                value: OwnedVariant::try_from(Variant::from(HashMap::from([(
                     "service".to_owned(),
                     "other".to_owned(),
                 )])))
@@ -2895,7 +2836,6 @@ async fn unattributed_create_item_targets_host_and_lookup_errors_propagate_clean
 
     let addr = format!("unix:path={}", relay_sock.display());
     let unattr = Builder::address(addr.as_str())
-        .expect("relay addr")
         .build()
         .await
         .expect("connect");
@@ -3091,7 +3031,6 @@ async fn relay_does_not_forward_name_acquired_signal_before_hello_reply() {
     let addr = format!("unix:path={}", relay_sock.display());
     for attempt in 0..20 {
         let conn = Builder::address(addr.as_str())
-            .expect("relay addr")
             .build()
             .await
             .unwrap_or_else(|err| {
