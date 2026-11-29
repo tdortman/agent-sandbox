@@ -316,13 +316,11 @@ let
   # pending policy check, breaking name resolution for every new hostname.
   #
   # There is no allow fast-path for NFQUEUE-owned traffic. In proxy mode,
-  # NFQUEUE handles the transparently proxied service ports and new UDP
-  # flows; direct TCP destinations are gated by seccomp user notification
-  # and then accepted by the kernel route. A denied packet is repeated with
-  # a reject mark and rejected by the first rules of the chain, so client
-  # calls fail quickly instead of retrying until TCP timeout. Established/
-  # related conntrack entries and DNS traffic to the forwarder bypass
-  # NFQUEUE.
+  # TCP leaves the namespace only through the proxy interception table and
+  # new UDP flows are queued. A denied packet is repeated with a reject
+  # mark and rejected by the first rules of the chain, so client calls fail
+  # quickly instead of retrying until TCP timeout. Established/related
+  # conntrack entries and DNS traffic to the forwarder bypass NFQUEUE.
   nftRules = ''
     table inet agent_sandbox {
       # The transparent proxy runs inside the netns. Its own sockets are
@@ -347,6 +345,11 @@ let
         ip daddr 127.0.0.2 meta l4proto udp queue num ${toString runtime.queueNumber}
         ip6 daddr ${loopbackHandoffIp6} tcp flags & (syn | ack) == syn queue num ${toString runtime.queueNumber}
         ip6 daddr ${loopbackHandoffIp6} meta l4proto udp queue num ${toString runtime.queueNumber}
+        # A TCP packet to the handoff address that is neither a SYN nor part of
+        # a tracked flow was never judged, and the output chain accepts every
+        # DNATed handoff packet. Established flows were accepted above.
+        ip daddr 127.0.0.2 meta l4proto tcp drop
+        ip6 daddr ${loopbackHandoffIp6} meta l4proto tcp drop
       }
 
       chain output {
@@ -387,13 +390,16 @@ let
           # policy; without this its HTTP/3 backend flows would be
           # registered as intercepted proxy flows.
           meta skuid @proxy_uid accept
-          # Direct TCP ports were approved by seccomp user notification;
-          # keep them on the kernel route. New UDP flows are queued for a
-          # transport check (one deduped prompt per host:port), then
-          # established flows pass via the conntrack rule above.
-          ip protocol tcp accept
+          # TCP leaves the namespace only through the proxy. The interception
+          # table gives every non-local SYN the proxy mark, which routes it to
+          # loopback; with that table absent, or only its fail-closed variant
+          # installed, external TCP carries no mark and meets the drop policy.
+          # New UDP flows are queued for a transport check (one deduped
+          # prompt per host:port), then established flows pass via the
+          # conntrack rule above.
+          fib daddr type local meta l4proto tcp accept
+          meta mark ${proxyMark} meta l4proto tcp accept
           ip protocol udp ct state new,untracked queue num ${toString runtime.queueNumber}
-          meta nfproto ipv6 meta l4proto tcp accept
           meta nfproto ipv6 meta l4proto udp ct state new,untracked queue num ${toString runtime.queueNumber}
         ''}
       }
@@ -452,13 +458,7 @@ let
       -c ${./owner}/hint.bpf.c -o "$out"
   '';
   packageEffectiveName =
-    value:
-    if value.name != null then
-      value.name
-    else if value.binary != null then
-      value.binary
-    else
-      lib.baseNameOf (lib.getExe value.package);
+    value: if value.name != null then value.name else lib.baseNameOf (lib.getExe value.package);
   policyEnabled =
     cfg.enable
     || rootCfg.policy.dbus.enable
@@ -575,6 +575,9 @@ let
       }
     '';
   };
+  # Mark the proxy interception table gives intercepted TCP. Must equal
+  # `PROXY_MARK` in crates/nfq/src/flow.rs.
+  proxyMark = "51820";
   proxyPolicyLauncher = pkgs.writeShellApplication {
     name = "agent-sandbox-policy-launch";
     runtimeInputs = [ proxyGroupLookupPkg ];
@@ -851,6 +854,7 @@ in
 
               ExecStopPost = "+${sandboxPkg}/bin/agent-sandbox-policyd --cleanup-cgroup-freeze";
               # Per-sandbox fsmon children outlive a policyd restart; they exit when their sandbox ends.
+              # A restarted policyd does not adopt them, so it does not notice one that dies afterwards.
               KillMode = "process";
               Restart = "on-failure";
               RuntimeDirectory = "agent-sandbox";
@@ -920,7 +924,6 @@ in
         boot = {
           kernel.sysctl = {
             "net.ipv4.conf.all.rp_filter" = 0;
-            "net.ipv4.conf.default.rp_filter" = 0;
             "net.ipv4.ip_forward" = 1;
             "net.ipv6.conf.all.forwarding" = 1;
           };
@@ -1319,7 +1322,7 @@ in
                   "${proxyTproxyRoutePkg}/bin/agent-sandbox-proxy-tproxy-route"
                   "18080"
                   "51820"
-                  "51820"
+                  proxyMark
                   "agent_sandbox_proxy_tproxy"
                   (toString runtime.queueNumber)
                   proxyUser
@@ -1338,7 +1341,7 @@ in
                   "${proxyTproxyRoutePkg}/bin/agent-sandbox-proxy-tproxy-route"
                   "18080"
                   "51820"
-                  "51820"
+                  proxyMark
                   "agent_sandbox_proxy_tproxy"
                   (toString runtime.queueNumber)
                   proxyUser

@@ -1,7 +1,8 @@
 //! Arm helper: runs inside the sandbox before the real agent.
 //!
-//! Connects to policyd, sends `StartFilesystemMonitor { ctx, static_allow }`,
-//! before the command is accepted but not required.
+//! Connects to policyd and sends `StartFilesystemMonitor { ctx }`. The command
+//! is exec'd only once the monitor is active. The monitor's static allows
+//! come from the launcher's registration, never from this process.
 
 use std::{
     ffi::{CStr, CString, OsString},
@@ -10,7 +11,7 @@ use std::{
     process,
 };
 
-use agent_sandbox_core::{FilesystemRule, ProcessIds, expand_home_path, wire_context};
+use agent_sandbox_core::{ProcessIds, wire_context};
 use agent_sandbox_fsmon::start_monitor;
 use clap::Parser as _;
 
@@ -60,23 +61,11 @@ fn main() {
 
     let ctx = wire_context(
         cwd.map(PathBuf::from),
-        home.clone().map(PathBuf::from),
+        home.map(PathBuf::from),
         project_root.map(PathBuf::from),
         ProcessIds::new(process::id(), 0),
         sandbox_session_id,
     );
-
-    // Parse static allow rules from environment (set by Nix wrapper).
-    let mut static_allow: Vec<FilesystemRule> = std::env::var("AGENT_SANDBOX_FS_STATIC_ALLOW")
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-
-    let home_path = home.as_deref().map(Path::new);
-
-    for rule in &mut static_allow {
-        rule.path = expand_home_path(&rule.path, home_path);
-    }
 
     eprintln!("agent-sandbox-fs-arm: starting filesystem monitor...");
 
@@ -87,13 +76,11 @@ fn main() {
         .expect("tokio runtime");
 
     let reply = runtime
-        .block_on(start_monitor(Path::new(&socket_path), ctx, static_allow))
+        .block_on(start_monitor(Path::new(&socket_path), ctx))
         .unwrap_or_else(|e| {
             eprintln!("agent-sandbox-fs-arm: failed to start filesystem monitor: {e}");
             process::exit(1);
         });
-
-    agent_sandbox_sysutil::pre_exec_remove_var("AGENT_SANDBOX_FS_STATIC_ALLOW");
 
     if !reply.active {
         eprintln!(

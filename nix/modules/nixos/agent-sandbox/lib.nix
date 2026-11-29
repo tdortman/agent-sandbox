@@ -6,7 +6,6 @@ let
   buildPermissions =
     c:
     {
-      blockEnvVars ? defaultBlockEnvVars,
       commonPkgs ? defaultCommonPkgs,
       devicePaths ? defaultDevicePaths,
       dynamicFs ? false,
@@ -53,7 +52,6 @@ let
     in
     with c;
     [
-      (block-env-vars blockEnvVars)
       inheritShell
       (add-pkg-deps sandboxPkgs)
     ]
@@ -79,7 +77,7 @@ let
       (agent-sandbox-prepend-path sudoGuard)
     ]
     ++ map agent-sandbox-prepend-path fuseShim
-    ++ map unsafe-add-raw-args extraBwrapArgs
+    ++ map (arg: unsafe-add-raw-args (lib.escapeShellArg arg)) extraBwrapArgs
     ++ lib.optionals (!dynamicFs && exposeWorkingDirectory) [ c.rebind-cwd ]
     ++ [
       agent-sandbox-nvidia-gpu
@@ -122,17 +120,6 @@ let
     // lib.optionalAttrs (rule.comment != null) {
       inherit (rule) comment;
     };
-  defaultBlockEnvVars = [
-    "AWS_ACCESS_KEY_ID"
-    "AWS_SECRET_ACCESS_KEY"
-    "AWS_SESSION_TOKEN"
-    "GITHUB_TOKEN"
-    "GH_TOKEN"
-    "OPENAI_API_KEY"
-    "ANTHROPIC_API_KEY"
-    "CURSOR_API_KEY"
-    "NIXOS_CONFIG_GITHUB_TOKEN"
-  ];
   defaultCommonPkgs =
     pkgs: with pkgs; [
       bashInteractive
@@ -401,28 +388,12 @@ let
         home = map homeMountRel (lib.filter isHomeMountPath paths);
       };
 
-in
-{
-  inherit
-    dbusRuleJson
-    defaultBlockEnvVars
-    defaultCommonPkgs
-    defaultDevicePaths
-    defaultRuntimeReadonlyDirs
-    httpRuleJson
-    mkRuntime
-    packageHasPolicy
-    sandboxPolicySocket
-    sandboxSharedDir
-    secretRuleJson
-    ;
-
-  mkWrapPackage =
+  wrapBinary =
     pkgs:
     {
+      binName,
       package,
-      binary ? null,
-      blockEnvVars ? defaultBlockEnvVars,
+      packageName,
       commonPkgs ? defaultCommonPkgs pkgs,
       dbus ? null,
       dbusProxyPkg ? null,
@@ -437,7 +408,6 @@ in
       launchArgs ? { },
       launchHook ? { },
       network ? null,
-      packageName ? if binary != null then binary else lib.baseNameOf (lib.getExe package),
       policyContext ? false,
       policyPkg ? null,
       policySocket ? null,
@@ -468,8 +438,6 @@ in
       applicationPackage = mkApplicationPackage (launchArgs.sandboxed or [ ]) (
         launchHook.sandboxed or ""
       );
-      binName = if binary != null then binary else lib.baseNameOf (lib.getExe package);
-      blockScript = lib.concatMapStringsSep "\n" (var: "unset ${var} || true") blockEnvVars;
       builtinCombinators = (jail-nix.lib.init pkgs).combinators;
       dbusCleanupScript = lib.optionalString dbusMode ''
         for _asbx_dbus_pid in "''${_asbx_dbus_pids[@]}"; do
@@ -480,7 +448,7 @@ in
       '';
       dbusMode = dbus != null && dbus.enable && dbusProxyPkg != null;
       dbusScript = lib.optionalString dbusMode ''
-        _asbx_dbus_root="${dbusSocketDirectory}/''${UID}"
+        _asbx_dbus_root=${lib.escapeShellArg dbusSocketDirectory}/"''${UID}"
         mkdir -p "$_asbx_dbus_root"
         _asbx_dbus_dir="$(mktemp -d "$_asbx_dbus_root/agent-sandbox-dbus.XXXXXX")"
         _asbx_dbus_upstream=${
@@ -535,8 +503,8 @@ in
       dbusSocketDirectory = if dbus != null then dbus.socketDirectory else "/run/user";
       dbusUpstreamAddress = if dbus != null then dbus.upstreamAddress else null;
       deviceBindScript = lib.concatMapStringsSep "\n" (path: ''
-        if [[ -e "${path}" ]]; then
-          RUNTIME_ARGS+=(--dev-bind "${path}" "${path}")
+        if [[ -e ${lib.escapeShellArg path} ]]; then
+          RUNTIME_ARGS+=(--dev-bind ${lib.escapeShellArg path} ${lib.escapeShellArg path})
         fi
       '') devicePaths;
       dnsEndpoint = if runtime != null && runtime.network != null then "${runtime.hostIp}:53" else null;
@@ -573,6 +541,16 @@ in
         ];
 
         text = ''
+          # A wrapper started inside a sandbox cannot build another one:
+          # bubblewrap there cannot create a user namespace. The sandbox it
+          # runs in already confines the process and decides its policy, so
+          # the program starts in it. Only a sandbox maps a single uid; the
+          # host maps all of them.
+          read -r _ _ _asbx_uid_count < /proc/self/uid_map
+          if [[ "$_asbx_uid_count" != 4294967295 && -S ${lib.escapeShellArg sandboxPolicySocket} ]]; then
+            exec ${applicationExe} "$@"
+          fi
+
           RUNTIME_ARGS=()
 
           if [ ! -e ~/.local/share/jail.nix/passwd ] || [ ! -e ~/.local/share/jail.nix/group ]; then
@@ -583,8 +561,6 @@ in
             echo "root:x:0:" > ~/.local/share/jail.nix/group
             echo "$(id -gn):x:$(id -g):" >> ~/.local/share/jail.nix/group
           fi
-
-          ${blockScript}
 
           while IFS= read -r -d $'\0' _asbx_line; do
             case "$_asbx_line" in
@@ -609,7 +585,6 @@ in
           ${lib.optionalString (!resourceGate) deviceBindScript}
 
           ${networkModeScript}
-          ${fsArmScript}
           ${hidePathsScript}
           ${proxyTrustScript}
 
@@ -617,6 +592,9 @@ in
           # The user owns its manager's cgroup subtree, which holds every
           # sandbox scope; a writable cgroupfs would let one sandbox freeze,
           # thaw or kill another, or the whole user session.
+          # --disable-userns is load-bearing for the filesystem gate: fanotify
+          # marks are per mount, so a nested mount namespace carries none and
+          # would read and write host files without a policy decision.
           ${scopeLaunchPrefix}${pkgs.bubblewrap}/bin/bwrap \
             --bind / / \
             --ro-bind /sys/fs/cgroup /sys/fs/cgroup \
@@ -626,7 +604,7 @@ in
             --clearenv \
             --ro-bind ~/.local/share/jail.nix/passwd /etc/passwd \
             --ro-bind ~/.local/share/jail.nix/group /etc/group \
-            ${lib.optionalString hasNetwork "--disable-userns"} \
+            --disable-userns \
             ${namespaceFlags} \
             --new-session --die-with-parent \
             ${extraBwrapStr} \
@@ -663,22 +641,19 @@ in
           applicationExe;
       entryCmd = "${syscallArmPrefix} ${entryBase}";
       entryPackage =
-        if syscallGate || fsArmPkg != null || binary != null then
+        if syscallGate || fsArmPkg != null || binName != lib.baseNameOf (lib.getExe package) then
           pkgs.writeShellScriptBin binName ''
             exec ${syscallArmPrefix} ${entryBase} "$@"
           ''
         else
           applicationPackage;
-      extraBwrapStr = lib.concatStringsSep " " extraBwrapArgs;
+      extraBwrapStr = lib.escapeShellArgs extraBwrapArgs;
       extraPkgs' =
         extraPkgs
         ++ lib.optionals (fsArmPkg != null) [ fsArmPkg ]
         ++ lib.optionals (syscallArmPkg != null) [ syscallArmPkg ]
         ++ lib.optionals dbusMode [ pkgs.xdg-utils ];
       finalLauncher = scopedLauncher;
-      fsArmScript = lib.optionalString (fsArmPkg != null) ''
-        RUNTIME_ARGS+=(--setenv AGENT_SANDBOX_FS_STATIC_ALLOW ${staticAllowJsonArg})
-      '';
       # The fusermount shim needs the policy socket, which only a policy
       # context binds into the sandbox.
       fuseShim = lib.optional (fuseGuard != null && policyContext && policySocket != null) fuseGuard;
@@ -703,7 +678,7 @@ in
         if path == "~" then
           ''_asbx_hide="$HOME"''
         else if lib.hasPrefix "~/" path then
-          ''_asbx_hide="$HOME/${lib.removePrefix "~/" path}"''
+          ''_asbx_hide="$HOME"/${lib.escapeShellArg (lib.removePrefix "~/" path)}''
         else
           "_asbx_hide=${lib.escapeShellArg path}";
       hidePathsScript = ''
@@ -892,7 +867,6 @@ in
       permissions =
         buildPermissions (builtinCombinators // agentCombinators) {
           inherit
-            blockEnvVars
             commonPkgs
             devicePaths
             dynamicFs
@@ -918,14 +892,6 @@ in
           package = applicationPackage;
           runtimeReadonlyDirs = runtimeReadonlyDirs';
         }
-        ++ lib.optionals (fsArmPkg != null) [
-          (builtinCombinators.compose [
-            (builtinCombinators.set-env "AGENT_SANDBOX_FS_STATIC_ALLOW" staticAllowJson)
-            (builtinCombinators.add-runtime ''
-              RUNTIME_ARGS+=(--setenv AGENT_SANDBOX_FS_STATIC_ALLOW ${staticAllowJsonArg})
-            '')
-          ])
-        ]
         ++ lib.optionals syscallGate [
           (builtinCombinators.compose [
             (builtinCombinators.set-env "AGENT_SANDBOX_NETWORK_MODE" networkMode)
@@ -1095,7 +1061,7 @@ in
         lib.optionalString (policyContext && policySocket != null && policyPkg != null)
           ''
             if [[ -n "''${_agent_sandbox_session_id:-}" && -S ${lib.escapeShellArg policySocket} ]]; then
-              if ! ${registerCommand} --socket ${lib.escapeShellArg policySocket} register-sandbox "$_agent_sandbox_session_id" --package ${lib.escapeShellArg packageName} --launcher-pid "$$" --project-root "''${_agent_sandbox_project_root:-}" >/dev/null; then
+              if ! ${registerCommand} --socket ${lib.escapeShellArg policySocket} register-sandbox "$_agent_sandbox_session_id" --package ${lib.escapeShellArg packageName} --launcher-pid "$$" --project-root "''${_agent_sandbox_project_root:-}" ${lib.optionalString dynamicFs "--static-allow ${staticAllowJsonArg}"} >/dev/null; then
                 echo "agent-sandbox: policyd did not register this sandbox session; refusing to start it without package and project attribution" >&2
                 exit 1
               fi
@@ -1112,8 +1078,8 @@ in
             ""
           else
             ''
-              if [[ -e "${path}" ]]; then
-                RUNTIME_ARGS+=(${bindFlag} "${path}" "${path}")
+              if [[ -e ${lib.escapeShellArg path} ]]; then
+                RUNTIME_ARGS+=(${bindFlag} ${lib.escapeShellArg path} ${lib.escapeShellArg path})
               fi
             ''
         ) (lib.filter (p: lib.hasPrefix "/run/" p) (lib.unique paths));
@@ -1180,8 +1146,7 @@ in
               exec ${scopeLaunchPrefix}${lib.getExe launcher} "$@"
             '';
           };
-      staticAllowJson = builtins.toJSON staticAllowRules;
-      staticAllowJsonArg = lib.escapeShellArg staticAllowJson;
+      staticAllowJsonArg = lib.escapeShellArg (builtins.toJSON staticAllowRules);
       staticAllowRules = [
         {
           access = "all";
@@ -1228,6 +1193,14 @@ in
     in
     pkgs.symlinkJoin {
       name = "${lib.getName package}-agent-sandbox";
+
+      # The bin entries this wrapper owns, read when a package wraps several binaries.
+      passthru.binEntries = [
+        binName
+        sandboxedName
+      ]
+      ++ lib.optional replaceOriginalBinary "${unsafeAliasPrefix}${binName}";
+
       paths = [ unsafeApplicationPackage ];
 
       postBuild = ''
@@ -1238,4 +1211,61 @@ in
         ln -s ${finalLauncher}/bin/${sandboxedName} $out/bin/${sandboxedName}
       '';
     };
+
+in
+{
+  inherit
+    dbusRuleJson
+    defaultCommonPkgs
+    defaultDevicePaths
+    defaultRuntimeReadonlyDirs
+    httpRuleJson
+    mkRuntime
+    packageHasPolicy
+    sandboxPolicySocket
+    sandboxSharedDir
+    secretRuleJson
+    ;
+
+  # Arguments apply to every binary; an entry in `binaries` overrides them for
+  # that executable. All binaries share one package name for attribution.
+  mkWrapPackage =
+    pkgs:
+    {
+      package,
+      binaries ? [ { name = lib.baseNameOf (lib.getExe package); } ],
+      ...
+    }@args:
+    let
+      first = lib.head wrapped;
+      packageName = args.packageName or (lib.head binaries).name;
+      wrapped = map (
+        binary:
+        wrapBinary pkgs (
+          removeAttrs args [ "binaries" ]
+          // removeAttrs binary [ "name" ]
+          // {
+            inherit packageName;
+            binName = binary.name;
+          }
+        )
+      ) binaries;
+    in
+    assert lib.assertMsg (
+      binaries != [ ]
+    ) "agent-sandbox: ${lib.getName package} needs at least one entry in binaries";
+    if lib.length wrapped == 1 then
+      first
+    else
+      pkgs.symlinkJoin {
+        inherit (first) name;
+        paths = [ first ];
+
+        postBuild = lib.concatMapStrings (
+          drv:
+          lib.concatMapStrings (entry: ''
+            ln -sfn "$(readlink ${drv}/bin/${entry})" $out/bin/${entry}
+          '') drv.binEntries
+        ) (lib.tail wrapped);
+      };
 }

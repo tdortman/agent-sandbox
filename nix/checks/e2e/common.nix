@@ -517,8 +517,6 @@ rec {
       package = pkgs.writeShellScriptBin name ''
         exec ${lib.getExe pkgs.bashInteractive} "$@"
       '';
-
-      binary = name;
     };
 
   mkCurl =
@@ -528,8 +526,6 @@ rec {
       package = pkgs.writeShellScriptBin name ''
         exec ${lib.getExe (pkgs.curl.override { http3Support = true; })} "$@"
       '';
-
-      binary = name;
     };
 
   mkPolicy =
@@ -945,8 +941,6 @@ rec {
     })
 
     (mkBash "sandbox-static-options-bash" {
-      blockEnvVars = [ "CUSTOM_SECRET" ];
-
       extraBwrapArgs = [
         "--setenv"
         "AGENT_SANDBOX_EXTRA_BWRAP"

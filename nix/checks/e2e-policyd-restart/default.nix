@@ -258,6 +258,65 @@ pkgs.testers.runNixOSTest (_: {
     ))
     dynamic.succeed(command("test", "!", "-e", mutations + "/fresh-renamed"))
 
+    # Another package's wrapper launched inside a network-mode sandbox runs
+    # its program there.
+    dynamic.succeed(command(
+        "runuser", "-u", "sandbox", "--", "sandbox-dynamic-bash", "-c",
+        "sandbox-dynamic-curl --version >/dev/null",
+    ))
+
+    # The sandbox shares the host PID namespace, so a same-uid host process is
+    # visible in /proc. Its root, its environment and the host policy socket
+    # behind its root are out of reach: the sandbox's Landlock domain denies
+    # ptrace-mode access to processes outside it. The sandbox's own root and
+    # the sandbox policy socket stay reachable.
+    peer_unit = "host-peer.service"
+    dynamic.succeed(command(
+        "systemd-run", "--unit=host-peer", "--service-type=exec", "--uid=sandbox",
+        "${pkgs.coreutils}/bin/sleep", "3003",
+    ))
+    peer_pid = dynamic.succeed(command("systemctl", "show", "-p", "MainPID", "--value", peer_unit)).strip()
+    assert peer_pid != "0", "the host peer process did not start"
+    host_probe = """
+    import errno, os, socket, sys
+    peer = sys.argv[1]
+    sandbox_socket = sys.argv[2]
+    host_socket = sys.argv[3]
+    assert peer in os.listdir('/proc'), 'the host process is not visible'
+    os.listdir('/proc/self/root')
+    open('/proc/self/environ', 'rb').close()
+    reached = socket.socket(socket.AF_UNIX)
+    reached.connect(sandbox_socket)
+    reached.close()
+
+    def connect(path):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(path)
+
+    def read_environ():
+        with open(f'/proc/{peer}/environ', 'rb') as handle:
+            handle.read()
+
+    attempts = {
+        'peer root': lambda: os.listdir(f'/proc/{peer}/root'),
+        'peer environ': read_environ,
+        'host socket through peer root': lambda: connect(f'/proc/{peer}/root{host_socket}'),
+        'host socket directly': lambda: connect(host_socket),
+    }
+    for name, attempt in attempts.items():
+        try:
+            attempt()
+        except OSError as error:
+            print(name, 'refused', errno.errorcode[error.errno])
+        else:
+            raise SystemExit(f'sandbox succeeded at: {name}')
+    """
+    dynamic.succeed(command(
+        "runuser", "-u", "sandbox", "--", "sandbox-dynamic-bash", "-c",
+        command("python3", "-c", host_probe, peer_pid, sandbox_socket, "/run/agent-sandbox/policy.sock"),
+    ))
+    dynamic.succeed(command("systemctl", "stop", peer_unit))
+
     # The node runs the network-mode launcher: no PID namespace, so only
     # policyd's scope kill stops what a finished sandbox leaves behind.
     session_wrapper = (

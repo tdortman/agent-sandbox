@@ -492,7 +492,7 @@ mod tests {
 
         let reply = fixture
             .store
-            .start_filesystem_monitor(peer, context(Some("sess-1"), peer), Vec::new())
+            .start_filesystem_monitor(peer, context(Some("sess-1"), peer))
             .await;
 
         assert!(reply.active, "monitor did not start: {reply:?}");
@@ -522,7 +522,7 @@ mod tests {
 
         let reply = fixture
             .store
-            .start_filesystem_monitor(peer, context(Some("sess-1"), peer), Vec::new())
+            .start_filesystem_monitor(peer, context(Some("sess-1"), peer))
             .await;
 
         stranger.kill().expect("kill stand-in launcher");

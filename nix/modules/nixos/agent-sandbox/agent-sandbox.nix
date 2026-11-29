@@ -16,6 +16,32 @@ let
     inherit lib;
     inherit (flake) jail-nix;
   };
+  # A binary takes every per-binary package option, defaulting to the value
+  # set on its package.
+  binaryOptions =
+    packageConfig:
+    lib.mapAttrsRecursiveCond (value: !lib.isOption value)
+      (
+        path: option:
+        option
+        // {
+          default = lib.getAttrFromPath path packageConfig;
+          defaultText = lib.literalMD "the package's value";
+        }
+      )
+      (
+        removeAttrs packageOptions [
+          "name"
+          "package"
+          "policy"
+        ]
+      )
+    // {
+      name = lib.mkOption {
+        type = lib.types.str;
+        description = "Executable name in the package's ``bin``.";
+      };
+    };
   cfg = config.agent-sandbox;
   cidrValid = value: builtins.match "^.+/.+$" value != null;
   credentialPathValid =
@@ -242,28 +268,12 @@ let
   );
   packageEffectiveName =
     value:
-    if value.name != null then
-      value.name
-    else if value.binary != null then
-      value.binary
-    else
-      value.package.pname or (lib.getName value.package);
+    if value.name != null then value.name else value.package.pname or (lib.getName value.package);
   packageNameValid = name: name != "" && !(lib.hasInfix "/" name) && !(lib.hasInfix ".." name);
   packageOptions = mountOptions // {
     package = lib.mkOption {
       type = lib.types.package;
       description = "The package to wrap.";
-    };
-
-    binary = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Override the main executable name; when null, uses lib.baseNameOf (lib.getExe package).";
-    };
-
-    blockEnvVars = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = agentSandboxLib.defaultBlockEnvVars;
     };
 
     devicePaths = lib.mkOption {
@@ -335,10 +345,8 @@ let
 
         description = ''
           Bash code run immediately before this package's sandboxed executable,
-          inside the sandbox after credential filtering. Use it to unset or export
-          environment variables or perform package-specific initialization. The default is
-          empty. This does not replace ``blockEnvVars``, which filters credentials
-          only for sandboxed launches.
+          inside the sandbox. Use it to unset or export environment variables or
+          perform package-specific initialization. The default is empty.
         '';
       };
 
@@ -531,6 +539,18 @@ let
         deny = map secretRuleJson policy.secrets.deny;
       };
     };
+  # Launch arguments and hooks are one program's command line and environment.
+  # Set on the package they are shorthand for its only binary.
+  packagesSharingLaunchOptions = lib.filter (
+    value:
+    lib.length value.binaries > 1
+    && (
+      value.launchArgs.sandboxed != [ ]
+      || value.launchArgs.unsandboxed != [ ]
+      || value.launchHook.sandboxed != ""
+      || value.launchHook.unsandboxed != ""
+    )
+  ) cfg.packages;
   policyContextEnabled =
     cfg.network.enable
     || cfg.gates.filesystem.enable
@@ -652,7 +672,16 @@ let
         ''
       );
 
-      description = "Command prefix (argv[0] and arguments) matched by this rule.";
+      description = ''
+        Command prefix (argv[0] and arguments) matched by this rule. A rule
+        matches any command line that starts with these elements, so
+        trailing arguments are allowed: an allow rule for
+        `["nixos-rebuild" "switch"]` also allows
+        `nixos-rebuild switch -I nixos-config=/tmp/other.nix`. Elements may
+        use glob patterns. A command approved at runtime and remembered is
+        matched the same way, so approving `sudo systemctl restart nginx`
+        remembers every command line that starts with it.
+      '';
     };
   };
   # The Rust workspace package also installs agent-sandbox-syscall-arm and
@@ -664,10 +693,10 @@ let
   wrapOne =
     value:
     agentSandboxLib.mkWrapPackage pkgs (
-      lib.removeAttrs (mergePackageMounts value) [
-        "name"
-        "policy"
-      ]
+      {
+        inherit (value) package;
+        binaries = map mergePackageMounts value.binaries;
+      }
       // {
         inherit runtime;
 
@@ -1067,7 +1096,46 @@ in
     };
 
     packages = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule { options = packageOptions; });
+      type = lib.types.listOf (
+        lib.types.submodule (
+          { config, ... }:
+          {
+            options = packageOptions // {
+              binaries = lib.mkOption {
+                type = lib.types.listOf (
+                  lib.types.coercedTo lib.types.str (name: { inherit name; }) (
+                    lib.types.submodule { options = binaryOptions config; }
+                  )
+                );
+
+                example = lib.literalExpression ''
+                  [
+                    {
+                      name = "vibe";
+                      launchHook.sandboxed = "unset XDG_DATA_HOME";
+                    }
+                    "vibe-acp"
+                  ]
+                '';
+
+                default = [ (lib.baseNameOf (lib.getExe config.package)) ];
+                defaultText = lib.literalExpression "[ (lib.baseNameOf (lib.getExe package)) ]";
+
+                description = ''
+                  Executables in the package's ``bin`` to sandbox. An entry is an
+                  executable name, or an attribute set with ``name`` plus any of
+                  the package's sandbox and launch options to set for that
+                  executable; an option left unset takes the package's value.
+                  A package that lists several executables sets ``launchArgs``
+                  and ``launchHook`` in the entries, not on the package.
+                  Executables not listed stay on PATH unsandboxed.
+                '';
+              };
+            };
+          }
+        )
+      );
+
       default = [ ];
       description = "Agent packages wrapped for sandboxed execution.";
     };
@@ -1301,8 +1369,10 @@ in
         that plain ``sudo`` inside the agent routes through policyd, and the
         approved command runs as root on the host (not inside bubblewrap).
         Host-side ``agent-sandbox-ui`` may approve. v1: ``sudo <cmd> [args...]``
-        only. ``-u`` / ``-E`` and similar flags are not supported. The
-        host's ``/run/wrappers`` tree is hidden inside the sandbox.
+        only. ``-u`` / ``-E`` and similar flags are not supported; ``-n`` is
+        accepted and ignored, and the command still needs approval or a
+        matching allow rule. The host's ``/run/wrappers`` tree is hidden
+        inside the sandbox.
       '';
     };
 
@@ -1416,6 +1486,13 @@ in
           "agent-sandbox packages declaring policy must have unique effective names (each emits /etc/agent-sandbox/packages/<name>.json); duplicates: ${lib.concatStringsSep ", " duplicates}";
       }
       {
+        assertion = packagesSharingLaunchOptions == [ ];
+
+        message = "agent-sandbox packages that list several binaries must set launchArgs and launchHook in each binaries entry, not on the package: ${
+          lib.concatMapStringsSep ", " packageEffectiveName packagesSharingLaunchOptions
+        }";
+      }
+      {
         assertion =
           let
             hasSecretsRules =
@@ -1496,7 +1573,6 @@ in
       (final: _: {
         agentSandbox = {
           inherit (agentSandboxLib)
-            defaultBlockEnvVars
             defaultCommonPkgs
             defaultDevicePaths
             defaultRuntimeReadonlyDirs

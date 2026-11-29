@@ -36,7 +36,7 @@ let
         declare -A _agent_sandbox_canon=()
         ${mountHomePathFn}
         ${lib.concatMapStringsSep "\n" (rel: ''
-          mount_home_path "$realHome/${rel}" ${bindFlag}
+          mount_home_path "$realHome"/${lib.escapeShellArg rel} ${bindFlag}
         '') rels}
       '';
   inheritShellEnvRuntime = ''
@@ -331,20 +331,10 @@ in
 
   agent-sandbox-restricted-net = restrictedNet false;
   agent-sandbox-restricted-net-dynamic = restrictedNet true;
-
-  block-env-vars =
-    vars:
-    if vars == [ ] then
-      (s: s)
-    else
-      add-runtime ''
-        ${lib.concatMapStringsSep "\n" (var: "unset ${var} || true") vars}
-      '';
-
   home-readonly-mounts = home-mounts "--ro-bind";
   home-readwrite-mounts = home-mounts "--bind";
 
-  # Inherit the invoking shell env (opt-out: block-env-vars unsets secrets before this runs).
+  # Inherit the invoking shell env whole, credentials included.
   # fwd-env PATH must precede add-pkg-deps so sandbox bins are prepended, not replaced.
   inherit-shell-env = include-once "agent-sandbox-inherit-shell-env" (compose [
     (fwd-env "PATH")
@@ -360,8 +350,8 @@ in
   try-dev-bind =
     path:
     add-runtime ''
-      if [[ -e "${path}" ]]; then
-        RUNTIME_ARGS+=(--dev-bind "${path}" "${path}")
+      if [[ -e ${lib.escapeShellArg path} ]]; then
+        RUNTIME_ARGS+=(--dev-bind ${lib.escapeShellArg path} ${lib.escapeShellArg path})
       fi
     '';
 

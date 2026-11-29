@@ -58,9 +58,32 @@ A pre-push hook checks, builds, and publishes the package to Cachix on pushes to
 
 To gate sudo, set `agent-sandbox.sudoPolicy = "approve"`. On headless systems, set `agent-sandbox.policy.uiBackend = "none"`. The full option reference lives in `nix/modules/nixos/agent-sandbox/agent-sandbox.nix`.
 
+## Packages with several executables
+
+`binaries` lists the executables in a package's `bin` that the wrapper sandboxes. It defaults to the package's main program. Executables you leave out stay on `PATH` unsandboxed.
+
+```nix
+agent-sandbox.packages = [{
+  package = pkgs.mistral-vibe;
+  readwriteDirs = [ "~/.vibe" ];
+
+  binaries = [
+    {
+      name = "vibe";
+      launchHook.sandboxed = "unset XDG_DATA_HOME";
+    }
+    "vibe-acp"
+  ];
+}];
+```
+
+An entry is an executable name, or an attribute set with `name` and that executable's own settings. It can set every package option except `package`, `name` and `policy`, and an option it leaves unset takes the package's value, like the mount above. Each executable gets its own `sandboxed-<name>` launcher and unsafe alias, and all of them share the package's name and policy.
+
+`launchArgs` and `launchHook` describe one program's command line and environment. A package with a single executable can set them on the package. A package that lists several must set them in the entries, and the module rejects the configuration otherwise.
+
 ## Package launch hooks and arguments
 
-Each package's `launchHook.sandboxed` runs Bash right before the sandboxed executable starts, inside the sandbox and after credential filtering. It defaults to an empty string and leaves the caller's environment and other packages untouched. In the `omp` example above, the hook keeps data in `~/.omp/agent` and prepends compiler runtime libraries to `LD_LIBRARY_PATH` without dropping existing entries. `blockEnvVars` filters credentials only for sandboxed launches.
+Each package's `launchHook.sandboxed` runs Bash right before the sandboxed executable starts, inside the sandbox. It defaults to an empty string and leaves the caller's environment and other packages untouched. In the `omp` example above, the hook keeps data in `~/.omp/agent` and prepends compiler runtime libraries to `LD_LIBRARY_PATH` without dropping existing entries. The sandbox inherits the caller's environment variables, credentials included. Unset any the agent should not see before you launch it.
 
 To pass fixed arguments before caller arguments, set `launchArgs.sandboxed`:
 
@@ -74,7 +97,7 @@ agent-sandbox.packages = [{
 }];
 ```
 
-`launchArgs.sandboxed` and `launchHook.sandboxed` apply only to sandboxed launches. `launchArgs.unsandboxed` and `launchHook.unsandboxed` apply only to unsandboxed launches, either through `<unsafeAliasPrefix><binary>` with the default `unsafe-` prefix or through the original binary when `replaceOriginalBinary = false`. The wrapper passes each argument list entry literally without shell expansion. Both argument lists default to empty lists, and both hooks default to empty strings. Unsandboxed hooks run on the host without credential filtering.
+`launchArgs.sandboxed` and `launchHook.sandboxed` apply only to sandboxed launches. `launchArgs.unsandboxed` and `launchHook.unsandboxed` apply only to unsandboxed launches, either through `<unsafeAliasPrefix><binary>` with the default `unsafe-` prefix or through the original binary when `replaceOriginalBinary = false`. The wrapper passes each argument list entry literally without shell expansion. Both argument lists default to empty lists, and both hooks default to empty strings. Unsandboxed hooks run on the host.
 
 Configurations that previously set one `launchHook` for both modes must set both `launchHook.sandboxed` and `launchHook.unsandboxed` to keep that behavior in both modes.
 

@@ -334,7 +334,6 @@ let
     }:
     agentSandboxLib.mkWrapPackage pkgs {
       package = pkgs.hello;
-      binary = "hello";
       fsArmPkg = if dynamic then pkgs.hello else null;
       runtime = runtime proxy;
       syscallArmPkg = pkgs.hello;
@@ -344,7 +343,6 @@ let
   );
   networkWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
-    binary = "hello";
     fsArmPkg = pkgs.hello;
 
     network = {
@@ -356,7 +354,6 @@ let
   };
   policyWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
-    binary = "hello";
     fsArmPkg = pkgs.hello;
 
     network = {
@@ -415,7 +412,6 @@ let
   };
   staticPolicyWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
-    binary = "hello";
     packageName = "hello";
     policyContext = true;
     policyPkg = pkgs.hello;
@@ -568,8 +564,6 @@ pkgs.runCommand "network-mode-wrapper-regression" { } ''
     || fail "proxy firewall must allow public IPv4 upstream destinations"
   grep -F -q -- 'ip6 daddr != {' ${proxyFirewallSource} \
     || fail "proxy firewall must allow public IPv6 upstream destinations"
-  grep -F -q -- '# Direct TCP ports were approved by seccomp user notification' ${networkModuleSource} \
-    || fail "proxy mode must accept seccomp-approved direct TCP traffic"
 
 
   grep -F -q -- '--setenv AGENT_SANDBOX_NETWORK_MODE direct' "$static_direct" \

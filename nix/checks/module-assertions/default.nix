@@ -23,6 +23,7 @@ let
     secretsReservedAttrMessage
     clockPauseNetworkMessage
     clockPauseKernelVersionMessage
+    sharedLaunchOptionsMessage
   ];
   clockPauseKernelVersionMessage = "agent-sandbox.policy.pauseClockWhileFrozen requires Linux 6.18 or newer (boot.kernelPackages)";
   clockPauseNetworkMessage = "agent-sandbox.policy.pauseClockWhileFrozen requires network.enable (agent-sandbox-enter creates the time namespace)";
@@ -56,7 +57,58 @@ let
       && (builtins.head packages).launchArgs.unsandboxed == [ "--greeting=host" ]
       && (builtins.head packages).launchHook.unsandboxed == "export HOST_ONLY=1"
       && (builtins.elemAt packages 1).launchArgs.unsandboxed == [ ]
-      && (builtins.elemAt packages 1).launchHook.unsandboxed == "";
+      && (builtins.elemAt packages 1).launchHook.unsandboxed == ""
+      # A package's only binary takes the package's launch options.
+      &&
+        (builtins.head (builtins.head packages).binaries).launchArgs.sandboxed
+        == [ "--greeting=hello world" ];
+    # With several binaries each entry has its own launch options, and all
+    # take the package's sandbox options.
+    assert
+      let
+        inherit
+          (
+            (builtins.head
+              (mkNixosSystem {
+                agent-sandbox.packages = [
+                  {
+                    package = pkgs.hello;
+
+                    binaries = [
+                      "hello"
+                      {
+                        launchArgs.sandboxed = [ "--helper" ];
+                        name = "hello-helper";
+                      }
+                    ];
+
+                    readonlyDirs = [ "~/shared" ];
+                  }
+                ];
+              }).config.agent-sandbox.packages
+            )
+          )
+          binaries
+          ;
+        byName = name: lib.findFirst (binary: binary.name == name) null binaries;
+      in
+      (byName "hello").launchArgs.sandboxed == [ ]
+      && (byName "hello-helper").launchArgs.sandboxed == [ "--helper" ]
+      && (byName "hello-helper").readonlyDirs == [ "~/shared" ];
+    assert expectFailure sharedLaunchOptionsMessage {
+      agent-sandbox.packages = [
+        {
+          package = pkgs.hello;
+
+          binaries = [
+            "hello"
+            "hello-helper"
+          ];
+
+          launchHook.sandboxed = "unset XDG_DATA_HOME";
+        }
+      ];
+    };
     assert
       !(builtins.tryEval (
         builtins.deepSeq
@@ -1020,6 +1072,7 @@ let
   secretsHostSelectorMessage = "agent-sandbox host secret allow rules must specify at least one attribute or a label";
   secretsRequireDbusMessage = "agent-sandbox.policy.secrets rules require agent-sandbox.policy.dbus.enable = true";
   secretsReservedAttrMessage = "agent-sandbox secret rule attributes must not use reserved `agent-sandbox:` prefix";
+  sharedLaunchOptionsMessage = "agent-sandbox packages that list several binaries must set launchArgs and launchHook in each binaries entry, not on the package: hello";
   socketPathMessage = "agent-sandbox.policy.socketPath must not be inside /run/agent-sandbox/shared";
   upstreamCidrMessage = "agent-sandbox.network.httpProxy.upstreamAllowCidrs entries must be non-empty CIDR strings";
   validSystem = mkNixosSystem {

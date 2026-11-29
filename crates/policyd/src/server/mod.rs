@@ -328,7 +328,6 @@ mod tests {
         // 3. StartFilesystemMonitor to sandbox socket should reach handler.
         let reply = send_and_recv(&args.sandbox_socket, RpcRequest::StartFilesystemMonitor {
             ctx: RequestContext::default(),
-            static_allow: vec![],
         })
         .await
         .expect("sandbox StartFilesystemMonitor");
@@ -376,6 +375,7 @@ mod tests {
             package: "omp".into(),
             launcher_pid,
             project_root: std::path::PathBuf::new(),
+            static_allow: vec![],
         })
         .await
         .expect("host RegisterSandbox");
@@ -394,6 +394,7 @@ mod tests {
             package: "omp".into(),
             launcher_pid: 0,
             project_root: std::path::PathBuf::new(),
+            static_allow: vec![],
         })
         .await
         .expect("sandbox RegisterSandbox");
@@ -866,6 +867,7 @@ mod tests {
             package: "omp".into(),
             launcher_pid,
             project_root: std::path::PathBuf::new(),
+            static_allow: vec![],
         })
         .await
         .expect("RegisterSandbox");

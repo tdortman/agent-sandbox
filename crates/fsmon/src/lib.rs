@@ -14,8 +14,8 @@ use std::{
 };
 
 use agent_sandbox_core::{
-    FileAccess, FilesystemCheckReply, FilesystemMonitorReply, FilesystemRule, PersistentRpcClient,
-    RequestContext, RpcClientError, RpcReply, RpcRequest,
+    FileAccess, FilesystemCheckReply, FilesystemMonitorReply, PersistentRpcClient, RequestContext,
+    RpcClientError, RpcReply, RpcRequest,
 };
 
 /// Per-check RPC timeout.
@@ -96,15 +96,11 @@ impl MonitorClient {
 pub async fn start_monitor(
     socket_path: &Path,
     ctx: RequestContext,
-    static_allow: Vec<FilesystemRule>,
 ) -> Result<FilesystemMonitorReply, RpcClientError> {
     let mut client = PersistentRpcClient::new_trusted(socket_path);
 
     let reply = client
-        .request(
-            RpcRequest::StartFilesystemMonitor { ctx, static_allow },
-            START_TIMEOUT,
-        )
+        .request(RpcRequest::StartFilesystemMonitor { ctx }, START_TIMEOUT)
         .await?;
 
     match reply {

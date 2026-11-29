@@ -307,42 +307,6 @@ fn start_filesystem_monitor_request_deserializes() {
 }
 
 #[test]
-fn start_filesystem_monitor_with_static_allow() {
-    let req: RpcRequest = serde_json::from_str(
-        r#"{"op":"start_filesystem_monitor","ctx":{"cwd":"/home/user"},"static_allow":[{"path":"/nix/store","access":"all"}]}"#,
-    )
-    .expect("parse request json");
-
-    match req {
-        RpcRequest::StartFilesystemMonitor { static_allow, .. } => {
-            assert_eq!(static_allow.len(), 1);
-            assert_eq!(static_allow[0].path, Path::new("/nix/store"));
-            assert_eq!(static_allow[0].access, FileAccess::All);
-        }
-
-        _ => panic!("expected StartFilesystemMonitor"),
-    }
-}
-
-#[test]
-fn start_filesystem_monitor_defaults_static_allow_empty() {
-    let req: RpcRequest =
-        serde_json::from_str(r#"{"op":"start_filesystem_monitor","ctx":{"cwd":"/home/user"}}"#)
-            .expect("parse request json");
-
-    match req {
-        RpcRequest::StartFilesystemMonitor { static_allow, .. } => {
-            assert!(
-                static_allow.is_empty(),
-                "static_allow must default to empty"
-            );
-        }
-
-        _ => panic!("expected StartFilesystemMonitor"),
-    }
-}
-
-#[test]
 fn fuse_requests_deserialize_with_defaults() {
     let mount: RpcRequest =
         serde_json::from_str(r#"{"op":"fuse_mount","mountpoint":"/home/u/mnt"}"#)

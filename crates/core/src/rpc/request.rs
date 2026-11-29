@@ -231,6 +231,12 @@ pub enum RpcRequest {
         /// root.
         #[serde(default)]
         project_root: PathBuf,
+
+        /// Static filesystem allows the launcher grants the session. They
+        /// come from the launcher's trusted configuration, never from a
+        /// sandbox process, so this is the only way to set them.
+        #[serde(default)]
+        static_allow: Vec<FilesystemRule>,
     },
 
     /// Attach a trusted publisher's revocation map before capturing a new
@@ -512,15 +518,13 @@ pub enum RpcRequest {
         ctx: RequestContext,
     },
 
-    /// Start monitoring a filesystem tree for rule violations.
+    /// Start the filesystem monitor of the caller's sandbox session. The
+    /// request carries no policy: static allows come from the launcher's
+    /// [`Self::RegisterSandbox`].
     StartFilesystemMonitor {
         /// Context of the monitoring process.
         #[serde(default)]
         ctx: RequestContext,
-
-        /// Static rules always allowed without triggering an event.
-        #[serde(default)]
-        static_allow: Vec<FilesystemRule>,
     },
 
     /// Elevate privileges to a given command.
@@ -742,7 +746,7 @@ impl RpcRequest {
             | Self::CheckDbus { ctx, .. }
             | Self::ResolveSandboxPackage { ctx }
             | Self::CheckSecret { ctx, .. }
-            | Self::StartFilesystemMonitor { ctx, .. }
+            | Self::StartFilesystemMonitor { ctx }
             | Self::FilesystemSnapshot { ctx }
             | Self::Elevate { ctx, .. }
             | Self::FuseMount { ctx, .. }
@@ -882,11 +886,9 @@ const fn default_once_scope() -> ApprovalScope {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::{ApprovalTarget, RequestContext, RpcRequest};
     use crate::{
-        FileAccess, FlowContext, FlowProtocol, FlowRegistration, NetworkFlowKey,
+        FileAccess, FilesystemRule, FlowContext, FlowProtocol, FlowRegistration, NetworkFlowKey,
         NormalizedPolicyHost, ProcessIdentity, ProcessIds, ResolvedRequestContext, SandboxPaths,
         SocketIdentity, SocketInode,
     };
@@ -1119,6 +1121,11 @@ mod tests {
             package: "omp".into(),
             launcher_pid: 42,
             project_root: "/work/project".into(),
+            static_allow: vec![FilesystemRule::new(
+                "/nix/store",
+                FileAccess::All,
+                "launcher",
+            )],
         };
 
         let wire = serde_json::to_value(&request).expect("serialize register sandbox");
@@ -1201,38 +1208,15 @@ mod tests {
     }
 
     #[test]
-    fn start_filesystem_monitor_defaults_static_allow_empty() {
-        let req: RpcRequest =
-            serde_json::from_str(r#"{"op":"start_filesystem_monitor","ctx":{"cwd":"/home/user"}}"#)
-                .unwrap();
-
-        match req {
-            RpcRequest::StartFilesystemMonitor { static_allow, .. } => {
-                assert!(
-                    static_allow.is_empty(),
-                    "static_allow must default to empty"
-                );
-            }
-
-            _ => panic!("expected StartFilesystemMonitor"),
-        }
-    }
-
-    #[test]
-    fn start_filesystem_monitor_with_static_allow() {
+    fn start_filesystem_monitor_carries_no_rules() {
         let req: RpcRequest = serde_json::from_str(
-            r#"{"op":"start_filesystem_monitor","ctx":{"cwd":"/home/user"},"static_allow":[{"path":"/home/user","access":"all"}]}"#,
+            r#"{"op":"start_filesystem_monitor","ctx":{"cwd":"/home/user"},"static_allow":[{"path":"/","access":"all"}]}"#,
         )
-        .unwrap();
+        .expect("a request with a stray static_allow field still parses");
 
-        match req {
-            RpcRequest::StartFilesystemMonitor { static_allow, .. } => {
-                assert_eq!(static_allow.len(), 1);
-                assert_eq!(static_allow[0].path, PathBuf::from("/home/user"));
-                assert_eq!(static_allow[0].access, FileAccess::All);
-            }
+        assert!(matches!(req, RpcRequest::StartFilesystemMonitor { .. }));
 
-            _ => panic!("expected StartFilesystemMonitor"),
-        }
+        let wire = serde_json::to_value(&req).expect("serialize monitor start");
+        assert!(wire.get("static_allow").is_none(), "{wire}");
     }
 }

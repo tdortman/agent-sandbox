@@ -13,7 +13,7 @@ let
       meta.mainProgram = "env-probe";
     };
 
-    binary = "alternate";
+    binaries = [ { name = "alternate"; } ];
   };
   argsOnly = wrap { launchHook.sandboxed = ""; };
   # Exercise the dynamic launch path without involving the filesystem broker.
@@ -24,6 +24,22 @@ let
   '';
   customPrefix = wrap { unsafeAliasPrefix = "host-"; };
   dynamic = wrap { fsArmPkg = arm; };
+  multi = wrap {
+    package = pkgs.symlinkJoin {
+      name = "multi-probe";
+      paths = [ probe ];
+      postBuild = "ln -s $out/bin/env-probe $out/bin/second";
+      meta.mainProgram = "env-probe";
+    };
+
+    binaries = [
+      { name = "env-probe"; }
+      {
+        launchArgs.sandboxed = [ ];
+        name = "second";
+      }
+    ];
+  };
   nonReplacing = wrap { replaceOriginalBinary = false; };
   probe = pkgs.writeShellScriptBin "env-probe" ''
     printf '%s\n' "''${XDG_DATA_HOME-unset}" "''${OMP_TEST_OTHER-unset}" "''${GH_TOKEN-unset}" "''${LD_LIBRARY_PATH-unset}" "''${OMP_TEST_HOOK-unset}"
@@ -129,22 +145,24 @@ pkgs.testers.runNixOSTest {
         assert output.splitlines() == [xdg, "host-only" if unsafe else "preserved", token, library_path or "unset", "it's preserved" if hooked else "unset", *args, "<two words>", "<>", "<*>"], (binary, output)
 
     for package in ["${static}", "${dynamic}"]:
-        check(package + "/bin/env-probe", "unset", "unset")
-        check(package + "/bin/sandboxed-env-probe", "unset", "unset")
+        check(package + "/bin/env-probe", "unset", "test-credential")
+        check(package + "/bin/sandboxed-env-probe", "unset", "test-credential")
         check(package + "/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
-        check(package + "/bin/env-probe", "unset", "unset", inherited=False)
+        check(package + "/bin/env-probe", "unset", "test-credential", inherited=False)
 
-    check("${argsOnly}/bin/env-probe", "/home/tester/data with spaces", "unset", hooked=False)
+    check("${argsOnly}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False)
     check("${argsOnly}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
-    check("${unchanged}/bin/env-probe", "/home/tester/data with spaces", "unset", hooked=False, fixed=False)
+    check("${unchanged}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, fixed=False)
     check("${unchanged}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, fixed=False)
-    check("${unsafeOnly}/bin/env-probe", "/home/tester/data with spaces", "unset", hooked=False, fixed=False)
+    check("${unsafeOnly}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, fixed=False)
     check("${unsafeOnly}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
     check("${nonReplacing}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
-    check("${nonReplacing}/bin/sandboxed-env-probe", "unset", "unset")
-    check("${alternate}/bin/alternate", "unset", "unset")
+    check("${nonReplacing}/bin/sandboxed-env-probe", "unset", "test-credential")
+    check("${alternate}/bin/alternate", "unset", "test-credential")
     check("${alternate}/bin/unsafe-alternate", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
-    check("${customPrefix}/bin/env-probe", "unset", "unset")
+    check("${customPrefix}/bin/env-probe", "unset", "test-credential")
     check("${customPrefix}/bin/host-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
+    check("${multi}/bin/env-probe", "unset", "test-credential")
+    check("${multi}/bin/second", "unset", "test-credential", fixed=False)
   '';
 }

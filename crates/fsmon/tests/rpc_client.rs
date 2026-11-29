@@ -2,9 +2,7 @@
 //!
 //! `start_monitor` must reject a policy socket whose listener runs as our own
 //! uid, so a sandbox-resident impostor can never answer monitor requests.
-use std::path::PathBuf;
-
-use agent_sandbox_core::{FileAccess, FilesystemRule, RequestContext, RpcClientError};
+use agent_sandbox_core::{RequestContext, RpcClientError};
 use agent_sandbox_fsmon::start_monitor;
 use tokio::net::UnixListener;
 
@@ -27,13 +25,7 @@ async fn start_monitor_rejects_same_uid_listener() {
         ..RequestContext::default()
     };
 
-    let rules = vec![FilesystemRule {
-        path: PathBuf::from("/workspace"),
-        access: FileAccess::Write,
-        comment: None,
-    }];
-
-    let err = start_monitor(&socket_path, ctx, rules)
+    let err = start_monitor(&socket_path, ctx)
         .await
         .expect_err("same-uid listener must be rejected");
 

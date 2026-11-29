@@ -43,7 +43,6 @@ let
     }:
     agentSandboxLib.mkWrapPackage pkgs {
       package = pkgs.hello;
-      binary = "hello";
       fsArmPkg = if dynamic then pkgs.hello else null;
 
       network = {

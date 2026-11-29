@@ -170,7 +170,9 @@ pub async fn handle(
             package,
             launcher_pid,
             project_root,
+            static_allow,
         } => {
+            let rule_project_root = project_root.is_absolute().then(|| project_root.clone());
             store.register_sandbox_at(
                 &session_id,
                 &package,
@@ -179,6 +181,9 @@ pub async fn handle(
                 peer.pid,
                 project_root,
             )?;
+            store
+                .register_static_allow(&session_id, peer.uid, rule_project_root, static_allow)
+                .await?;
             PolicyStore::blocking(|| store.export_session_filesystem(&session_id));
             Ok(RpcReply::Simple(SimpleOkReply::OK))
         }
@@ -239,7 +244,7 @@ pub async fn handle(
             ))
         }
 
-        RpcRequest::StartFilesystemMonitor { ctx, static_allow } => {
+        RpcRequest::StartFilesystemMonitor { ctx } => {
             let ctx = resolve(&ctx)?;
             let peer_pid = if peer.pid > 0 {
                 peer.pid
@@ -247,9 +252,7 @@ pub async fn handle(
                 ctx.ids.pid().unwrap_or(0)
             };
             Ok(RpcReply::FilesystemMonitor(
-                store
-                    .start_filesystem_monitor(peer_pid, ctx, static_allow)
-                    .await,
+                store.start_filesystem_monitor(peer_pid, ctx).await,
             ))
         }
 

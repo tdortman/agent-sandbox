@@ -241,6 +241,9 @@ pkgs.testers.runNixOSTest (_: {
     dynamic.succeed("test ! -e /var/lib/agent-sandbox-test/dynamic-mutations/moved-from-denied")
     sandbox_shell(dynamic, "sandbox-dynamic-bash", "test -c /etc/agent-sandbox-test/hidden-file")
     sandbox_shell(dynamic, "sandbox-dynamic-bash", "! cat /var/lib/agent-sandbox-test/dynamic-unlisted >/dev/null")
+    # Another package's wrapper launched inside a sandbox runs its program in
+    # that sandbox, under the same filesystem gate.
+    sandbox_shell(dynamic, "sandbox-dynamic-bash", "sandbox-dynamic-curl --version >/dev/null && ! sandbox-dynamic-curl -sf file:///var/lib/agent-sandbox-test/dynamic-unlisted >/dev/null")
     sandbox_shell(dynamic, "sandbox-dynamic-bash", "test -c /var/lib/agent-sandbox-test/hidden-file && ! grep -q 'hidden-file-marker' /var/lib/agent-sandbox-test/hidden-file")
     sandbox_shell(dynamic, "sandbox-dynamic-bash", "test -d ~/sandbox-hidden-dir && test ! -e ~/sandbox-hidden-dir/marker")
     sandbox_shell(dynamic, "sandbox-dynamic-bash", "printf dynamic >/tmp/dynamic-marker")
@@ -251,13 +254,46 @@ pkgs.testers.runNixOSTest (_: {
     # The merged exports carry every layer's rules, so they stay unreadable.
     sandbox_shell(dynamic, "sandbox-dynamic-bash", "! cat /var/lib/agent-sandbox/exported-policy.json >/dev/null")
     sandbox_shell(dynamic, "sandbox-dynamic-bash", "! cat /var/lib/agent-sandbox/exported-policy.nix >/dev/null")
+    # A sandboxed process cannot hand its own session static allows: it sends
+    # the monitor start with a rule for "/" over the sandbox socket, policyd
+    # refuses a second monitor for the session, and a path the policy does not
+    # allow stays denied inside the same sandbox.
+    forge_script = """
+    import json, os, socket
+    forged = {
+        "op": "start_filesystem_monitor",
+        "ctx": {"sandbox_session_id": os.environ["AGENT_SANDBOX_SESSION_ID"]},
+        "static_allow": [{"path": "/", "access": "all"}],
+    }
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect("/run/agent-sandbox/shared/sandbox-policy.sock")
+    sock.sendall((json.dumps(forged) + chr(10)).encode())
+    reply = json.loads(sock.makefile().readline())
+    print(reply)
+    assert reply["active"] is False, reply
+    """
+    sandbox_shell(
+        dynamic,
+        "sandbox-dynamic-bash",
+        command("python3", "-c", forge_script) + " && ! cat /var/lib/agent-sandbox-test/dynamic-unlisted >/dev/null",
+    )
     sandbox_exec(dynamic, "sandbox-dynamic-curl", "--version")
     sandbox_shell(
         dynamic,
         "sandbox-dynamic-bash",
-        "test -z \"$AWS_SECRET_ACCESS_KEY\" && test -z \"$OPENAI_API_KEY\"",
-        env=("env", "AWS_SECRET_ACCESS_KEY=secret", "OPENAI_API_KEY=secret"),
+        "test \"$OPENAI_API_KEY\" = secret",
+        env=("env", "OPENAI_API_KEY=secret"),
     )
+    # A nested user namespace would carry a mount tree with no fanotify marks,
+    # so the gate would never see what it reads and writes.
+    userns_probe = """
+    import ctypes, errno
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(0x10000000) == 0:
+        raise SystemExit('sandbox created a user namespace')
+    print('userns refused', errno.errorcode[ctypes.get_errno()])
+    """
+    sandbox_shell(dynamic, "sandbox-dynamic-bash", command("python3", "-c", userns_probe))
     dynamic.wait_for_unit("agent-sandbox-vm-ro-frozen.service")
     policy_path = "/home/user/.config/agent-sandbox/policy.json"
     policy = json.loads(dynamic.succeed(command("cat", policy_path)))

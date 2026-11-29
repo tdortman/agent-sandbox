@@ -5,16 +5,19 @@ set -euo pipefail
 HOST_IF="@vethHost@"
 LOOPBACK_HANDOFF_IP6="@loopbackHandoffIp6@"
 
-# Same sysctl as interface-run/veth-setup.sh. Without rp_filter=0, replies to 169.254.100.1
-# from the netns are dropped and DNS connections time out.
+# rp_filter is the larger of the `all` and per-interface values, so lowering
+# only the veth cannot beat a stricter `all`; `all` therefore stays at 0 here
+# and in boot.kernel.sysctl, the one host-wide relaxation. `default` is left
+# alone. Without rp_filter=0, replies to 169.254.100.1 from the netns are
+# dropped and DNS connections time out.
 sysctl -w net.ipv4.ip_forward=1
 sysctl -w net.ipv4.conf.all.rp_filter=0
-sysctl -w net.ipv4.conf.default.rp_filter=0
 sysctl -w "net.ipv4.conf.${HOST_IF}.rp_filter=0"
 sysctl -w net.ipv6.conf.all.forwarding=1
 sysctl -w "net.ipv6.conf.${HOST_IF}.forwarding=1"
 
-sysctl -w net.ipv4.conf.all.route_localnet=1
+# route_localnet is the OR of `all` and the interface, so the veth alone
+# lets DNATed packets reach 127.0.0.1 without opening 127/8 elsewhere.
 sysctl -w "net.ipv4.conf.${HOST_IF}.route_localnet=1"
 ip -6 route replace local "${LOOPBACK_HANDOFF_IP6}/128" dev lo
 

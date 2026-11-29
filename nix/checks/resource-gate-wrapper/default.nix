@@ -21,7 +21,6 @@ let
   };
   nonResourceGateWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
-    binary = "hello";
     devicePaths = [ "/dev/agent-sandbox-regression-device" ];
     fsArmPkg = pkgs.hello;
     policyContext = true;
@@ -29,7 +28,6 @@ let
   };
   resourceGateWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
-    binary = "hello";
 
     dbus = {
       enable = true;

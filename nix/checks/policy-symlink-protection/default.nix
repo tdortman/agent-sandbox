@@ -29,7 +29,6 @@ let
   # references the path but the build does not execute it.
   sampleWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
-    binary = "hello";
     fsArmPkg = pkgs.hello;
     packageName = "hello";
     policyContext = true;

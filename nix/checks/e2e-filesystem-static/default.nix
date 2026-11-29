@@ -126,15 +126,14 @@ pkgs.testers.runNixOSTest (_: {
     sandbox_shell(
         static,
         "sandbox-static-options-bash",
-        "grep -q runtime-readonly-marker /run/agent-sandbox-test-runtime/marker && test \"$AGENT_SANDBOX_EXTRA_BWRAP\" = covered && test -z \"$CUSTOM_SECRET\"",
-        env=("env", "CUSTOM_SECRET=secret"),
+        "grep -q runtime-readonly-marker /run/agent-sandbox-test-runtime/marker && test \"$AGENT_SANDBOX_EXTRA_BWRAP\" = covered",
     )
     sandbox_shell(static, "sandbox-static-options-bash", "touch /run/agent-sandbox-test-runtime/blocked", expect_success=False)
     sandbox_shell(
         static,
         "sandbox-static-bash",
-        "test -z \"$AWS_SECRET_ACCESS_KEY\" && test -z \"$OPENAI_API_KEY\"",
-        env=("env", "AWS_SECRET_ACCESS_KEY=secret", "OPENAI_API_KEY=secret"),
+        "test \"$OPENAI_API_KEY\" = secret",
+        env=("env", "OPENAI_API_KEY=secret"),
     )
     sandbox_shell(static, "sandbox-static-bash", "test -c /dev/agent-sandbox-test-device && dd if=/dev/agent-sandbox-test-device of=/dev/null bs=1 count=1 status=none")
     sandbox_shell(

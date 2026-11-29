@@ -22,6 +22,16 @@ pub async fn dispatch(
 ) -> Result<RpcReply, PolicydError> {
     auth::ensure_allowed(role, &req)?;
 
+    // The host sockets are for processes outside every sandbox. A peer that
+    // reaches one from inside a sandbox's user namespace, for instance
+    // through another process's mount namespace, is refused whatever it asks
+    // for.
+    let host_side = matches!(role, SocketRole::Host | SocketRole::UiFd);
+
+    if host_side && store.peer_may_be_sandboxed(peer.pid) {
+        return Err(PolicydError::UnauthorizedRequest);
+    }
+
     if matches!(
         &req,
         RpcRequest::RegisterNetworkFlow { .. }
@@ -353,6 +363,11 @@ mod tests {
                 package: "omp".into(),
                 launcher_pid,
                 project_root: std::path::PathBuf::new(),
+                static_allow: vec![agent_sandbox_core::FilesystemRule::new(
+                    "/srv/launcher-granted",
+                    FileAccess::Read,
+                    "launcher",
+                )],
             },
         )
         .await;
@@ -372,6 +387,27 @@ mod tests {
         assert_eq!(reg.owner_uid, 1000);
         assert_eq!(reg.launcher.pid(), Some(launcher_pid));
         drop(sessions);
+
+        // The static allows the launcher registered with the session apply to
+        // that session only.
+        let granted = std::path::Path::new("/srv/launcher-granted");
+        let session_ctx = |session: &str| {
+            agent_sandbox_core::ResolvedRequestContext::new(
+                agent_sandbox_core::SandboxPaths::default(),
+                agent_sandbox_core::ProcessIds::default(),
+                Some(session.into()),
+            )
+        };
+        assert!(
+            store
+                .static_filesystem_allowed(granted, FileAccess::Read, &session_ctx("sandbox-a"))
+                .await
+        );
+        assert!(
+            !store
+                .static_filesystem_allowed(granted, FileAccess::Read, &session_ctx("sandbox-b"))
+                .await
+        );
 
         // Same-uid peer on the host socket resolves the registered package.
         let own_uid = dispatch(
@@ -691,6 +727,188 @@ mod tests {
         assert!(
             matches!(unmounted, Ok(RpcReply::Simple(_))),
             "{unmounted:?}"
+        );
+    }
+
+    struct FakeProcess {
+        name: &'static str,
+        user_namespace: &'static str,
+    }
+
+    /// A procfs holding only the user namespace link of each process.
+    fn fake_procfs(dir: &tempfile::TempDir, processes: &[FakeProcess]) -> std::path::PathBuf {
+        let root = dir.path().join("proc");
+
+        for process in processes {
+            let namespaces = root.join(process.name).join("ns");
+            std::fs::create_dir_all(&namespaces).expect("create fake process directory");
+            std::os::unix::fs::symlink(process.user_namespace, namespaces.join("user"))
+                .expect("link fake user namespace");
+        }
+
+        root
+    }
+
+    #[tokio::test]
+    async fn host_sockets_refuse_peers_inside_a_sandbox_user_namespace() {
+        const SANDBOXED: u32 = 4_000_000_001;
+        const OUTSIDE: u32 = 4_000_000_002;
+        const GONE: u32 = 4_000_000_003;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let proc_root = fake_procfs(&dir, &[
+            FakeProcess {
+                name: "self",
+                user_namespace: "user:[4026531837]",
+            },
+            FakeProcess {
+                name: "4000000001",
+                user_namespace: "user:[4026532999]",
+            },
+            FakeProcess {
+                name: "4000000002",
+                user_namespace: "user:[4026531837]",
+            },
+        ]);
+        let store = Arc::new(
+            PolicyStore::new(crate::store::test_args(
+                dir.path().join("host.sock"),
+                dir.path().join("sandbox.sock"),
+                dir.path().join("policy.json"),
+                dir.path().join("export.json"),
+                Duration::from_secs(30),
+                false,
+            ))
+            .with_proc_root(proc_root),
+        );
+        let client = PolicyStore::new_client_handle(writer());
+        let peer = |pid| ClientPeer {
+            pid,
+            uid: 1000,
+            gid: 0,
+        };
+        let approve = || RpcRequest::Approve {
+            id: "pending-1".into(),
+            scope: agent_sandbox_core::ApprovalScope::Once,
+            session_id: None,
+            target: None,
+            comment: None,
+            ctx: RequestContext::default(),
+        };
+        let register_ui = || RpcRequest::RegisterUi {
+            ui_client: Some("standalone".into()),
+            resume_session: None,
+            ctx: RequestContext {
+                sandbox_session_id: Some("sandbox-a".into()),
+                ..RequestContext::default()
+            },
+        };
+
+        // A peer in another user namespace, and one whose namespace cannot be
+        // read because it already exited, are refused on both host-side roles.
+        for blocked in [SANDBOXED, GONE] {
+            for request in [approve(), register_ui()] {
+                let result =
+                    dispatch(&store, &client, peer(blocked), SocketRole::Host, request).await;
+
+                assert!(
+                    matches!(result, Err(PolicydError::UnauthorizedRequest)),
+                    "host role, pid {blocked}: {result:?}"
+                );
+            }
+
+            let result =
+                dispatch(&store, &client, peer(blocked), SocketRole::UiFd, approve()).await;
+
+            assert!(
+                matches!(result, Err(PolicydError::UnauthorizedRequest)),
+                "UI fd role, pid {blocked}: {result:?}"
+            );
+        }
+
+        for request in [approve(), register_ui()] {
+            let result = dispatch(&store, &client, peer(OUTSIDE), SocketRole::Host, request).await;
+
+            assert!(
+                !matches!(result, Err(PolicydError::UnauthorizedRequest)),
+                "a peer in policyd's user namespace reaches the handlers: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_cannot_forge_static_allows_or_start_a_second_monitor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let monitor = dir.path().join("fsmon");
+        std::fs::write(&monitor, "#!/bin/sh\necho ready\nexec sleep 5\n")
+            .expect("write monitor stand-in");
+        std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755))
+            .expect("make monitor stand-in executable");
+        let mut args = crate::store::test_args(
+            dir.path().join("host.sock"),
+            dir.path().join("sandbox.sock"),
+            dir.path().join("policy.json"),
+            dir.path().join("export.json"),
+            Duration::from_secs(30),
+            false,
+        );
+        args.fs_monitor_cmd = Some(monitor);
+        let store = Arc::new(PolicyStore::new(args));
+        let client = PolicyStore::new_client_handle(writer());
+        let peer = ClientPeer {
+            pid: std::process::id(),
+            uid: 1000,
+            gid: 0,
+        };
+        let forged = || {
+            agent_sandbox_core::parse_rpc_envelope(
+                r#"{"op":"start_filesystem_monitor","ctx":{"sandbox_session_id":"sandbox-a"},"static_allow":[{"path":"/","access":"all"}]}"#,
+            )
+            .expect("forged monitor start parses")
+            .request
+        };
+
+        let first = dispatch(&store, &client, peer, SocketRole::Sandbox, forged())
+            .await
+            .expect("first monitor start dispatches");
+
+        assert!(
+            matches!(&first, RpcReply::FilesystemMonitor(reply) if reply.active),
+            "{first:?}"
+        );
+
+        let session = agent_sandbox_core::ResolvedRequestContext::new(
+            agent_sandbox_core::SandboxPaths::default(),
+            agent_sandbox_core::ProcessIds::default(),
+            Some("sandbox-a".into()),
+        );
+
+        assert!(
+            !store
+                .static_filesystem_allowed(
+                    std::path::Path::new("/etc/shadow"),
+                    FileAccess::Read,
+                    &session
+                )
+                .await,
+            "a rule smuggled into the monitor start must not allow anything"
+        );
+
+        let second = dispatch(&store, &client, peer, SocketRole::Sandbox, forged())
+            .await
+            .expect("second monitor start dispatches");
+
+        assert!(
+            matches!(
+                &second,
+                RpcReply::FilesystemMonitor(reply)
+                    if !reply.active
+                        && reply.error.as_deref()
+                            == Some("a filesystem monitor already runs for this sandbox")
+            ),
+            "{second:?}"
         );
     }
 }

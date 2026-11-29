@@ -30,7 +30,8 @@ if [[ "${1:-up}" == cleanup ]]; then
 fi
 
 fail_soft() {
-    echo "agent-sandbox verdict gate: $1; continuing without kernel-side denial" >&2
+    # The <3> prefix is the journal's error priority; stderr is info otherwise.
+    echo "<3>agent-sandbox verdict gate: $1; continuing without kernel-side denial" >&2
     cleanup
     exit 0
 }

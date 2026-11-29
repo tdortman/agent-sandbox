@@ -127,7 +127,6 @@ mod tests {
             },
             RpcRequest::StartFilesystemMonitor {
                 ctx: RequestContext::default(),
-                static_allow: vec![],
             },
         ] {
             assert!(
@@ -198,6 +197,7 @@ mod tests {
                 package: "omp".into(),
                 launcher_pid: 0,
                 project_root: std::path::PathBuf::new(),
+                static_allow: vec![],
             },
             RpcRequest::Approve {
                 id: "p1".into(),
@@ -262,7 +262,6 @@ mod tests {
             },
             RpcRequest::StartFilesystemMonitor {
                 ctx: RequestContext::default(),
-                static_allow: vec![],
             },
             RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
@@ -275,6 +274,7 @@ mod tests {
                 package: "omp".into(),
                 launcher_pid: 0,
                 project_root: std::path::PathBuf::new(),
+                static_allow: vec![],
             },
             RpcRequest::Approve {
                 id: "p1".into(),
@@ -380,7 +380,6 @@ mod tests {
             },
             RpcRequest::StartFilesystemMonitor {
                 ctx: RequestContext::default(),
-                static_allow: vec![],
             },
         ] {
             assert!(

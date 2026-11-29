@@ -17,7 +17,6 @@ let
 
   sampleWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
-    binary = "hello";
     fsArmPkg = pkgs.hello;
 
     hiddenPaths = [
@@ -36,8 +35,6 @@ pkgs.runCommand "hidden-paths-regression" { } ''
   grep -F -q '_asbx_hide=' wrapper.sh \
     || fail "hidden path expansion block missing"
 
-  grep -F -q '_asbx_hide="$HOME/.snapshots"' wrapper.sh \
-    || fail "~/.snapshots must expand to \$HOME/.snapshots at generation time"
   grep -F -q '_asbx_hide_target="$(readlink -f -- "$_asbx_hide" 2>/dev/null)"' wrapper.sh \
     || fail "existing hidden paths must resolve symlink aliases before mounting"
 

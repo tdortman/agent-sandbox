@@ -9,11 +9,12 @@
 //! the kill succeeds the registration is dropped as well.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
+    process::Child,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -556,6 +557,10 @@ pub(super) struct ScopeLifecycle {
     /// Sandboxes whose scope was killed, waiting for the store to drop their
     /// registrations; see [`Self::take_ended`].
     ended: Arc<Mutex<Vec<EndedSession>>>,
+    /// Sessions with a filesystem monitor policyd runs, at most one each.
+    monitors: Arc<Mutex<HashSet<String>>>,
+    /// Where the processes' user namespaces are read.
+    proc_root: PathBuf,
 }
 
 struct LauncherWatch {
@@ -581,6 +586,8 @@ impl ScopeLifecycle {
             runtime_root,
             watches: Mutex::new(HashMap::new()),
             ended: Arc::new(Mutex::new(Vec::new())),
+            monitors: Arc::new(Mutex::new(HashSet::new())),
+            proc_root: PathBuf::from("/proc"),
         }
     }
 
@@ -686,6 +693,131 @@ impl ScopeLifecycle {
     /// Kill the scope of `registration`'s launcher; see [`kill_scope`].
     pub(super) fn kill_scope(&self, registration: &SandboxSessionRegistration) -> io::Result<bool> {
         kill_scope(&self.cgroup_root, registration)
+    }
+
+    /// Whether a host-socket peer may be a sandboxed process. Every sandbox
+    /// runs in a user namespace of its own, so a peer outside policyd's is
+    /// one; a peer whose namespace cannot be read is treated the same.
+    pub(super) fn peer_may_be_sandboxed(&self, pid: u32) -> bool {
+        let user_namespace =
+            |process: &str| fs::read_link(self.proc_root.join(process).join("ns/user"));
+
+        match (user_namespace("self"), user_namespace(&pid.to_string())) {
+            (Ok(own), Ok(peer)) => own != peer,
+            _ => true,
+        }
+    }
+
+    /// Record a filesystem monitor for `mount_namespace`. False when the
+    /// namespace already has one.
+    pub(super) fn claim_monitor(&self, mount_namespace: &str) -> bool {
+        self.monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(mount_namespace.to_owned())
+    }
+
+    pub(super) fn release_monitor(&self, mount_namespace: &str) {
+        self.monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(mount_namespace);
+    }
+
+    /// Reap `monitor`, the filesystem monitor of the sandbox in
+    /// `mount_namespace`, whose agent is `agent`. A sandbox runs ungated
+    /// without its monitor, so when the monitor exits while the agent still
+    /// runs the scope of the sandbox's session is killed. The namespace's
+    /// claim is released when the monitor exits.
+    pub(super) fn watch_monitor(
+        &self,
+        monitor: Child,
+        mount_namespace: String,
+        session_id: Option<String>,
+        agent: u32,
+    ) {
+        let watch = MonitorWatch {
+            sessions: Arc::clone(&self.sessions),
+            monitors: Arc::clone(&self.monitors),
+            cgroup_root: self.cgroup_root.clone(),
+            launcher: session_id.as_ref().and_then(|session_id| {
+                self.sessions
+                    .snapshot()
+                    .get(session_id)
+                    .and_then(Launcher::of)
+            }),
+            agent,
+            agent_start_ticks: process_start_time_ticks(agent).filter(|ticks| *ticks > 0),
+            mount_namespace,
+            session_id,
+        };
+
+        std::thread::spawn(move || watch.run(monitor));
+    }
+}
+
+/// What the thread reaping a filesystem monitor needs once the monitor exits.
+struct MonitorWatch {
+    sessions: Arc<SessionRegistrations>,
+    monitors: Arc<Mutex<HashSet<String>>>,
+    cgroup_root: PathBuf,
+    mount_namespace: String,
+    session_id: Option<String>,
+    /// The launcher the session was bound to when the monitor started; a
+    /// session re-registered by another launcher is another sandbox.
+    launcher: Option<Launcher>,
+    agent: u32,
+    agent_start_ticks: Option<u64>,
+}
+
+impl MonitorWatch {
+    fn run(self, mut monitor: Child) {
+        let status = monitor.wait();
+        let session = self.session_id.as_deref().unwrap_or("none");
+
+        self.monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.mount_namespace);
+
+        if !self.agent_running() {
+            info!(session, "filesystem monitor exited with its sandbox");
+            return;
+        }
+
+        error!(
+            session,
+            ?status,
+            "filesystem monitor exited while its sandbox was running; killing the sandbox"
+        );
+
+        let registration = self.session_id.as_ref().and_then(|session_id| {
+            self.sessions
+                .snapshot()
+                .get(session_id)
+                .filter(|registration| Launcher::of(registration) == self.launcher)
+                .cloned()
+        });
+
+        match registration.map_or(Ok(false), |registration| {
+            kill_scope(&self.cgroup_root, &registration)
+        }) {
+            Ok(true) => info!(session, "killed the sandbox scope"),
+            Ok(false) => error!(
+                session,
+                "the sandbox has no scope to kill and keeps running without its monitor"
+            ),
+            Err(error) => error!(
+                %error,
+                session,
+                "cannot kill the sandbox scope; it keeps running without its monitor"
+            ),
+        }
+    }
+
+    fn agent_running(&self) -> bool {
+        self.agent_start_ticks
+            .is_some_and(|ticks| process_start_time_ticks(self.agent) == Some(ticks))
     }
 }
 
@@ -860,6 +992,19 @@ impl PolicyStore {
                 Launcher::of(registration).is_some()
                     && self.lifecycle.dies_with_launcher(registration, pid)
             })
+    }
+
+    /// Whether a host-socket peer may be a sandboxed process; see
+    /// [`ScopeLifecycle::peer_may_be_sandboxed`].
+    pub(crate) fn peer_may_be_sandboxed(&self, pid: u32) -> bool {
+        self.lifecycle.peer_may_be_sandboxed(pid)
+    }
+
+    /// Read process user namespaces from `proc_root` instead of `/proc`.
+    #[cfg(test)]
+    pub(crate) fn with_proc_root(mut self, proc_root: PathBuf) -> Self {
+        self.lifecycle.proc_root = proc_root;
+        self
     }
 
     /// Drop the registrations of sandboxes whose scope was killed after their
@@ -1508,6 +1653,54 @@ mod tests {
 
         sandbox.end_launcher();
         eventually(|| sandbox.kill_file() == "1").await;
+    }
+
+    /// A sandbox runs ungated without its filesystem monitor, so a monitor
+    /// that exits while the agent still runs takes the scope with it.
+    #[tokio::test]
+    async fn a_monitor_that_dies_under_a_running_sandbox_kills_its_scope() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use fixture::{FakeSandbox, eventually, store_over};
+
+        let sandbox = FakeSandbox::start();
+        let mut store = store_over(sandbox.root());
+        let uid = nix::unistd::getuid().as_raw();
+        let monitor = sandbox.root().join("fsmon");
+
+        fs::write(&monitor, "#!/bin/sh\necho ready\nsleep 2\n").expect("write monitor stand-in");
+        fs::set_permissions(&monitor, fs::Permissions::from_mode(0o755))
+            .expect("make monitor stand-in executable");
+        store.args.fs_monitor_cmd = Some(monitor);
+
+        store
+            .register_sandbox("s", "omp", uid, sandbox.launcher_pid(), sandbox.peer)
+            .expect("register sandbox");
+        sandbox.record_scope(&store, "s");
+
+        let context = ResolvedRequestContext::new(
+            SandboxPaths::default(),
+            ProcessIds::default(),
+            Some("s".into()),
+        );
+        let started = store
+            .start_filesystem_monitor(sandbox.peer, context.clone())
+            .await;
+
+        assert!(started.active, "{started:?}");
+        assert_eq!(sandbox.kill_file(), "", "the sandbox runs with its monitor");
+
+        let second = store
+            .start_filesystem_monitor(sandbox.peer, context.clone())
+            .await;
+
+        assert!(!second.active, "a session has one monitor at a time");
+
+        eventually(|| sandbox.kill_file() == "1").await;
+
+        let restarted = store.start_filesystem_monitor(sandbox.peer, context).await;
+
+        assert!(restarted.active, "the claim ends with the monitor");
     }
 
     fn is_registered(store: &PolicyStore, id: &str) -> bool {

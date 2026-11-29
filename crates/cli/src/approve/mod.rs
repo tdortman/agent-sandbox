@@ -168,6 +168,11 @@ enum Command {
         /// empty means the session has no project root.
         #[arg(long, value_name = "DIR")]
         project_root: Option<PathBuf>,
+
+        /// JSON array of filesystem rules the launcher grants the session
+        /// statically. Omitted means none.
+        #[arg(long, value_name = "JSON")]
+        static_allow: Option<String>,
     },
 
     /// Deny a pending request and persist the deny rule at the requested scope.
@@ -265,8 +270,15 @@ async fn dispatch(socket: &Path, command: Command) -> Result<(), ApproveCliError
             package,
             launcher_pid,
             project_root,
+            static_allow,
         } => {
-            let req = register_sandbox_request(session_id, package, launcher_pid, project_root);
+            let req = register_sandbox_request(
+                session_id,
+                package,
+                launcher_pid,
+                project_root,
+                static_allow.as_deref(),
+            )?;
             print_json(&rpc(socket, req).await?)
         }
 
@@ -299,13 +311,18 @@ fn register_sandbox_request(
     package: String,
     launcher_pid: u32,
     project_root: Option<PathBuf>,
-) -> RpcRequest {
-    RpcRequest::RegisterSandbox {
+    static_allow: Option<&str>,
+) -> Result<RpcRequest, serde_json::Error> {
+    Ok(RpcRequest::RegisterSandbox {
         session_id,
         package,
         launcher_pid,
         project_root: project_root.unwrap_or_default(),
-    }
+        static_allow: static_allow
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default(),
+    })
 }
 
 async fn handle_approve_http(
@@ -569,7 +586,9 @@ mod tests {
             "omp".into(),
             1234,
             Some("/work/project".into()),
-        );
+            Some(r#"[{"path":"/nix/store","access":"all"}]"#),
+        )
+        .expect("build register request");
 
         match &req {
             RpcRequest::RegisterSandbox {
@@ -577,11 +596,14 @@ mod tests {
                 package,
                 launcher_pid,
                 project_root,
+                static_allow,
             } => {
                 assert_eq!(session_id, "sandbox-1");
                 assert_eq!(package, "omp");
                 assert_eq!(*launcher_pid, 1234);
                 assert_eq!(project_root, std::path::Path::new("/work/project"));
+                assert_eq!(static_allow.len(), 1);
+                assert_eq!(static_allow[0].path, std::path::Path::new("/nix/store"));
             }
 
             _ => panic!("expected RegisterSandbox request"),

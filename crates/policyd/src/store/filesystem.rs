@@ -10,8 +10,8 @@ use std::{
 
 use agent_sandbox_core::{
     ApprovalScope, ApprovalTarget, FileAccess, FilesystemCheckReply, FilesystemMonitorReply,
-    FilesystemRule, FilesystemRuleKey, InodeIdentity, ResolvedRequestContext, RpcReply,
-    ScopeActionReply, Verdict, VerdictSource, expand_policy_path,
+    FilesystemRule, FilesystemRuleKey, InodeIdentity, ProcessIds, ResolvedRequestContext, RpcReply,
+    SandboxPaths, ScopeActionReply, Verdict, VerdictSource, expand_policy_path, home_from_uid,
     normalize_directory_traverse_access,
 };
 use tokio::sync::oneshot;
@@ -50,11 +50,11 @@ fn wait_fsmon_ready(stdout: std::process::ChildStdout) -> Result<(), String> {
     }
 }
 
-/// Wait for `child` on its own thread so an exited monitor never lingers as a
-/// zombie. A monitor that never became ready is killed first.
-fn reap_in_background(mut child: Child, kill: bool) {
+/// Kill `child` and wait for it on its own thread so a monitor that never
+/// became ready does not linger as a zombie.
+fn reap_in_background(mut child: Child) {
     std::thread::spawn(move || {
-        if kill && let Err(error) = child.kill() {
+        if let Err(error) = child.kill() {
             tracing::debug!(%error, "fsmon already exited before kill");
         }
 
@@ -84,35 +84,102 @@ fn expand_static_allow_rules(
 }
 
 impl PolicyStore {
+    /// Record the static allows the launcher of `session_id` grants it. They
+    /// arrive only with a registration on the host socket: a sandbox process
+    /// cannot reach it, so it cannot widen its own allows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `rules` holds more than [`MAX_STATIC_ALLOW_RULES`]
+    /// rules or the expansion task fails.
+    pub(crate) async fn register_static_allow(
+        &self,
+        session_id: &str,
+        owner_uid: u32,
+        project_root: Option<PathBuf>,
+        rules: Vec<FilesystemRule>,
+    ) -> Result<(), PolicydError> {
+        if rules.len() > MAX_STATIC_ALLOW_RULES {
+            return Err(PolicydError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "too many filesystem static allow rules",
+            )));
+        }
+
+        let home = home_from_uid(Some(owner_uid)).map(PathBuf::from);
+        let rules = tokio::task::spawn_blocking(move || {
+            expand_static_allow_rules(&rules, home.as_deref(), project_root.as_deref())
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+
+        self.store_sandbox_static_allow(
+            &ResolvedRequestContext::new(
+                SandboxPaths::default(),
+                ProcessIds::default(),
+                Some(session_id.to_owned()),
+            ),
+            rules,
+        )
+        .await;
+
+        Ok(())
+    }
+
     /// Spawn the filesystem monitor for a sandbox, wait for it to signal
-    /// readiness, and return a reply.
+    /// readiness, and return a reply. Fanotify marks belong to one mount
+    /// namespace, so each namespace has one monitor at a time; a sandbox
+    /// cannot create another namespace to ask for more.
     pub async fn start_filesystem_monitor(
         &self,
         peer_pid: u32,
         ctx: ResolvedRequestContext,
-        static_allow: Vec<FilesystemRule>,
     ) -> FilesystemMonitorReply {
-        let cmd = match &self.args.fs_monitor_cmd {
-            Some(c) => c.clone(),
-            None => {
-                return FilesystemMonitorReply::failed("fs_monitor_cmd not configured");
-            }
+        let Some(cmd) = self.args.fs_monitor_cmd.clone() else {
+            return FilesystemMonitorReply::failed("fs_monitor_cmd not configured");
         };
 
         if peer_pid == 0 {
             return FilesystemMonitorReply::failed("cannot determine monitor target pid");
         }
 
-        if static_allow.len() > MAX_STATIC_ALLOW_RULES {
-            return FilesystemMonitorReply::failed("too many filesystem static allow rules");
+        let Ok(mount_namespace) = std::fs::read_link(format!("/proc/{peer_pid}/ns/mnt")) else {
+            return FilesystemMonitorReply::failed(
+                "cannot read the monitor target's mount namespace",
+            );
+        };
+        let mount_namespace = mount_namespace.to_string_lossy().into_owned();
+
+        if !self.lifecycle.claim_monitor(&mount_namespace) {
+            return FilesystemMonitorReply::failed(
+                "a filesystem monitor already runs for this sandbox",
+            );
         }
 
+        let reply = self
+            .spawn_filesystem_monitor(&cmd, peer_pid, &ctx, &mount_namespace)
+            .await;
+
+        if !reply.active {
+            self.lifecycle.release_monitor(&mount_namespace);
+        }
+
+        reply
+    }
+
+    async fn spawn_filesystem_monitor(
+        &self,
+        cmd: &Path,
+        peer_pid: u32,
+        ctx: &ResolvedRequestContext,
+        mount_namespace: &str,
+    ) -> FilesystemMonitorReply {
+        let session_id = ctx.sandbox_session_id.as_deref();
         let cwd = ctx.paths.cwd_path();
         let home = ctx.paths.home_path();
         let project_root = ctx.paths.project_root_path();
-        let sandbox_session_id = ctx.sandbox_session_id.clone();
         let socket_str = self.args.sandbox_socket.to_string_lossy().to_string();
-        let mut command = Command::new(&cmd);
+        let mut command = Command::new(cmd);
 
         command
             .arg("--pid")
@@ -137,7 +204,7 @@ impl PolicyStore {
         // sandbox, which it does by killing the launcher; that stops every
         // process only when policyd kills the launcher's scope in turn.
         let ignore_static_allows = self.args.fs_ignore_static_allows
-            && self.launcher_scope_stops_sandbox(sandbox_session_id.as_deref(), peer_pid);
+            && self.launcher_scope_stops_sandbox(session_id, peer_pid);
 
         command
             .arg("--fs-ignore-static-allows")
@@ -146,30 +213,9 @@ impl PolicyStore {
             } else {
                 "false"
             });
-        let static_allow_input = static_allow.clone();
-        let home_for_expand = home.clone();
-        let project_root_for_expand = project_root.clone();
 
-        let static_allow = match tokio::task::spawn_blocking(move || {
-            expand_static_allow_rules(
-                &static_allow_input,
-                home_for_expand.as_deref(),
-                project_root_for_expand.as_deref(),
-            )
-        })
-        .await
-        {
-            Ok(rules) => rules,
-            Err(err) => {
-                tracing::error!(error = %err, "expand static allow panicked");
-                return FilesystemMonitorReply::failed("internal error expanding static allow");
-            }
-        };
-
-        self.store_sandbox_static_allow(&ctx, static_allow).await;
-
-        if let Some(sandbox_session_id) = &sandbox_session_id {
-            command.env("AGENT_SANDBOX_SESSION_ID", sandbox_session_id);
+        if let Some(session_id) = session_id {
+            command.env("AGENT_SANDBOX_SESSION_ID", session_id);
         }
 
         let mut child = match command.spawn() {
@@ -182,7 +228,7 @@ impl PolicyStore {
 
         let Some(stdout) = child.stdout.take() else {
             tracing::error!("fsmon stdout not captured");
-            reap_in_background(child, true);
+            reap_in_background(child);
             return FilesystemMonitorReply::failed("stdout not captured");
         };
 
@@ -197,9 +243,14 @@ impl PolicyStore {
         match result {
             Ok(Ok(Ok(()))) => {
                 tracing::info!(peer_pid, "fsmon ready");
-                reap_in_background(child, false);
+                self.lifecycle.watch_monitor(
+                    child,
+                    mount_namespace.to_owned(),
+                    session_id.map(str::to_owned),
+                    peer_pid,
+                );
 
-                if let Some(session_id) = &sandbox_session_id {
+                if let Some(session_id) = session_id {
                     self.record_export_reader(session_id, peer_pid);
                 }
 
@@ -207,18 +258,18 @@ impl PolicyStore {
             }
 
             Ok(Ok(Err(err))) => {
-                reap_in_background(child, true);
+                reap_in_background(child);
                 FilesystemMonitorReply::failed(format!("ready wait failed: {err}"))
             }
 
             Ok(Err(err)) => {
                 tracing::error!(error = %err, "fsmon ready wait panicked");
-                reap_in_background(child, true);
+                reap_in_background(child);
                 FilesystemMonitorReply::failed("internal error waiting for fsmon")
             }
 
             Err(_) => {
-                reap_in_background(child, true);
+                reap_in_background(child);
                 FilesystemMonitorReply::failed("fsmon ready timeout")
             }
         }
