@@ -35,8 +35,9 @@ use crate::freeze::cgroup_frozen;
 
 /// Bytes held back for classification: leading empty lines, the longest
 /// method token the sniffer considers, its space and an absolute-form target
-/// opener (`https://`).
-const PEEK_LEN: usize = 32;
+/// opener (`https://`). Padding beyond this many bytes leaves the stream
+/// unclassified, which is raw passthrough.
+const PEEK_LEN: usize = 512;
 
 /// How long a silent client may stay unfrozen before the stream is assumed
 /// to carry a server-first raw protocol (SMTP greeting, MySQL handshake, ...).
@@ -190,6 +191,13 @@ mod tests {
             "silent streams wait out the deadline before passthrough"
         );
         client.abort();
+    }
+
+    #[tokio::test]
+    async fn peek_sees_a_request_behind_padding() {
+        let mut request = b"\r\n".repeat(40);
+        request.extend(b"GET / HTTP/1.1\r\nHost: x\r\n");
+        assert_eq!(peeked(&request).await, TcpSniff::Http);
     }
 
     #[tokio::test]

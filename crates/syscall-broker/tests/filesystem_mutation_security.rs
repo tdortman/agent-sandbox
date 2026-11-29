@@ -362,36 +362,54 @@ fn symlink_checks_target_read_and_linkpath_write() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn single_path_mutation_syscalls_require_write_access() {
-    struct SyscallCase {
-        nr: libc::c_long,
-        path: &'static str,
-    }
-    for case in [
-        SyscallCase {
-            nr: nr::UNLINK,
-            path: "/tmp/gone",
-        },
-        SyscallCase {
-            nr: nr::TRUNCATE,
-            path: "/tmp/file",
-        },
-    ] {
-        let SyscallCase {
-            nr: syscall_nr,
-            path,
-        } = case;
-        let checks = filesystem_checks(&notif_with_path_args(syscall_nr, &[path]));
+fn unlink_requires_write_access() {
+    let path = "/tmp/gone";
+    let checks = filesystem_checks(&notif_with_path_args(nr::UNLINK, &[path]));
 
-        assert_eq!(
-            checks,
-            vec![FilesystemCheck {
-                path: PathBuf::from(path),
-                access: FileAccess::Write,
-            }],
-            "syscall {syscall_nr} must require write on the affected path"
-        );
-    }
+    assert_eq!(
+        checks,
+        vec![FilesystemCheck {
+            path: PathBuf::from(path),
+            access: FileAccess::Write,
+        }],
+        "unlink must require write on the affected path"
+    );
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn truncate_pins_the_resolved_file_and_requires_write_access() {
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temp dir")
+        .join(format!("broker-truncate-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("temporary directory");
+    let file = dir.join("file");
+    let alias = dir.join("alias");
+    std::fs::write(&file, b"data").expect("file");
+    std::os::unix::fs::symlink(&file, &alias).expect("alias");
+
+    let notif = notif_with_path_args(nr::TRUNCATE, &[&alias.to_string_lossy()]);
+    let target = target_from_notification(&notif).expect("classify truncate");
+    let missing = target_from_notification(&notif_with_path_args(nr::TRUNCATE, &[&dir
+        .join("missing")
+        .to_string_lossy()]))
+    .expect("classify missing truncate");
+    std::fs::remove_dir_all(&dir).expect("remove temporary directory");
+
+    let Some(SyscallTarget::Filesystem(FilesystemTarget {
+        checks,
+        operation: FilesystemMutation::Truncate { .. },
+    })) = target
+    else {
+        panic!("expected pinned truncate");
+    };
+
+    assert_eq!(checks, vec![FilesystemCheck {
+        path: file,
+        access: FileAccess::Write,
+    }]);
+    assert!(matches!(missing, Some(SyscallTarget::Errno(libc::ENOENT))));
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

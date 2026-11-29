@@ -546,6 +546,53 @@ let
     print(proxy.succeed("systemctl show --property=MainPID,ActiveState,SubState,ExecMainCode,ExecMainStatus agent-sandbox-proxy.service; systemctl --no-pager --full status agent-sandbox-proxy.service || true"))
     print(proxy.succeed("ip netns exec agent-sandbox sh -c 'cat /proc/net/tcp; cat /proc/net/tcp6'"))
     print(proxy.succeed("ip netns exec agent-sandbox ${lib.getExe pkgs.nftables} -a list table inet agent_sandbox_proxy_tproxy"))
+    # With the proxy stopped and no interception table in the namespace (the
+    # state of a proxy that never came up), external TCP must still fail: the
+    # sandbox chain accepts TCP only from the proxy or via its mark.
+    netns_exec = "ip netns exec agent-sandbox"
+    netns_nft = f"{netns_exec} ${lib.getExe pkgs.nftables}"
+    proxy.succeed("systemctl stop agent-sandbox-proxy.service")
+    proxy.succeed(f"{netns_nft} delete table inet agent_sandbox_proxy_tproxy || true")
+    proxy.fail(f"{netns_nft} list table inet agent_sandbox_proxy_tproxy")
+    proxy.fail("systemctl is-active --quiet agent-sandbox-proxy.service")
+    sandbox_shell(proxy, "sandbox-proxy-bash", "true", wrapper=session_wrapper)
+    sandbox_exec(proxy, "sandbox-proxy-curl", "--fail", "--silent", "--show-error", "--max-time", "5", "http://169.254.100.1:8008/allowed", wrapper=session_wrapper, expect_success=False)
+    # The proxy can find its port still held just after a stop; systemd
+    # restarts it, and the route unit starts once it is up.
+    proxy.wait_until_succeeds("systemctl start agent-sandbox-proxy-route.service", timeout=120)
+    proxy.wait_for_unit("agent-sandbox-proxy.service", timeout=120)
+    proxy.wait_for_unit("agent-sandbox-proxy-route.service", timeout=120)
+    sandbox_shell(proxy, "sandbox-proxy-bash", "curl --fail --silent --show-error --max-time 30 http://169.254.100.1:8008/allowed | grep -q allowed-get", wrapper=session_wrapper)
+
+    # A TCP segment to the handoff address without a SYN has no judged flow
+    # behind it. A repair-mode socket sends one without a handshake (19 is
+    # TCP_REPAIR). Without the handoff chain's drop rule the segment reaches
+    # the host, which answers with a reset; with the rule nothing comes back.
+    bare_ack = (
+        "import select, socket\n"
+        "s = socket.socket()\n"
+        "s.setsockopt(socket.IPPROTO_TCP, 19, 1)\n"
+        "s.connect(('127.0.0.2', 18094))\n"
+        "try:\n"
+        "    s.setsockopt(socket.IPPROTO_TCP, 19, 0)\n"
+        "    s.send(b'x')\n"
+        "    reset = bool(select.select([s], [], [], 3)[0])\n"
+        "except ConnectionResetError:\n"
+        "    reset = True\n"
+        "print('reset' if reset else 'silent')\n"
+    )
+    bare_ack_probe = f"{netns_exec} ${pkgs.python3}/bin/python -c {shlex.quote(bare_ack)}"
+    handoff_drop = "ip daddr 127.0.0.2 meta l4proto tcp drop"
+    drop_handle = proxy.succeed(
+        f"{netns_nft} -a list chain inet agent_sandbox handoff | sed -n 's/.*{handoff_drop} # handle //p'"
+    ).strip()
+    assert drop_handle.isdigit(), f"handoff drop rule not found: {drop_handle!r}"
+    proxy.succeed(f"{netns_nft} delete rule inet agent_sandbox handoff handle {drop_handle}")
+    unguarded = proxy.succeed(bare_ack_probe).strip()
+    proxy.succeed(f"{netns_nft} add rule inet agent_sandbox handoff {handoff_drop}")
+    assert unguarded == "reset", f"bare ACK without the drop rule got {unguarded!r}"
+    guarded = proxy.succeed(bare_ack_probe).strip()
+    assert guarded == "silent", f"bare ACK to the handoff address got {guarded!r}"
   '';
 in
 {

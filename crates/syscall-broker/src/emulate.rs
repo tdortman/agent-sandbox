@@ -21,7 +21,7 @@ use agent_sandbox_syscall_broker::{
 };
 use agent_sandbox_sysutil::{
     connect_raw, ftruncate, is_socket_connected, linkat, mkdirat, mknodat, renameat, sendmsg_raw,
-    sendto_raw, socket_type, symlinkat, truncate, unlinkat,
+    sendto_raw, socket_type, symlinkat, unlinkat,
 };
 use tracing::{debug, info};
 
@@ -325,19 +325,23 @@ fn apply_mutation(
         CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
     }
 
-    /// Absolute name of `path` for syscalls that take no directory argument.
-    fn path_at(resolver: &Resolver, dir: &MutationDir, path: &[u8]) -> Vec<u8> {
-        if path.starts_with(b"/") {
-            return path.to_vec();
+    /// Truncate the file `file` pins. An `O_PATH` handle cannot be written, so
+    /// it is reopened through procfs, which reaches the pinned inode without
+    /// walking its name again. Mirrors `truncate(2)`: only regular files.
+    fn truncate_pinned(resolver: &Resolver, file: &OwnedFd, len: i64) -> io::Result<()> {
+        match nix::sys::stat::fstat(file)?.st_mode & libc::S_IFMT {
+            libc::S_IFREG => {}
+            libc::S_IFDIR => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
+            _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
         }
 
-        let mut resolved = resolver
-            .self_fd(dir.as_fd())
-            .into_os_string()
-            .into_encoded_bytes();
-        resolved.push(b'/');
-        resolved.extend_from_slice(path);
-        resolved
+        let writer = nix::fcntl::open(
+            &resolver.self_fd(file.as_fd()),
+            nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+
+        ftruncate(&writer, len as libc::off_t)
     }
 
     let result = match &target.operation {
@@ -386,10 +390,7 @@ fn apply_mutation(
             let path = cstring(path)?;
             unlinkat(dir, &path, flags.cast_signed())
         }
-        FilesystemMutation::Truncate { dir, path, len } => {
-            let path = cstring(&path_at(resolver, dir, path))?;
-            truncate(&path, *len as libc::off_t)
-        }
+        FilesystemMutation::Truncate { file, len } => truncate_pinned(resolver, file, *len),
         FilesystemMutation::Ftruncate { fd, len } => ftruncate(fd, *len as libc::off_t),
         FilesystemMutation::Mkdir { dir, path, mode } => {
             let path = cstring(path)?;
@@ -439,7 +440,7 @@ mod tests {
         target_from_notification,
     };
 
-    use super::{Completion, plan_resource};
+    use super::{Completion, apply_mutation, plan_resource};
 
     struct Fixture {
         dir: PathBuf,
@@ -717,5 +718,46 @@ mod tests {
             target_from_notification(&Resolver::default(), &notif),
             Ok(Some(SyscallTarget::Errno(libc::EACCES)))
         ));
+    }
+
+    #[test]
+    fn truncate_emulation_acts_on_the_classified_file() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let fixture = Fixture::new("truncate");
+        let approved = fixture.dir.join("approved");
+        let other = fixture.dir.join("other");
+        std::fs::write(&approved, b"approved").expect("approved file");
+        std::fs::write(&other, b"other").expect("other file");
+        let name = std::ffi::CString::new(approved.as_os_str().as_bytes()).expect("name");
+        let notif = SeccompNotif {
+            pid: std::process::id(),
+            data: SeccompData {
+                nr: i32::try_from(nr::TRUNCATE).expect("syscall number"),
+                args: [name.as_ptr() as u64, 0, 0, 0, 0, 0],
+                ..SeccompData::default()
+            },
+            ..SeccompNotif::default()
+        };
+
+        let Some(SyscallTarget::Filesystem(target)) =
+            target_from_notification(&Resolver::default(), &notif).expect("classify")
+        else {
+            panic!("expected a filesystem target");
+        };
+
+        // While the approval is pending the tracee moves the approved file
+        // away and plants a symlink to another file under its name.
+        std::fs::rename(&approved, fixture.dir.join("moved")).expect("move approved file");
+        std::os::unix::fs::symlink(&other, &approved).expect("plant symlink");
+
+        let completion = apply_mutation(&Resolver::default(), &notif, &target).expect("emulate");
+
+        assert!(matches!(completion, Completion::Return(0)));
+        assert_eq!(std::fs::read(&other).expect("other file"), b"other");
+        assert_eq!(
+            std::fs::read(fixture.dir.join("moved")).expect("moved"),
+            b""
+        );
     }
 }

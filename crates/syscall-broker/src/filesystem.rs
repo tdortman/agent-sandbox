@@ -23,7 +23,7 @@ use crate::{
     SeccompNotif, SyscallTarget,
     capture::at_fdcwd_arg,
     errno_target,
-    pinning::{DirBase, Resolver},
+    pinning::{DirBase, Resolver, pin_at},
 };
 
 /// Captured operation semantics for a filesystem mutation. Pointer-bearing
@@ -107,11 +107,9 @@ pub enum FilesystemMutation {
 
     /// Truncate a named file.
     Truncate {
-        /// Captured cwd descriptor.
-        dir: MutationDir,
-
-        /// Captured pathname bytes.
-        path: Vec<u8>,
+        /// `O_PATH` handle of the file the policy check named; the name is
+        /// never looked up again.
+        file: OwnedFd,
 
         /// Requested length.
         len: i64,
@@ -491,15 +489,28 @@ fn target_from_unlink(resolver: &Resolver, notif: &SeccompNotif) -> io::Result<S
 fn target_from_truncate(resolver: &Resolver, notif: &SeccompNotif) -> io::Result<SyscallTarget> {
     let len = i64::try_from(notif.data.args[1])
         .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+    let captured = capture_path(resolver, notif, at_fdcwd_arg(), notif.data.args[0])?;
+    let file = pin_at(&captured.dir, Path::new(OsStr::from_bytes(&captured.raw)))?;
 
-    single_path_target(
-        resolver,
-        notif,
-        at_fdcwd_arg(),
-        notif.data.args[0],
-        |dir, path| FilesystemMutation::Truncate { dir, path, len },
-        FileAccess::Write,
-    )
+    Ok(filesystem_target(
+        vec![FilesystemCheck {
+            path: pinned_check_path(resolver, &file)?,
+            access: FileAccess::Write,
+        }],
+        FilesystemMutation::Truncate { file, len },
+    ))
+}
+
+/// Policy path for a pinned file: the resolved path its procfs link names.
+fn pinned_check_path(resolver: &Resolver, fd: &OwnedFd) -> io::Result<PathBuf> {
+    let path = resolver.fd_link(fd.as_fd())?;
+
+    // An ordinary fd link already names the resolved, frozen file description.
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
+        return Ok(resolver.normalize_path(&path));
+    }
+
+    Ok(path)
 }
 
 fn is_anonymous_memory_file(fd: &OwnedFd) -> io::Result<bool> {
@@ -571,12 +582,7 @@ fn target_from_ftruncate(resolver: &Resolver, notif: &SeccompNotif) -> io::Resul
         ));
     }
 
-    let mut path = resolver.fd_link(fd.as_fd())?;
-
-    // An ordinary fd link already names the resolved, frozen file description.
-    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
-        path = resolver.normalize_path(&path);
-    }
+    let path = pinned_check_path(resolver, &fd)?;
 
     Ok(filesystem_target(
         vec![FilesystemCheck {

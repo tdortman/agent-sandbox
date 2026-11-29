@@ -20,7 +20,8 @@ impl NormalizedNotification {
         Self::Continue
     }
 
-    pub const fn classification_failure(error: io::Error, transient: bool) -> Self {
+    pub fn classification_failure(error: io::Error) -> Self {
+        let transient = agent_sandbox_syscall_broker::is_transient_tracee_io_err(&error);
         Self::ClassificationFailure { error, transient }
     }
 }
@@ -46,8 +47,8 @@ pub enum ResponsePlan {
     /// Let the kernel run the policy-socket connect the broker itself needs.
     ContinuePolicySocket,
 
-    /// Tracee memory was unreadable for a routine reason (the tracee raced
-    /// away); let the kernel run the syscall and fail it itself.
+    /// The tracee is gone, so its memory was unreadable; let the kernel run
+    /// the syscall and fail it itself.
     ContinueTransient,
 
     DenyErrno {
@@ -235,10 +236,7 @@ pub fn normalize_or_failure(resolver: &Resolver, notif: &SeccompNotif) -> Normal
     match normalize(resolver, notif) {
         Ok(facts) => facts,
 
-        Err(error) => {
-            let transient = agent_sandbox_syscall_broker::is_transient_tracee_io_err(&error);
-            NormalizedNotification::classification_failure(error, transient)
-        }
+        Err(error) => NormalizedNotification::classification_failure(error),
     }
 }
 
@@ -329,10 +327,9 @@ mod tests {
                 None,
                 0,
                 Duration::from_secs(1),
-                NormalizedNotification::classification_failure(
-                    io::Error::from_raw_os_error(libc::EINVAL),
-                    false,
-                ),
+                NormalizedNotification::classification_failure(io::Error::from_raw_os_error(
+                    libc::EINVAL
+                )),
             )
             .await,
             ResponsePlan::DenyErrno {
@@ -340,16 +337,36 @@ mod tests {
             }
         ));
 
+        for errno in [libc::EPERM, libc::EACCES] {
+            assert!(
+                matches!(
+                    decide(
+                        &mut client,
+                        None,
+                        0,
+                        Duration::from_secs(1),
+                        NormalizedNotification::classification_failure(
+                            io::Error::from_raw_os_error(errno)
+                        ),
+                    )
+                    .await,
+                    ResponsePlan::DenyErrno {
+                        errno: libc::EACCES
+                    }
+                ),
+                "unreadable tracee memory ({errno}) must deny"
+            );
+        }
+
         assert!(matches!(
             decide(
                 &mut client,
                 None,
                 0,
                 Duration::from_secs(1),
-                NormalizedNotification::classification_failure(
-                    io::Error::from_raw_os_error(libc::ESRCH),
-                    true,
-                ),
+                NormalizedNotification::classification_failure(io::Error::from_raw_os_error(
+                    libc::ESRCH
+                )),
             )
             .await,
             ResponsePlan::ContinueTransient

@@ -90,7 +90,7 @@ pub async fn dispatch_notification_with_mode(
         } else if super::is_open_family_syscall(notif.data.nr) {
             info!(error = %error, syscall = notif.data.nr, pid = notif.pid, "failed to classify open-family syscall; denying before fanotify");
         } else {
-            warn!(error = %error, syscall = notif.data.nr, pid = notif.pid, "failed to parse syscall target");
+            warn!(error = %error, syscall = notif.data.nr, pid = notif.pid, "failed to read or parse syscall target; denying");
         }
     }
 

@@ -35,11 +35,15 @@ pub enum CertificateError {
     IssuedKey,
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct CertificateCacheKey {
     server_name: String,
     algorithm: LeafKeyAlgorithm,
 }
+
+/// Upper bound on cached leaf certificates, so SNI names chosen by a client
+/// cannot grow the cache without limit.
+const CERTIFICATE_CACHE_CAPACITY: usize = 512;
 
 /// Issues and caches leaf certificates signed by a loaded interception CA.
 #[derive(Clone)]
@@ -157,10 +161,22 @@ impl CertificateIssuer {
             private_key: Arc::new(private_key),
         });
 
-        self.cache
+        let mut cache = self
+            .cache
             .lock()
-            .map_err(|_| CertificateError::MissingCertificate)?
-            .insert(cache_key, issued.clone());
+            .map_err(|_| CertificateError::MissingCertificate)?;
+
+        // shortcut: evicts an arbitrary entry, not the least recently used;
+        // upgrade if hit rate matters.
+        if cache.len() >= CERTIFICATE_CACHE_CAPACITY
+            && !cache.contains_key(&cache_key)
+            && let Some(evicted) = cache.keys().next().cloned()
+        {
+            cache.remove(&evicted);
+        }
+
+        cache.insert(cache_key, issued.clone());
+        drop(cache);
 
         Ok(issued)
     }
@@ -174,7 +190,7 @@ fn normalize_server_name(server_name: &str) -> String {
 mod tests {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 
-    use super::{CertificateIssuer, normalize_server_name};
+    use super::{CERTIFICATE_CACHE_CAPACITY, CertificateIssuer, normalize_server_name};
 
     #[test]
     fn issued_leaves_carry_authority_key_identifier() {
@@ -200,5 +216,29 @@ mod tests {
     #[test]
     fn normalizes_sni_names_for_cache_keys() {
         assert_eq!(normalize_server_name("Example.COM."), "example.com");
+    }
+
+    #[test]
+    fn certificate_cache_stays_bounded_and_serves_fresh_names() {
+        let ca_key = KeyPair::generate().expect("CA key");
+        let mut ca_params = CertificateParams::new(Vec::new()).expect("CA params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
+        let issuer =
+            CertificateIssuer::from_pem(&ca.pem(), &ca_key.serialize_pem()).expect("issuer");
+
+        for index in 0..=CERTIFICATE_CACHE_CAPACITY + 8 {
+            issuer
+                .issue(&format!("host-{index}.example"))
+                .expect("leaf");
+        }
+
+        assert_eq!(
+            issuer.cache.lock().expect("cache lock").len(),
+            CERTIFICATE_CACHE_CAPACITY
+        );
+
+        issuer.issue("fresh.example").expect("fresh leaf");
+        assert!(issuer.cache.lock().expect("cache lock").len() <= CERTIFICATE_CACHE_CAPACITY);
     }
 }

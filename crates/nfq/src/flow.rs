@@ -18,8 +18,8 @@ use agent_sandbox_core::{
     FlowContext, FlowOwner, FlowRegistration, NetworkFlowKey, NetworkOwnership,
     NormalizedPolicyHost, OwnerResolution, OwnerSnapshot, SandboxPaths, SocketIdentity,
     VerdictSource, is_quic_initial, lookup_dns_names, mappings_from_response,
-    network_revocation::NetworkPolicyRevocation, process_cgroup_path,
-    replayable_destination_verdict, socket_owner::KernelOwnerResolver, verdict_map::DestKey,
+    network_revocation::NetworkPolicyRevocation, replayable_destination_verdict,
+    socket_owner::KernelOwnerResolver, verdict_map::DestKey,
 };
 use nfq_updated::{Message, Verdict};
 use tracing::{debug, info, warn};
@@ -30,6 +30,7 @@ use crate::{
     policy::TransportCheck,
     verdict_cache::{
         MapVerdictCache, VerdictCache, VerdictCacheHandle, open_verdict_cache, owner_cgroup_id,
+        owner_cgroup_path,
     },
 };
 
@@ -647,9 +648,10 @@ fn flow_route(
 /// The key per-sandbox DNS name attribution is stored under: the cgroup of
 /// the flow's owner process. The kernel reports it and each sandbox has its
 /// own agent scope, so a sandbox cannot attribute names to another one, as it
-/// could with a key read from its own environment.
-fn owner_scope(pid: u32) -> Option<String> {
-    process_cgroup_path(pid).map(|path| path.to_string_lossy().into_owned())
+/// could with a key read from its own environment. A reused pid yields no
+/// key.
+fn owner_scope(owner: SocketIdentity) -> Option<String> {
+    owner_cgroup_path(owner).map(|path| path.to_string_lossy().into_owned())
 }
 
 fn register_proxy_flow(
@@ -669,7 +671,7 @@ fn register_proxy_flow(
         return Verdict::Drop;
     };
 
-    let scope = owner_scope(owner.pid_value());
+    let scope = owner_scope(owner.identity());
     let dst_ip = meta.dst_ip.to_string();
     let hostname = state.resolve_host_for_session(&dst_ip, scope.as_deref());
 
@@ -914,8 +916,9 @@ pub fn handle_packet_payload_with_registration<V: VerdictCache>(
         FlowRoute::Direct => {}
     }
 
-    let scope = src_pid.and_then(owner_scope);
-    let cgroup_id = src_pid.and_then(owner_cgroup_id);
+    let owner_identity = source_owner.map(OwnerSnapshot::identity);
+    let scope = owner_identity.and_then(owner_scope);
+    let cgroup_id = owner_identity.and_then(owner_cgroup_id);
     let allowed =
         match policy::transport_check(state, meta, src_pid, scope.as_deref(), cgroup_id, check) {
             TransportCheck::Rejected(verdict) => {

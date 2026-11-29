@@ -47,10 +47,14 @@ pub enum TcpSniff {
 ///
 /// HTTP/1 is recognised by its request line, after any leading empty lines
 /// (RFC 9112 §2.2). The common methods are accepted with any target. Any
-/// other all-uppercase method token (`PROPFIND`, `MKCOL`, `PURGE`, ...) needs
-/// a request-target start that raw protocols do not produce: `/` or an
-/// absolute-form `http://` / `https://`. Asterisk-form is not accepted for
-/// them because the HTTP stack only allows it for `OPTIONS`.
+/// other method token (`PROPFIND`, `MKCOL`, `PURGE`, ...) needs a
+/// request-target start that raw protocols do not produce: `/` or an
+/// absolute-form `http://` / `https://`. Servers that parse the method as a
+/// bare token also accept it in lowercase (`get / HTTP/1.1`), so the token is
+/// letters of either case and lowercase `get` is an extension method here.
+/// Asterisk-form is not accepted for extension methods because the HTTP stack
+/// only allows it for `OPTIONS`. An SSLv2-framed `ClientHello`, which TLS
+/// servers still accept, counts as TLS.
 #[must_use]
 pub fn sniff_tcp(prefix: &[u8]) -> TcpSniff {
     let Some(&first) = prefix.first() else {
@@ -71,21 +75,37 @@ pub fn sniff_tcp(prefix: &[u8]) -> TcpSniff {
         };
     }
 
+    if first & 0x80 != 0 {
+        // SSLv2-framed ClientHello: two-byte length with the high bit set,
+        // message type 1, then a 3.x client version. No HTTP method starts
+        // with such a byte, so the stream is either this or raw.
+        let consistent = prefix.get(2).is_none_or(|&byte| byte == 0x01)
+            && prefix.get(3).is_none_or(|&byte| byte == 0x03)
+            && prefix.get(4).is_none_or(|&byte| byte <= 0x04);
+        return if !consistent {
+            TcpSniff::Unknown
+        } else if prefix.len() < 5 {
+            TcpSniff::NeedMore
+        } else {
+            TcpSniff::Tls
+        };
+    }
+
     let Some(request_line) = skip_empty_lines(prefix) else {
         return TcpSniff::NeedMore;
     };
     let Some(&first) = request_line.first() else {
         return TcpSniff::NeedMore;
     };
-    if !first.is_ascii_uppercase() {
-        // Postgres startup, MySQL, RESP and the like never start with an
-        // uppercase letter, so raw protocols pay no peek latency.
+    if !first.is_ascii_alphabetic() {
+        // Postgres startup, MySQL, RESP and the like never start with a
+        // letter, so raw protocols pay no peek latency.
         return TcpSniff::Unknown;
     }
 
     let method_len = request_line
         .iter()
-        .take_while(|byte| byte.is_ascii_uppercase())
+        .take_while(|byte| byte.is_ascii_alphabetic())
         .count();
     if method_len > MAX_METHOD_LEN {
         return TcpSniff::Unknown;
@@ -280,6 +300,37 @@ mod tests {
         assert_eq!(sniff_tcp(b"GETX\r\n"), TcpSniff::Unknown);
         assert_eq!(sniff_tcp(b"MKCOL * HTTP/1.1\r\n"), TcpSniff::Unknown);
         assert_eq!(sniff_tcp(b"ABCDEFGHIJKLMNOPQR /"), TcpSniff::Unknown);
+    }
+
+    #[test]
+    fn many_leading_empty_lines_still_classify_as_http() {
+        let mut request = b"\r\n".repeat(200);
+        request.extend(b"GET / HTTP/1.1\r\nHost: x\r\n");
+        assert_eq!(sniff_tcp(&request), TcpSniff::Http);
+    }
+
+    #[test]
+    fn lowercase_methods_with_http_targets_are_http() {
+        assert_eq!(sniff_tcp(b"get / HTTP/1.1\r\n"), TcpSniff::Http);
+        assert_eq!(
+            sniff_tcp(b"\r\nGet http://x.test/ HTTP/1.1\r\n"),
+            TcpSniff::Http
+        );
+        assert_eq!(sniff_tcp(b"get"), TcpSniff::NeedMore);
+        // Inline commands of raw text protocols are not HTTP.
+        assert_eq!(sniff_tcp(b"get key\r\n"), TcpSniff::Unknown);
+        assert_eq!(sniff_tcp(b"ping\r\n"), TcpSniff::Unknown);
+    }
+
+    #[test]
+    fn sslv2_framed_client_hello_is_tls() {
+        assert_eq!(sniff_tcp(&[0x80, 0x2E, 0x01, 0x03, 0x01]), TcpSniff::Tls);
+        assert_eq!(sniff_tcp(&[0x80, 0x2E, 0x01]), TcpSniff::NeedMore);
+        assert_eq!(
+            sniff_tcp(&[0x80, 0x2E, 0x02, 0x03, 0x01]),
+            TcpSniff::Unknown
+        );
+        assert_eq!(sniff_tcp(&[0xF9, 0xBE, 0xB4, 0xD9]), TcpSniff::Unknown);
     }
 
     #[test]

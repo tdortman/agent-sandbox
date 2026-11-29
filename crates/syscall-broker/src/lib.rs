@@ -404,15 +404,14 @@ impl PendingNotif {
     }
 }
 
-/// Returns true for tracee memory read failures that are routine races (tracee
-/// exited, ptrace scope, another tracer such as `nsys`, notification recycled)
-/// rather than broker bugs.
+/// Returns true when tracee memory is unreadable because the tracee is gone.
+///
+/// That covers an exited tracee and a recycled notification. `EPERM` and
+/// `EACCES` leave a live tracee whose arguments the broker cannot see, so
+/// they are not transient.
 #[must_use]
 pub fn is_transient_tracee_io_err(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EPERM | libc::EACCES | libc::ESRCH | libc::ENOENT)
-    )
+    matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ENOENT))
 }
 
 /// Read `len` bytes from the tracee's address space at `addr`.
@@ -435,12 +434,16 @@ mod tests {
 
     #[test]
     fn transient_tracee_io_err_classifies_expected_errno() {
-        assert!(super::is_transient_tracee_io_err(
+        assert!(!super::is_transient_tracee_io_err(
             &std::io::Error::from_raw_os_error(libc::EPERM)
         ));
 
-        assert!(super::is_transient_tracee_io_err(
+        assert!(!super::is_transient_tracee_io_err(
             &std::io::Error::from_raw_os_error(libc::EACCES)
+        ));
+
+        assert!(super::is_transient_tracee_io_err(
+            &std::io::Error::from_raw_os_error(libc::ENOENT)
         ));
 
         assert!(super::is_transient_tracee_io_err(

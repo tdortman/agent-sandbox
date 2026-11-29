@@ -11,12 +11,13 @@
 use std::{
     io,
     os::{fd::AsFd, unix::fs::MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use agent_sandbox_core::{
-    process_cgroup_path,
+    SocketIdentity, process_cgroup_path,
+    socket_owner::process_start_time_ticks,
     verdict_map::{DestKey, NamespaceState, VERDICT_PROTO_TCP, VERDICT_PROTO_UDP, VerdictMap},
 };
 use tracing::{debug, info, warn};
@@ -197,13 +198,29 @@ impl BumpedNamespace<'_> {
     }
 }
 
+/// Cgroup of the process that owns a flow, read from `/proc/<pid>/cgroup`.
+///
+/// The read is only trusted when the process still carries the start time the
+/// owner snapshot captured: once the pid is reused, the path would name an
+/// unrelated process's cgroup. The check runs after the read so a reuse in
+/// between cannot slip through. `None` when the owner has no readable cgroup
+/// or is no longer the process the snapshot saw.
+#[must_use]
+pub fn owner_cgroup_path(owner: SocketIdentity) -> Option<PathBuf> {
+    let pid = owner.pid().get();
+    let path = process_cgroup_path(pid)?;
+
+    (process_start_time_ticks(pid) == Some(owner.process_start_time_ticks().get())).then_some(path)
+}
+
 /// Cgroup id of the sandbox that owns a flow: the inode number of its cgroup
 /// v2 directory, which is what `bpf_get_current_cgroup_id` reports in the
 /// kernel gate. The kernel reports the cgroup, so a sandboxed process cannot
-/// choose another sandbox's id. `None` when the owner has no readable cgroup.
+/// choose another sandbox's id. `None` when the owner has no readable cgroup
+/// or is no longer the process the snapshot saw.
 #[must_use]
-pub fn owner_cgroup_id(pid: u32) -> Option<u64> {
-    let path = process_cgroup_path(pid)?;
+pub fn owner_cgroup_id(owner: SocketIdentity) -> Option<u64> {
+    let path = owner_cgroup_path(owner)?;
     std::fs::metadata(path).ok().map(|metadata| metadata.ino())
 }
 
@@ -280,5 +297,37 @@ pub fn open_verdict_cache(cli: &Cli) -> VerdictCacheHandle {
             info!(%error, "verdict cache unavailable: cannot open verdict maps");
             VerdictCacheHandle::Disabled
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_sandbox_core::{ProcessIdentity, SocketInode};
+
+    use super::*;
+
+    fn own_identity(start_time_ticks: u64) -> SocketIdentity {
+        SocketIdentity::new(
+            ProcessIdentity::new(std::process::id(), 0, start_time_ticks)
+                .expect("non-zero pid and start time"),
+            SocketInode::new(1).expect("non-zero inode"),
+        )
+    }
+
+    #[test]
+    fn owner_cgroup_is_only_read_for_the_process_the_snapshot_saw() {
+        let start = process_start_time_ticks(std::process::id()).expect("own start time");
+
+        assert!(
+            owner_cgroup_path(own_identity(start)).is_some(),
+            "the process the snapshot saw yields its cgroup"
+        );
+        assert_eq!(
+            owner_cgroup_path(own_identity(start + 1)),
+            None,
+            "a pid whose start time differs from the snapshot has been reused and must not key a \
+             verdict"
+        );
+        assert_eq!(owner_cgroup_id(own_identity(start + 1)), None);
     }
 }
