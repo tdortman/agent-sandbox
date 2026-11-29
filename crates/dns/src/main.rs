@@ -661,7 +661,7 @@ mod tests {
             .add_answer(Record::from_rdata(
                 name,
                 300,
-                RData::TXT(TXT::new(vec!["sandbox-test".to_string()])),
+                RData::TXT(TXT::try_from("sandbox-test".to_string()).expect("valid TXT")),
             ));
 
         message.to_vec().expect("encode response")

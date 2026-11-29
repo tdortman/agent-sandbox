@@ -39,7 +39,7 @@ impl HintPrograms {
 
         Array::<_, u64>::try_from(&mut scope)
             .map_err(io::Error::other)?
-            .set(0, std::fs::metadata("/proc/self/ns/net")?.ino(), 0)
+            .set(0, &std::fs::metadata("/proc/self/ns/net")?.ino(), 0)
             .map_err(io::Error::other)?;
 
         let mut share = Lsm::from_pin(pins.join("owner_share_files")).map_err(io::Error::other)?;
@@ -69,7 +69,7 @@ impl HintPrograms {
     pub(super) fn resolve(&mut self, query: [u8; 48]) -> io::Result<Option<[u8; 48]>> {
         Array::<_, [u8; 48]>::try_from(&mut self.queries)
             .map_err(io::Error::other)?
-            .set(0, query, 0)
+            .set(0, &query, 0)
             .map_err(io::Error::other)?;
 
         self.query_program

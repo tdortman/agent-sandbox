@@ -75,7 +75,7 @@ impl NetworkPolicyRevocation {
             .map_err(|_| io::Error::other("network revocation lock poisoned"))?;
         Array::<_, u64>::try_from(&mut *map)
             .map_err(io::Error::other)?
-            .set(0, RevocationState::Revoked as u64, 0)
+            .set(0, &(RevocationState::Revoked as u64), 0)
             .map_err(io::Error::other)
     }
 }

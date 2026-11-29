@@ -13,20 +13,20 @@ agent-sandbox-core = { path = "crates/core" }
 agent-sandbox-fuse = { path = "crates/fuse" }
 agent-sandbox-syscall = { path = "crates/syscall" }
 agent-sandbox-sysutil = { path = "crates/sysutil" }
-aya = "0.14.0"
-bytes = "1.12.1"
+aya = "0.16.0"
+bytes = "1.12.2"
 caps = "0.5.6"
-clap = { version = "4.6.4", features = ["derive"] }
-futures-util = "0.3.33"
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
 getrandom = "0.4.3"
-globset = "0.4.19"
-hickory-proto = "0.26.1"
+globset = "0.4.22"
+hickory-proto = "0.26.4"
 http = "1.5.0"
 idna = "1.1.0"
-landlock = "0.4.7"
-libc = "0.2.189"
+landlock = "0.4.8"
+libc = "0.2.191"
 nfq-updated = "0.2.6"
-nix = "0.31.3"
+nix = "0.32.0"
 
 rama-dns = { version = "0.4.0", default-features = false }
 rama-http = { version = "0.4.0", default-features = false }
@@ -34,20 +34,20 @@ rama-http-core = { version = "0.4.0", default-features = false }
 rama-net = { version = "0.4.0", default-features = false, features = ["std"] }
 rama-tcp = "0.4.0"
 rama-tls = { version = "0.4.0", default-features = false }
-rcgen = { version = "0.14.8", features = ["pem", "ring", "x509-parser"] }
+rcgen = { version = "0.14.10", features = ["pem", "ring", "x509-parser"] }
 ring = "0.17.14"
-rustix = { version = "1.1.4", features = ["pty"] }
+rustix = { version = "1.1.6", features = ["pty"] }
 rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 tempfile = "3.27.0"
-thiserror = "2.0.19"
-tokio = "1.53.1"
+thiserror = "2.0.21"
+tokio = "1.54.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-url = "2.5.8"
-uuid = { version = "1.24.0", features = ["v4", "v7"] }
-which = "8.0.5"
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4", "v7"] }
+which = "8.0.6"
 
 [workspace.dependencies.h3]
 git = "https://github.com/hyperium/h3.git"

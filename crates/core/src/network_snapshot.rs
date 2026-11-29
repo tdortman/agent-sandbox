@@ -142,7 +142,9 @@ pub fn capture_network_context(program: &Path, pid: u32) -> io::Result<CapturedN
     }
     let mut request = [0; 24];
     request[16..20].copy_from_slice(&pid.to_ne_bytes());
-    identities.insert(0, request, 1).map_err(io::Error::other)?; // BPF_NOEXIST
+    identities
+        .insert(&0, &request, 1)
+        .map_err(io::Error::other)?; // BPF_NOEXIST
 
     if agent_sandbox_sysutil::bpf_run_syscall_program(program_fd.as_fd())? != 0 {
         return Err(io::Error::other("kernel rejected network context capture"));
@@ -283,7 +285,7 @@ pub fn capture_nss_peer(program: &Path, peer: &std::os::unix::net::UnixStream) -
     }
     let mut request = [0; 40];
     request[16..20].copy_from_slice(&pid.to_ne_bytes());
-    authority.set(0, request, 0).map_err(io::Error::other)?;
+    authority.set(0, &request, 0).map_err(io::Error::other)?;
     if agent_sandbox_sysutil::bpf_run_syscall_program(program_fd.as_fd())? != 0 {
         return Err(io::Error::other("kernel rejected NSS capture"));
     }

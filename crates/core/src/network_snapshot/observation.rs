@@ -151,7 +151,7 @@ impl ObservedNetworkSources {
         let mut state = [0; 64];
         state[..32].copy_from_slice(&observer.primary);
         state[40..48].copy_from_slice(&cgroup.to_ne_bytes());
-        observer.watch.set(0, state, 0).map_err(io::Error::other)?;
+        observer.watch.set(0, &state, 0).map_err(io::Error::other)?;
         let mut source_identities = Vec::new();
         let mut directory_identities = Vec::new();
         for index in 0..observer.paths.len() {
@@ -182,7 +182,7 @@ impl ObservedNetworkSources {
             for entry_index in 0..observer.paths[index].entries.len() {
                 let entry = &observer.paths[index].entries[entry_index];
                 names
-                    .set(0, entry_name(&entry.name)?, 0)
+                    .set(0, &entry_name(&entry.name)?, 0)
                     .map_err(io::Error::other)?;
                 let fd = entry.file.as_raw_fd();
                 let identity = observer.query("watch_ancestor", None, fd)?;
@@ -343,7 +343,9 @@ impl ObservedNetworkSources {
         let mut query = [0; 56];
         query[..4].copy_from_slice(&source.unwrap_or(-1).to_ne_bytes());
         query[4..8].copy_from_slice(&parent.to_ne_bytes());
-        self.identities.set(0, query, 0).map_err(io::Error::other)?;
+        self.identities
+            .set(0, &query, 0)
+            .map_err(io::Error::other)?;
         invoke(&self.programs, program)?;
         self.identities.get(&0, 0).map_err(io::Error::other)
     }

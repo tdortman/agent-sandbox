@@ -45,7 +45,7 @@ impl KernelOwnerResolver {
         let btf = Btf::from_sys_fs().map_err(io::Error::other)?;
 
         let mut program = EbpfLoader::new()
-            .btf(Some(&btf))
+            .btf(&btf)
             .load_file(object)
             .map_err(io::Error::other)?;
 
@@ -138,7 +138,7 @@ impl KernelOwnerResolver {
                 .ok_or_else(|| invalid("missing ownership query map"))?,
         )
         .map_err(io::Error::other)?
-        .set(0, query, 0)
+        .set(0, &query, 0)
         .map_err(io::Error::other)?;
 
         let mut data = Vec::new();
