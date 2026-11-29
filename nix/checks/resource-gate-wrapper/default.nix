@@ -176,7 +176,12 @@ pkgs.runCommand "resource-gate-wrapper-regression" { } ''
               assert not pathlib.Path('/proc', str(args['pid'])).exists(), args
               if not failure:
                   assert 'DBUS_' + bus.upper() + '_BUS_ADDRESS\nunix:path=' + args['--listen'] in result.stdout, result.stdout
-  print("PASS: both bus addresses, upstream override, and cleanup on success/failure")
+      env = dict(os.environ, LOG_DIR=str(root), DBUS_SESSION_BUS_ADDRESS="unix:path=/session-bus")
+      script = 'set -eu\nRUNTIME_ARGS=()\n_agent_sandbox_cwd=/\n_agent_sandbox_home=/\n_agent_sandbox_project_root=/\n_agent_sandbox_session_id=test\n'
+      # A SIGKILLed wrapper runs no EXIT trap; its relays must still release
+      # its stdout, or a caller reading it (`$(omp ...)`) never sees EOF.
+      subprocess.run(['bash', '-c', script + setup + '\nkill -KILL $$\n'], env=env, capture_output=True, timeout=10)
+  print("PASS: both bus addresses, upstream override, and cleanup on success/failure/SIGKILL")
   PY
 
   echo "PASS: resource-gate wrapper regression guard satisfied"

@@ -470,8 +470,11 @@ let
           if [[ "$_asbx_dbus_bus" == system ]]; then
             _asbx_dbus_upstream="''${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}"
           fi
+          # SIGKILL skips the EXIT trap; the relays must still go, or they keep
+          # the caller's stdio and inherited fds open, hanging `$(…)` readers.
           AGENT_SANDBOX_CWD="$_agent_sandbox_cwd" \
             AGENT_SANDBOX_PROJECT_ROOT="$_agent_sandbox_project_root" \
+            ${pkgs.util-linux}/bin/setpriv --pdeathsig TERM \
             ${dbusProxyPkg}/bin/agent-sandbox-dbus-proxy \
             --listen "$_asbx_dbus_socket" \
             --upstream-address "$_asbx_dbus_upstream" \
