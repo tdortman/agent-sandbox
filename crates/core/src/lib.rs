@@ -26,8 +26,8 @@ pub use approved_bindings::{APPROVED_BINDINGS_PATH, APPROVED_BINDINGS_TTL_SECS, 
 pub use context::{
     PeerCredentials, ProcContext, ProcessIds, ResolvedRequestContext, SandboxPaths, daemon_context,
     discover_git_project_root, home_from_uid, is_descendant_of, is_path_descendant, peer_context,
-    peer_cred_unix, process_cgroup_path, read_proc_environ, sandbox_session_id_from_pid,
-    wire_context,
+    peer_cred_unix, peer_exited, process_cgroup_path, read_proc_environ,
+    sandbox_session_id_from_pid, wire_context,
 };
 pub use dns_cache::{CachedName, DEFAULT_CACHE_PATH, DEFAULT_MAX_TTL, DnsCache, lookup_dns_names};
 pub use dns_wire::{

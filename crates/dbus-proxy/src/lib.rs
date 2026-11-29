@@ -16,7 +16,7 @@ use std::{
 };
 
 use agent_sandbox_core::{
-    peer_cred_unix,
+    peer_cred_unix, peer_exited,
     policy::{DbusBus, DbusFdMetadata, DbusMessageKind, DbusTarget},
     rpc::{RequestContext, RpcReply, RpcRequest},
     rpc_client::PersistentRpcClient,
@@ -213,7 +213,7 @@ impl AcceptedClient {
         // A terminal opener runs outside the sandbox. Its own working directory
         // is not the project whose policy should govern the request.
         let pid = if self.config.context.uid == Some(credentials.uid)
-            && std::env::current_exe().is_ok_and(|exe| is_relay_process(credentials.pid, &exe))
+            && is_unsandboxed_relay_binary(&self.socket, credentials.pid)
         {
             std::process::id()
         } else {
@@ -555,6 +555,25 @@ fn is_relay_process(pid: u32, exe: &Path) -> bool {
     fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|path| path.file_name() == exe.file_name())
 }
 
+/// Whether the peer of `socket` runs this very executable, by device and
+/// inode, in this process's mount namespace.
+///
+/// The executable alone is not proof: a sandboxed process can run the same
+/// binary, or hand its connection to one. A sandbox always has its own mount
+/// namespace, which a sandboxed process cannot rejoin. The peer must also
+/// still be running after its `/proc` entries were read, so a recycled pid
+/// is not mistaken for it.
+fn is_unsandboxed_relay_binary(socket: &UnixStream, pid: u32) -> bool {
+    let same = |entry: &str| match (
+        fs::metadata(format!("/proc/self/{entry}")),
+        fs::metadata(format!("/proc/{pid}/{entry}")),
+    ) {
+        (Ok(own), Ok(peer)) => own.dev() == peer.dev() && own.ino() == peer.ino(),
+        _ => false,
+    };
+    same("exe") && same("ns/mnt") && !peer_exited(socket)
+}
+
 fn session_relay_path(cmdline: &[u8]) -> Option<&Path> {
     let mut args = cmdline.strip_suffix(&[0])?.split(|byte| *byte == 0).skip(1);
     let mut listen = None;
@@ -751,17 +770,26 @@ fn build_raw_body(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, num::NonZeroU32};
+    use std::{
+        collections::HashMap,
+        fs,
+        io::{Read, Write},
+        num::NonZeroU32,
+        os::unix::fs::MetadataExt,
+        path::Path,
+        process::{Command, Stdio},
+    };
 
     use serde::{Deserialize, Serialize};
+    use tokio::net::UnixListener;
     use zbus::{
         message::Message,
         zvariant::{Endian, ObjectPath, Type},
     };
 
     use super::{
-        DbusBus, OpenUriCall, is_forbidden_bus_control, oauth_redirect_port, rewrite_message,
-        target_from_message,
+        AcceptedClient, DbusBus, OpenUriCall, RelayConfig, is_forbidden_bus_control,
+        oauth_redirect_port, rewrite_message, target_from_message,
     };
 
     fn open_uri(uri: &str) -> Message {
@@ -963,5 +991,76 @@ mod tests {
         ] {
             assert!(is_forbidden_bus_control(&add_match(rule)), "{rule}");
         }
+    }
+
+    const PEER_SOCKET_ENV: &str = "AGENT_SANDBOX_TEST_RELAY_PEER_SOCKET";
+
+    /// Runs as a relay client when `attribution_for_peer` re-executes the test
+    /// binary; does nothing in a normal run.
+    #[test]
+    fn relay_peer_helper() {
+        let Some(socket) = std::env::var_os(PEER_SOCKET_ENV) else {
+            return;
+        };
+        let uid = fs::metadata("/proc/self").expect("own uid").uid();
+        let hex_uid = uid
+            .to_string()
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .concat();
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect relay");
+        stream
+            .write_all(format!("\0AUTH EXTERNAL {hex_uid}\r\nBEGIN\r\n").as_bytes())
+            .expect("send D-Bus auth");
+        let mut sink = Vec::new();
+        let _ = stream.read_to_end(&mut sink);
+    }
+
+    struct Attribution {
+        peer_pid: u32,
+        context_pid: Option<u32>,
+    }
+
+    async fn attribution_for_peer(exe: &Path, dir: &Path) -> Attribution {
+        let listen = dir.join("relay.sock");
+        let listener = UnixListener::bind(&listen).expect("bind relay socket");
+        let mut peer = Command::new(exe)
+            .args(["--exact", "tests::relay_peer_helper"])
+            .env(PEER_SOCKET_ENV, &listen)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn relay peer");
+        let (socket, _) = listener.accept().await.expect("accept relay peer");
+        let mut config = RelayConfig::new(&listen, "unix:path=/nonexistent", dir.join("policyd"));
+        config.context.uid = Some(fs::metadata("/proc/self").expect("own uid").uid());
+        let client = AcceptedClient { socket, config }
+            .authenticate()
+            .await
+            .expect("authenticate relay peer");
+        let attribution = Attribution {
+            peer_pid: peer.id(),
+            context_pid: client.config.context.pid,
+        };
+        let _ = peer.kill();
+        peer.wait().expect("reap relay peer");
+        attribution
+    }
+
+    #[tokio::test]
+    async fn relay_attribution_requires_the_relay_executable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let relay_exe = std::env::current_exe().expect("own executable");
+
+        let genuine = attribution_for_peer(&relay_exe, dir.path()).await;
+        assert_eq!(genuine.context_pid, Some(std::process::id()));
+
+        let copy_dir = dir.path().join("copy");
+        fs::create_dir(&copy_dir).expect("copy dir");
+        let copy = copy_dir.join(relay_exe.file_name().expect("executable name"));
+        fs::copy(&relay_exe, &copy).expect("copy executable");
+        let impostor = attribution_for_peer(&copy, &copy_dir).await;
+        assert_eq!(impostor.context_pid, Some(impostor.peer_pid));
     }
 }

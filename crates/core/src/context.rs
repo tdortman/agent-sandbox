@@ -530,6 +530,29 @@ pub fn peer_cred_unix(stream: &tokio::net::UnixStream) -> Option<PeerCredentials
     Some(PeerCredentials { pid, uid, gid })
 }
 
+/// Whether the process that connected `stream` has exited, or cannot be
+/// pinned.
+///
+/// `SO_PEERPIDFD` names the original peer even after its numeric pid has been
+/// recycled, so a check that reads `/proc/<pid>` and then finds the peer still
+/// running knows the pid was never reused in between. Errors, including
+/// kernels without the option, read as exited.
+#[must_use]
+pub fn peer_exited(stream: &tokio::net::UnixStream) -> bool {
+    use std::os::fd::AsFd;
+
+    use nix::{
+        poll::{PollFd, PollFlags, PollTimeout, poll},
+        sys::socket::{getsockopt, sockopt},
+    };
+
+    let Ok(pidfd) = getsockopt(stream, sockopt::PeerPidfd) else {
+        return true;
+    };
+    let mut descriptors = [PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)];
+    poll(&mut descriptors, PollTimeout::ZERO) != Ok(0)
+}
+
 /// Parent pid from `/proc/<pid>/status` (`PPid` field).
 #[must_use]
 fn read_proc_ppid(pid: u32) -> Option<u32> {

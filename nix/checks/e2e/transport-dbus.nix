@@ -820,7 +820,7 @@ rec {
 
     remembered = {
       node = "remembered";
-      script = rememberedScript;
+      script = rememberedScript + relayAttributionScript;
     };
 
     secrets-durable = {
@@ -861,6 +861,77 @@ rec {
         "XDG_RUNTIME_DIR=/run/user/1000",
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
     )
+  '';
+
+  # A relay gives its session's standing only to its own sandbox. The
+  # session's remembered rule answers the sandbox's call; a host process of
+  # the same user whose executable is another binary named like the relay is
+  # refused.
+  relayAttributionScript = ''
+    relay_pending = "runuser -u sandbox -- agent-sandbox-approve pending"
+    relay_call = (
+        "dbus-send --session --print-reply --dest=org.freedesktop.DBus "
+        "/org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null"
+    )
+    relay_out = "/tmp/relay-attribution.out"
+    relay_script = (
+        f": marker-relay-attribution; {relay_call} && echo first-done && sleep 3 && "
+        f"{relay_call} && echo second-done; exec sleep 3600"
+    )
+    relay_inner = f"cd /home/user && {shlex.join(['sandbox-dbus-remembered-bash', '-c', relay_script])}"
+    remembered.succeed(
+        command(
+            "sh",
+            "-c",
+            "nohup runuser -u sandbox -- env XDG_RUNTIME_DIR=/run/user/1000 "
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+            f"sh -c {shlex.quote(relay_inner)} </dev/null >{relay_out} 2>&1 &",
+        )
+    )
+
+    # Positive control: the sandbox's first call prompts and is approved for
+    # its project and package; the repeat, past the verdict cache window, is
+    # answered by that rule without a prompt.
+    remembered.wait_until_succeeds(f"{relay_pending} | grep -F -q GetId", timeout=60)
+    relay_id = remembered.succeed(f"{relay_pending} | grep -F GetId | head -1 | cut -f1").strip()
+    remembered.succeed(
+        command("runuser", "-u", "sandbox", "--", "agent-sandbox-approve", "approve", relay_id, "project_package")
+    )
+    remembered.wait_until_succeeds(f"grep -q second-done {relay_out}", timeout=60)
+    remembered.fail(f"{relay_pending} | grep -F -q GetId")
+
+    # Locate the session relay from its command line.
+    relay_pid = remembered.succeed(
+        command("pgrep", "-n", "-u", "sandbox", "-f", "agent-sandbox-dbus-proxy --listen .* --bus session")
+    ).strip()
+    relay_socket = remembered.succeed(
+        f"xargs -0 -n1 < /proc/{relay_pid}/cmdline | grep -x -A1 -- --listen | tail -n 1"
+    ).strip()
+    remembered.succeed(f"test -S {shlex.quote(relay_socket)}")
+    relay_call_args = [
+        f"--bus=unix:path={relay_socket}",
+        "--print-reply", "--dest=org.freedesktop.DBus",
+        "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId",
+    ]
+
+    # The impostor is a copy of dbus-send at a path whose file name is the
+    # relay's. It is not the relay, so the session's rule does not answer it.
+    remembered.succeed(
+        "install -d -o sandbox -m 0755 /tmp/relay-attack && "
+        "install -o sandbox -m 0755 ${pkgs.dbus}/bin/dbus-send /tmp/relay-attack/agent-sandbox-dbus-proxy"
+    )
+    impostor_status, impostor_output = remembered.execute(
+        command(
+            "runuser", "-u", "sandbox", "--", "${pkgs.coreutils}/bin/timeout", "30",
+            "/tmp/relay-attack/agent-sandbox-dbus-proxy", *relay_call_args,
+        )
+        + " 2>&1"
+    )
+    assert impostor_status != 0, f"impostor was served: {impostor_output!r}"
+    assert "blocked by agent-sandbox policy" in impostor_output, impostor_output
+    assert "string" not in impostor_output, impostor_output
+
+    remembered.execute("pkill -f '^sleep 3600$'")
   '';
 
   relayScript = ''
