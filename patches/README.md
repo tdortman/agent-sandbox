@@ -27,6 +27,13 @@ Client response handling:
 - More than 16 informational responses abort the stream with
   `H3_EXCESSIVE_LOAD`.
 
+Peer settings:
+
+- Added `ConnectionState::peer_settings()`, which resolves with the peer's
+  SETTINGS once the connection stored them (at once if it already has), so
+  callers need not poll `settings()`. It registers with a `Notify` before
+  checking the stored settings, so an arrival in between is not missed.
+
 No other changes.
 
 ## h3-datagram 0.0.2 (unpatched copy)
@@ -62,6 +69,13 @@ Generated from `patches/quinn-0.11.12.patch` and
 - The transparent HTTP/3 backend uses these events to bind active and
   retired connection IDs to policy ownership without parsing encrypted
   QUIC packets.
+- `quinn::Connection::routing_changed()` waits until a `ConnectionIdEvent` is
+  queued or the remote address changes. The connection driver checks both at
+  the end of every poll, using the new
+  `quinn-proto::Connection::has_connection_id_events()`, and stores one wakeup
+  when nobody is waiting. It supports one consumer per connection. The proxy's
+  association loops wait on it to bind connection IDs and to rebind a migrated
+  client path to its policy claim.
 - `quinn-proto::Connection::restart_idle_timer(now)` restarts the idle timer
   as if a packet had just arrived, and `quinn::Connection` exposes it as
   `restart_idle_timer()` next to a new `ping()` (one ACK-eliciting PING). The

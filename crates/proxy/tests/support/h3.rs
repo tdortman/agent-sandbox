@@ -292,9 +292,149 @@ fn assert_webtransport_response(response: &http::Response<()>) -> Result<(), Str
     Ok(())
 }
 
+/// A client address change made once a WebTransport session is open, before
+/// its child stream.
+pub struct SessionRebind<'a> {
+    /// Address the client moves to; the port is picked by the kernel.
+    pub local_ip: IpAddr,
+    /// Checked until it holds before the child stream opens. The session
+    /// carries no traffic meanwhile, so only the move itself can make it hold.
+    pub settled: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// A WebSocket extended CONNECT whose client has not sent its SETTINGS.
+pub struct SettingsStall {
+    connection: quinn::Connection,
+    response: quinn::RecvStream,
+    received: bytes::BytesMut,
+    /// Open halves the request and the connection's control stream need for
+    /// as long as the request lives.
+    held: Vec<quinn::SendStream>,
+}
+
+impl SettingsStall {
+    /// Open the control stream and send the SETTINGS that allow extended
+    /// CONNECT.
+    pub async fn send_settings(&mut self) -> Result<(), String> {
+        use h3::proto::{
+            coding::Encode as _,
+            frame::{Frame, SettingId, Settings},
+        };
+
+        let mut settings = Settings::default();
+
+        settings
+            .insert(SettingId::ENABLE_CONNECT_PROTOCOL, 1)
+            .map_err(|error| format!("build SETTINGS failed: {error}"))?;
+
+        // Stream type 0 opens the control stream.
+        let mut encoded = bytes::BytesMut::from(&[0_u8][..]);
+        Frame::<Bytes>::Settings(settings).encode(&mut encoded);
+
+        let mut control = self
+            .connection
+            .open_uni()
+            .await
+            .map_err(|error| format!("open control stream failed: {error}"))?;
+
+        control
+            .write_all(&encoded)
+            .await
+            .map_err(|error| format!("send SETTINGS failed: {error}"))?;
+
+        self.held.push(control);
+        Ok(())
+    }
+
+    /// The status of the response head, or why the request ended without one.
+    pub async fn status(&mut self) -> Result<u16, String> {
+        use h3::proto::{
+            frame::{Frame, FrameError},
+            headers::Header,
+        };
+
+        loop {
+            let mut unread = &self.received[..];
+
+            match Frame::decode(&mut unread) {
+                Ok(Frame::Headers(mut block)) => {
+                    let fields = h3::qpack::decode_stateless(&mut block, u64::MAX)
+                        .map_err(|error| format!("decode response head failed: {error:?}"))?
+                        .fields;
+
+                    let status = Header::try_from(fields)
+                        .and_then(Header::into_response_parts)
+                        .map(|(status, _)| status)
+                        .map_err(|error| format!("malformed response head: {error:?}"))?;
+
+                    return Ok(status.as_u16());
+                }
+
+                Ok(_) => return Err("response did not start with a head".to_owned()),
+                Err(FrameError::Incomplete(_)) => {}
+                Err(error) => return Err(format!("decode response frame failed: {error:?}")),
+            }
+
+            let chunk = self
+                .response
+                .read_chunk(usize::MAX, true)
+                .await
+                .map_err(|error| format!("request stream failed: {error}"))?
+                .ok_or_else(|| "request stream ended without a response".to_owned())?;
+
+            self.received.extend_from_slice(&chunk.bytes);
+        }
+    }
+}
+
 /// HTTP/3 client used by the transparent harness to reach the proxy.
+/// One HTTP/3 connection that sends GETs in turn.
+pub struct Http3Session {
+    server_name: String,
+    send_request: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    _connection: h3::client::Connection<h3_quinn::Connection, bytes::Bytes>,
+}
+
+impl Http3Session {
+    /// Send one GET, read its whole response and return the status.
+    pub async fn get(&mut self, path: &str) -> Result<u16, String> {
+        let request = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://{}{path}", self.server_name))
+            .body(())
+            .expect("client request");
+
+        let mut stream = self
+            .send_request
+            .send_request(request)
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+
+        stream
+            .finish()
+            .await
+            .map_err(|error| format!("request finish failed: {error}"))?;
+
+        let response = stream
+            .recv_response()
+            .await
+            .map_err(|error| format!("response failed: {error}"))?;
+
+        while stream
+            .recv_data()
+            .await
+            .map_err(|error| format!("body failed: {error}"))?
+            .is_some()
+        {}
+
+        Ok(response.status().as_u16())
+    }
+}
+
 pub struct Http3Client {
     endpoint: quinn::Endpoint,
+    /// A second handle on the socket the endpoint was created on.
+    socket: std::net::UdpSocket,
 }
 
 impl Http3Client {
@@ -364,12 +504,10 @@ impl Http3Client {
 
         let client_config = quinn::ClientConfig::new(Arc::new(client_config));
 
-        let mut endpoint =
-            quinn::Endpoint::client(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
-                .expect("client endpoint");
-
-        endpoint.set_default_client_config(client_config);
-        Self { endpoint }
+        Self::on_local(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            client_config,
+        )
     }
 
     fn with_alpn_and_ip(ca_file: &Path, alpn: &[u8], local_ip: IpAddr) -> Self {
@@ -409,11 +547,103 @@ impl Http3Client {
 
         let client_config = quinn::ClientConfig::new(Arc::new(client_config));
 
-        let mut endpoint =
-            quinn::Endpoint::client(SocketAddr::new(local_ip, 0)).expect("client endpoint");
+        Self::on_local(SocketAddr::new(local_ip, 0), client_config)
+    }
+
+    fn on_local(local: SocketAddr, client_config: quinn::ClientConfig) -> Self {
+        let socket = std::net::UdpSocket::bind(local).expect("client socket");
+
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket.try_clone().expect("second client socket handle"),
+            quinn::default_runtime().expect("tokio runtime"),
+        )
+        .expect("client endpoint");
 
         endpoint.set_default_client_config(client_config);
-        Self { endpoint }
+        Self { endpoint, socket }
+    }
+
+    /// Make every connection switch to a fresh destination connection ID and
+    /// retire the one it used, from the address it already has. quinn does
+    /// both whenever its endpoint is handed a socket; this hands it another
+    /// handle on the one it uses.
+    pub fn rotate_connection_ids(&self) -> Result<(), String> {
+        let socket = self
+            .socket
+            .try_clone()
+            .map_err(|error| format!("clone client socket failed: {error}"))?;
+
+        self.endpoint
+            .rebind(socket)
+            .map_err(|error| format!("rebind QUIC endpoint failed: {error}"))
+    }
+
+    /// Move every connection to a new socket on `local_ip`.
+    fn move_to(&self, local_ip: IpAddr) -> Result<(), String> {
+        let socket = std::net::UdpSocket::bind(SocketAddr::new(local_ip, 0))
+            .map_err(|error| format!("bind migration socket failed: {error}"))?;
+
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| format!("set migration socket nonblocking failed: {error}"))?;
+
+        self.endpoint
+            .rebind(socket)
+            .map_err(|error| format!("rebind QUIC endpoint failed: {error}"))
+    }
+
+    /// Send a WebSocket extended CONNECT on a connection that has not sent
+    /// its SETTINGS, as a client stopped mid-handshake leaves it.
+    pub async fn connect_before_settings(
+        &self,
+        server: SocketAddr,
+        server_name: &str,
+        path: &str,
+    ) -> Result<SettingsStall, String> {
+        use h3::proto::{coding::Encode as _, frame::Frame, headers::Header};
+
+        let connection = self.connect_quic(server, server_name).await?;
+        let mut extensions = http::Extensions::new();
+        extensions.insert(h3::ext::Protocol::WEBSOCKET);
+
+        let head = Header::request(
+            http::Method::CONNECT,
+            format!("https://{server_name}{path}")
+                .parse()
+                .expect("request URI"),
+            http::HeaderMap::new(),
+            extensions,
+        )
+        .map_err(|error| format!("build request head failed: {error:?}"))?;
+
+        let mut block = bytes::BytesMut::new();
+
+        h3::qpack::encode_stateless(&mut block, head)
+            .map_err(|error| format!("encode request head failed: {error:?}"))?;
+
+        let block = block.freeze();
+        let mut encoded = bytes::BytesMut::new();
+        Frame::<Bytes>::Headers(block.clone()).encode(&mut encoded);
+        encoded.extend_from_slice(&block);
+
+        let (mut request, response) = connection
+            .open_bi()
+            .await
+            .map_err(|error| format!("open request stream failed: {error}"))?;
+
+        request
+            .write_all(&encoded)
+            .await
+            .map_err(|error| format!("send request head failed: {error}"))?;
+
+        Ok(SettingsStall {
+            connection,
+            response,
+            received: bytes::BytesMut::new(),
+            held: vec![request],
+        })
     }
 
     async fn connect_quic(
@@ -518,6 +748,26 @@ impl Http3Client {
                 _send_request: send_request,
                 _connection: connection,
             },
+        })
+    }
+
+    /// Open one HTTP/3 connection that sends several requests in turn.
+    pub async fn session(
+        &self,
+        server: SocketAddr,
+        server_name: &str,
+    ) -> Result<Http3Session, String> {
+        let connection = self.connect_quic(server, server_name).await?;
+        let h3 = h3_quinn::Connection::new(connection);
+
+        let (connection, send_request) = h3::client::new(h3)
+            .await
+            .map_err(|error| format!("HTTP/3 setup failed: {error}"))?;
+
+        Ok(Http3Session {
+            server_name: server_name.to_owned(),
+            send_request,
+            _connection: connection,
         })
     }
 
@@ -773,16 +1023,7 @@ impl Http3Client {
             body.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
         }
 
-        let socket = std::net::UdpSocket::bind(SocketAddr::new(local_ip, 0))
-            .map_err(|error| format!("bind migration socket failed: {error}"))?;
-
-        socket
-            .set_nonblocking(true)
-            .map_err(|error| format!("set migration socket nonblocking failed: {error}"))?;
-
-        self.endpoint
-            .rebind(socket)
-            .map_err(|error| format!("rebind QUIC endpoint failed: {error}"))?;
+        self.move_to(local_ip)?;
 
         stream
             .finish()
@@ -881,7 +1122,20 @@ impl Http3Client {
         server_name: &str,
         path: &str,
     ) -> Result<Vec<u8>, String> {
-        self.webtransport_probe_with_settings(server, server_name, path, true, false)
+        self.webtransport_probe_with_settings(server, server_name, path, true, false, None)
+            .await
+    }
+
+    /// Open a WebTransport session, move the client to another address
+    /// while the session is idle, and only then open the child stream.
+    pub async fn webtransport_probe_after_rebind(
+        &self,
+        server: SocketAddr,
+        server_name: &str,
+        path: &str,
+        rebind: SessionRebind<'_>,
+    ) -> Result<Vec<u8>, String> {
+        self.webtransport_probe_with_settings(server, server_name, path, true, false, Some(rebind))
             .await
     }
 
@@ -892,7 +1146,7 @@ impl Http3Client {
         server_name: &str,
         path: &str,
     ) -> Result<Vec<u8>, String> {
-        self.webtransport_probe_with_settings(server, server_name, path, false, false)
+        self.webtransport_probe_with_settings(server, server_name, path, false, false, None)
             .await
     }
 
@@ -903,7 +1157,7 @@ impl Http3Client {
         server_name: &str,
         path: &str,
     ) -> Result<(), String> {
-        self.webtransport_probe_with_settings(server, server_name, path, true, true)
+        self.webtransport_probe_with_settings(server, server_name, path, true, true, None)
             .await
             .map(|_| ())
     }
@@ -915,6 +1169,7 @@ impl Http3Client {
         path: &str,
         enable_datagram: bool,
         invalid_session: bool,
+        rebind: Option<SessionRebind<'_>>,
     ) -> Result<Vec<u8>, String> {
         use h3::quic::{RecvStream as _, SendStream as _};
         use h3_datagram::datagram_handler::HandleDatagramsExt;
@@ -986,6 +1241,22 @@ impl Http3Client {
 
             if datagram.into_payload() != bytes::Bytes::from_static(b"\0webtransport-datagram") {
                 return Err("WebTransport datagram payload changed".to_owned());
+            }
+        }
+
+        if let Some(rebind) = rebind {
+            self.move_to(rebind.local_ip)?;
+            let mut checks = 0;
+
+            while !(rebind.settled)() {
+                if checks == 250 {
+                    return Err(
+                        "the client's move was not applied while the session was idle".to_owned(),
+                    );
+                }
+
+                checks += 1;
+                sleep(Duration::from_millis(20)).await;
             }
         }
 

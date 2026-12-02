@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::{
-    freeze::cgroup_frozen,
+    freeze::FreezeWatch,
     http3::{
         BoxError, Http3State, boxed,
         connection_id::ConnectionIdBindings,
@@ -235,10 +235,11 @@ const FROZEN_KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// Keep a downstream connection alive while its owner is frozen.
 ///
 /// A frozen client sends nothing, and the idle timeout here would close the
-/// connection once a prompt outlasts it. Each tick restarts the idle timer
-/// as if the client had just been heard from and sends a PING, so the client
-/// finds fresh packets waiting when it thaws. The task ends with the
-/// connection.
+/// connection once a prompt outlasts it. While the owner is frozen, each
+/// tick restarts the idle timer as if the client had just been heard from
+/// and sends a PING, so the client finds fresh packets waiting when it
+/// thaws. While it runs the task only waits for the freezer state to change.
+/// The task ends with the connection.
 fn spawn_frozen_keep_alive(
     connection: &quinn::Connection,
     owner_cgroup: Option<PathBuf>,
@@ -251,11 +252,25 @@ fn spawn_frozen_keep_alive(
 
     tokio::spawn(async move {
         let ticker = async {
+            let mut freeze = FreezeWatch::new();
+            let mut next_tick = None;
             loop {
-                tokio::time::sleep(interval).await;
-                if cgroup_frozen(&cgroup) {
-                    connection.restart_idle_timer();
-                    connection.ping();
+                if !freeze.frozen(&cgroup) {
+                    next_tick = None;
+                    freeze.changed().await;
+                    continue;
+                }
+
+                // The tick time survives changes of the set, so other
+                // owners' freezes cannot postpone it.
+                let at = *next_tick.get_or_insert_with(|| tokio::time::Instant::now() + interval);
+                tokio::select! {
+                    () = tokio::time::sleep_until(at) => {
+                        connection.restart_idle_timer();
+                        connection.ping();
+                        next_tick = Some(tokio::time::Instant::now() + interval);
+                    }
+                    () = freeze.changed() => {}
                 }
             }
         };
@@ -484,7 +499,6 @@ async fn serve_h3_connection(
     let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<ResolvedRequest>();
     let (webtransport_tx, mut webtransport_rx) = mpsc::unbounded_channel::<WebTransportPrep>();
     let mut mode = AssociationMode::ServingH3;
-    let mut migration_tick = tokio::time::interval(Duration::from_millis(10));
 
     let result = loop {
         if let Err(error) = rebind_migrated_path(
@@ -502,7 +516,7 @@ async fn serve_h3_connection(
 
         tokio::select! {
             () = request_context.state.shutdown.notified() => break Ok(()),
-            _ = migration_tick.tick() => {}
+            () = connection.routing_changed() => {}
             accepted = h3.accept() => match accepted {
                 Ok(Some(resolver)) => {
                     request_context.tasks.push(spawn_h3_request_resolution(
@@ -820,11 +834,7 @@ mod tests {
             .expect("server handshake");
 
         let cgroup = tempfile::tempdir().expect("cgroup dir");
-        std::fs::write(
-            cgroup.path().join("cgroup.freeze"),
-            if owner_frozen { "1\n" } else { "0\n" },
-        )
-        .expect("write freeze state");
+        crate::freeze::set_frozen(cgroup.path(), owner_frozen);
         spawn_frozen_keep_alive(
             &connection,
             Some(cgroup.path().to_path_buf()),

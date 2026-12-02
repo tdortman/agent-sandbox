@@ -11,7 +11,15 @@
  version = "1"
 --- a/src/connection.rs
 +++ b/src/connection.rs
-@@ -603,6 +603,45 @@
+@@ -270,6 +270,7 @@
+         keep_going |= conn.drive_timer(cx);
+         conn.forward_endpoint_events();
+         conn.forward_app_events(&self.conn.shared);
++        conn.signal_routing_changes(&self.conn.shared);
+ 
+         if !conn.inner.is_drained() {
+             if keep_going {
+@@ -603,6 +604,55 @@
          self.0.stable_id()
      }
  
@@ -32,6 +40,16 @@
 +            .lock("poll_connection_id_event")
 +            .inner
 +            .poll_connection_id_event()
++    }
++
++    /// Wait until a connection ID event is queued or the remote address changes.
++    ///
++    /// Meant for a single consumer. One wakeup is stored while nobody is waiting, so a
++    /// caller that drains [`poll_connection_id_event`](Self::poll_connection_id_event) and
++    /// reads [`remote_address`](Self::remote_address) before each call misses no change.
++    /// May complete without either having changed.
++    pub async fn routing_changed(&self) {
++        self.0.shared.routing_changed.notified().await;
 +    }
 +
 +    /// Queue an ACK-eliciting PING frame for the peer.
@@ -57,6 +75,52 @@
      /// Update traffic keys spontaneously
      ///
      /// This primarily exists for testing purposes.
+@@ -907,6 +957,7 @@
+     ) -> Self {
+         Self(Arc::new(ConnectionInner {
+             state: Mutex::new(State {
++                signalled_remote: conn.remote_address(),
+                 inner: conn,
+                 driver: None,
+                 handle,
+@@ -984,6 +1035,8 @@
+     datagram_received: Notify,
+     datagrams_unblocked: Notify,
+     closed: Notify,
++    /// Holds one wakeup for the consumer of connection ID events and remote address changes
++    routing_changed: Notify,
+     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
+     ref_count: AtomicUsize,
+ }
+@@ -1010,6 +1063,8 @@
+     send_buffer: Vec<u8>,
+     /// We buffer a transmit when the underlying I/O would block
+     buffered_transmit: Option<proto::Transmit>,
++    /// Remote address as of the last `routing_changed` signal
++    signalled_remote: SocketAddr,
+ }
+ 
+ impl State {
+@@ -1217,6 +1272,19 @@
+         true
+     }
+ 
++    /// Signal `routing_changed` when connection ID events are queued or the remote address
++    /// differs from the one last signalled.
++    ///
++    /// Every such change happens inside a driver poll, which holds the state lock, so a check
++    /// at the end of each poll sees all of them before the application can.
++    fn signal_routing_changes(&mut self, shared: &Shared) {
++        let remote = self.inner.remote_address();
++        if self.inner.has_connection_id_events() || remote != self.signalled_remote {
++            self.signalled_remote = remote;
++            shared.routing_changed.notify_one();
++        }
++    }
++
+     /// Wake up a blocked `Driver` task to process I/O
+     pub(crate) fn wake(&mut self) {
+         if let Some(x) = self.driver.take() {
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -61,8 +61,9 @@

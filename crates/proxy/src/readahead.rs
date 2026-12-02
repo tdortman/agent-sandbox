@@ -22,9 +22,11 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
-    time::Duration,
 };
 
 use rama_core::{bytes::Bytes, error::BoxError};
@@ -32,9 +34,9 @@ use rama_http::{
     Body,
     body::{Frame, SizeHint, StreamingBody, util::BodyExt},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
-use crate::freeze::cgroup_frozen;
+use crate::freeze::FreezeWatch;
 
 /// Bytes of response data that may sit in read-ahead queues process-wide.
 ///
@@ -52,9 +54,6 @@ pub const READ_AHEAD_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// once.
 pub const READ_AHEAD_MAX_ITEM_BYTES: usize = 512 * 1024;
 
-/// Interval at which an idle producer re-checks the owner's freezer state.
-const FREEZE_POLL: Duration = Duration::from_millis(250);
-
 /// Process-wide byte budget for read-ahead queues.
 ///
 /// Read-ahead reads reserve `max_item` bytes before they read, against both
@@ -69,6 +68,14 @@ pub struct ByteBudget {
     limit: usize,
     max_item: usize,
     state: Mutex<BudgetState>,
+    /// Ticks whenever bytes return to the budget while a producer waits for
+    /// room, so that producer retries.
+    freed: watch::Sender<()>,
+    /// Producers between a reservation attempt and the wait for `freed`.
+    /// Each registers before it reads the budget, and `release` reads this
+    /// after it returns the bytes, so a release that a waiter could miss
+    /// always sees the waiter.
+    waiters: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -89,6 +96,8 @@ impl ByteBudget {
                 used: 0,
                 owners: HashMap::new(),
             }),
+            freed: watch::Sender::new(()),
+            waiters: AtomicUsize::new(0),
         }
     }
 
@@ -119,7 +128,7 @@ impl ByteBudget {
             return false;
         }
         state.used += self.max_item;
-        *state.owners.entry(owner.to_path_buf()).or_default() += self.max_item;
+        state.add_owner(owner, self.max_item);
         true
     }
 
@@ -127,21 +136,52 @@ impl ByteBudget {
         let mut state = self.lock();
         state.used += bytes;
         if let Some(owner) = owner {
-            *state.owners.entry(owner.to_path_buf()).or_default() += bytes;
+            state.add_owner(owner, bytes);
         }
+    }
+
+    /// Register a producer that is about to look for room; it unregisters
+    /// when the guard drops.
+    fn wait_for_room(&self) -> RoomWaiter<'_> {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        RoomWaiter(self)
     }
 
     fn release(&self, owner: Option<&Path>, bytes: usize) {
         let mut state = self.lock();
         state.used = state.used.saturating_sub(bytes);
-        let Some(owner) = owner else {
-            return;
-        };
-        if let Some(owner_used) = state.owners.get_mut(owner) {
+        if let Some(owner) = owner
+            && let Some(owner_used) = state.owners.get_mut(owner)
+        {
             *owner_used = owner_used.saturating_sub(bytes);
             if *owner_used == 0 {
                 state.owners.remove(owner);
             }
+        }
+        drop(state);
+
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            self.freed.send_replace(());
+        }
+    }
+}
+
+struct RoomWaiter<'a>(&'a ByteBudget);
+
+impl Drop for RoomWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl BudgetState {
+    /// Add `bytes` to `owner`'s charge, allocating the key only for a new
+    /// owner.
+    fn add_owner(&mut self, owner: &Path, bytes: usize) {
+        if let Some(owner_used) = self.owners.get_mut(owner) {
+            *owner_used += bytes;
+        } else {
+            self.owners.insert(owner.to_path_buf(), bytes);
         }
     }
 }
@@ -223,22 +263,38 @@ impl<T: Send> ReadAhead<T> {
     /// frozen and the budget has room for a maximal item, which this call
     /// reserves. Every `true` must be followed by exactly one [`Self::push`]
     /// or [`Self::finish`]. Returns `false` once the consumer is gone.
+    ///
+    /// The waits are for the consumer (`producer`), the owner's freezer state
+    /// and returned budget. Each is watched from before the state it
+    /// explains is read, so none can change unseen.
     pub async fn permit(&self) -> bool {
+        let mut freeze = FreezeWatch::new();
+        let mut freed = self.budget.freed.subscribe();
+
         loop {
+            freed.borrow_and_update();
             let demand = self.demand();
             if demand == Demand::Closed {
                 return false;
             }
 
-            if demand == Demand::Waiting
-                || (self.owner_cgroup.as_deref().is_some_and(cgroup_frozen) && self.reserve())
-            {
+            if demand == Demand::Waiting {
+                return true;
+            }
+
+            let frozen = self
+                .owner_cgroup
+                .as_deref()
+                .is_some_and(|owner| freeze.frozen(owner));
+            let _waiter = frozen.then(|| self.budget.wait_for_room());
+            if frozen && self.reserve() {
                 return true;
             }
 
             tokio::select! {
                 () = self.producer.notified() => {}
-                () = tokio::time::sleep(FREEZE_POLL) => {}
+                () = freeze.changed() => {}
+                _ = freed.changed() => {}
             }
         }
     }
@@ -537,11 +593,7 @@ mod tests {
         }
 
         fn set_frozen(&self, frozen: bool) {
-            std::fs::write(
-                self.cgroup.path().join("cgroup.freeze"),
-                if frozen { "1\n" } else { "0\n" },
-            )
-            .expect("write freeze state");
+            crate::freeze::set_frozen(self.cgroup.path(), frozen);
         }
 
         fn send_data(&self, data: &'static str) {
@@ -550,7 +602,7 @@ mod tests {
                 .expect("upstream open");
         }
 
-        /// Let the producer task run through many freezer polls.
+        /// Let the producer task run until it has nothing left to do.
         async fn settle() {
             sleep(Duration::from_secs(2)).await;
         }
@@ -696,7 +748,7 @@ mod tests {
 
     fn frozen_scope() -> tempfile::TempDir {
         let scope = tempfile::tempdir().expect("scope dir");
-        std::fs::write(scope.path().join("cgroup.freeze"), "1\n").expect("freeze requested");
+        crate::freeze::set_frozen(scope.path(), true);
         scope
     }
 
@@ -749,6 +801,33 @@ mod tests {
         assert_eq!(budget.used_by(hog.path()), 0);
     }
 
+    /// A frozen producer that found no room waits for budget another queue
+    /// returns.
+    #[tokio::test(start_paused = true)]
+    async fn a_producer_without_room_resumes_when_budget_returns() {
+        let budget = Arc::new(ByteBudget::new(20, 10));
+        let scope = frozen_scope();
+        let first = granted(&scope, &budget, 1).await.pop().expect("permit");
+
+        let second = Arc::new(ReadAhead::<u8>::new(
+            Some(scope.path().to_path_buf()),
+            Arc::clone(&budget),
+        ));
+        let waiting = tokio::spawn({
+            let second = Arc::clone(&second);
+            async move { second.permit().await }
+        });
+        Fixture::settle().await;
+        assert!(!waiting.is_finished(), "the owner's share is spent");
+
+        first.close();
+        let permitted = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("returned budget wakes the waiting producer")
+            .expect("producer task");
+        assert!(permitted, "the waiting producer may read");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_oversized_read_is_charged_in_full() {
         let budget = Arc::new(ByteBudget::new(100, 10));
@@ -772,7 +851,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sequential_drain_after_the_share_filled_while_frozen_completes() {
         let cgroup = tempfile::tempdir().expect("cgroup dir");
-        std::fs::write(cgroup.path().join("cgroup.freeze"), "1\n").expect("freeze");
+        crate::freeze::set_frozen(cgroup.path(), true);
         let budget = Arc::new(ByteBudget::new(24, 4));
         let mut bodies = Vec::new();
         let mut upstreams = Vec::new();
@@ -794,7 +873,7 @@ mod tests {
         Fixture::settle().await;
         assert!(budget.used_by(cgroup.path()) >= 8, "the share filled");
 
-        std::fs::write(cgroup.path().join("cgroup.freeze"), "0\n").expect("thaw");
+        crate::freeze::set_frozen(cgroup.path(), false);
         for (index, mut body) in bodies.into_iter().enumerate() {
             drop(upstreams.remove(0));
             let drained = tokio::time::timeout(Duration::from_secs(30), async {

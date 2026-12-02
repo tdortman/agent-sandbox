@@ -216,8 +216,7 @@ impl StreamingBody for SemanticResponseBody {
 
             Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
                 Ok(data) => {
-                    if let Err(error) = self.sequence.push(ResponseEvent::BodyChunk(data.to_vec()))
-                    {
+                    if let Err(error) = self.sequence.push(ResponseEvent::BodyChunk(data.len())) {
                         self.finish(ResponseEvent::Error(TerminalError::ProtocolViolation(
                             error.to_string().into_boxed_str(),
                         )));

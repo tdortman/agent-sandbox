@@ -60,7 +60,7 @@ pub(crate) use semantic::SemanticRequestBody;
 use semantic::{bridge_response_body, resolve_request_authority, semantic_http_version};
 use tls::{RustlsTlsService, TlsServerName, build_tcp_tls_config};
 use tokio::sync::Notify;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 use upstream::UpstreamClients;
 
 use crate::{
@@ -70,9 +70,7 @@ use crate::{
     ech_state::DownstreamEch,
     http3,
     policy::{ActiveChecks, FlowClaim, PolicySession, authority_for_policy, flow_key},
-    semantic::{
-        BoundedRequestBody, SemanticRequest, SemanticRequestParts, semantic_request_headers,
-    },
+    semantic::{BoundedRequestBody, SemanticHeaders, SemanticRequest, SemanticRequestParts},
 };
 
 /// The maximum number of concurrent in-flight policy checks per proxy.
@@ -466,7 +464,7 @@ fn build_listener_service(
         listener_config.upstream_client_identities.clone(),
     )?);
 
-    Ok(service_fn(move |stream: TcpStream| {
+    Ok(service_fn(move |mut stream: TcpStream| {
         let executor = executor.clone();
         let policy = policy.clone();
         let alt_svc = listener_config.alt_svc.clone();
@@ -507,26 +505,18 @@ fn build_listener_service(
                 return Ok(());
             };
 
-            // A second handle on the socket, for noticing a reset while a
-            // request is in progress.
-            let peer_socket = tokio::net::TcpStream::from_std(std::net::TcpStream::from(
-                stream.stream.as_fd().try_clone_to_owned()?,
-            ))?;
-
             // Ports do not identify protocols: peek at the stream to tell
             // HTTP(S) apart from raw TCP. The peek replays the classified
             // bytes to whichever path runs next.
-            let peeked = peek::peek_protocol(stream, claim.owner_cgroup.as_deref()).await;
-            let stream = peeked.stream;
+            let peeked = peek::peek_protocol(&mut stream, claim.owner_cgroup.as_deref()).await;
             // A client that left without a byte has nothing to route or
             // inspect: no policy check, no prompt.
             let peek::PeekOutcome::Classified(sniff) = peeked.outcome else {
-                drop(peer_socket);
                 policy.release(&claim).await?;
                 return Ok(());
             };
             if !matches!(sniff, TcpSniff::Tls | TcpSniff::Http) {
-                drop(peer_socket);
+                let stream = PrefixedIo::new(peeked.replay, stream);
                 let result = serve_passthrough(
                     stream,
                     &policy,
@@ -543,6 +533,13 @@ fn build_listener_service(
                 release_result?;
                 return result;
             }
+
+            // A second handle on the socket, for noticing a reset while a
+            // request is in progress.
+            let peer_socket = tokio::net::TcpStream::from_std(std::net::TcpStream::from(
+                stream.stream.as_fd().try_clone_to_owned()?,
+            ))?;
+            let stream = PrefixedIo::new(peeked.replay, stream);
 
             let state = {
                 FlowState {
@@ -673,6 +670,10 @@ fn downstream_http_server(
     http_server
 }
 
+/// Buffer size per direction of a raw TCP relay: one read and one write per
+/// 64 KiB on a bulk stream instead of per 8 KiB.
+const RELAY_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Splice a non-HTTP stream end to end after one connection-level policy
 /// check.
 ///
@@ -715,7 +716,12 @@ async fn serve_passthrough(
     let mut upstream = upstream;
 
     tokio::select! {
-        result = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {
+        result = tokio::io::copy_bidirectional_with_sizes(
+            &mut downstream,
+            &mut upstream,
+            RELAY_BUFFER_BYTES,
+            RELAY_BUFFER_BYTES,
+        ) => {
             result?;
         }
         () = shutdown.notified() => {}
@@ -828,16 +834,9 @@ async fn check_http_policy(
         authority: &authority,
         path: &path,
         raw_query: raw_query.as_deref(),
-        headers: semantic_request_headers(&http::HeaderMap::from_iter(
-            request.headers().iter().map(|(name, value)| {
-                (
-                    http::HeaderName::from_bytes(name.as_str().as_bytes())
-                        .expect("rama header names are valid"),
-                    http::HeaderValue::from_bytes(value.as_bytes())
-                        .expect("rama header values are valid"),
-                )
-            }),
-        ))?,
+        // Policy reads the method, scheme, authority and path; the upstream
+        // request is built from the original headers.
+        headers: SemanticHeaders::new(),
         session: None,
         body: BoundedRequestBody::empty(),
     })?;
@@ -894,7 +893,7 @@ async fn proxy_request(
         BoxError::from_static_str("policy allowed request without normalized target")
     })?;
 
-    let original_uri = request.uri().to_string();
+    let original_uri = request.uri().clone();
 
     let upstream_result = upstream::send_upstream_request(
         request,
@@ -932,7 +931,7 @@ async fn proxy_request(
 
     response = bridge_response_body(response, state.claim.owner_cgroup.as_deref())?;
 
-    info!(
+    debug!(
         %original_uri,
         host = %upstream_authority,
         destination = %state.destination,

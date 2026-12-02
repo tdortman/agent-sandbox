@@ -135,6 +135,23 @@ fn parse_host_port<'a>(host: &'a str, port: Option<&str>) -> Option<HostPort<'a>
 pub struct AltSvcStore {
     intercepted_udp_ports: Mutex<Vec<u16>>,
     entries: Mutex<HashMap<EndpointKey, OriginEntry>>,
+    /// Resolved alternative hosts. The only retraction path is the
+    /// `RESOLUTION_REFRESH` age limit: a hit older than that is resolved
+    /// again, so a changed answer reaches the mappings within that window.
+    resolutions: Mutex<HashMap<String, Resolution>>,
+}
+
+/// How long one resolved alternative host is reused before it is resolved
+/// again.
+const RESOLUTION_REFRESH: Duration = Duration::from_secs(60);
+
+/// Upper bound on memoised hosts; a full table drops its stale entries first.
+const RESOLUTION_CAPACITY: usize = 1024;
+
+#[derive(Debug)]
+struct Resolution {
+    ips: Vec<IpAddr>,
+    resolved_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +173,7 @@ impl AltSvcStore {
         Self {
             intercepted_udp_ports: Mutex::new(intercepted_udp_ports),
             entries: Mutex::new(HashMap::new()),
+            resolutions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -258,7 +276,7 @@ impl AltSvcStore {
             return None;
         }
 
-        let ips = resolve_host(&host).await;
+        let ips = self.resolve_cached(&host).await;
 
         if ips.is_empty() {
             debug!(host, "filtering Alt-Svc alternative that does not resolve");
@@ -282,6 +300,42 @@ impl AltSvcStore {
                 })
                 .collect(),
         )
+    }
+
+    /// Resolve `host`, reusing an answer younger than `RESOLUTION_REFRESH`.
+    ///
+    /// Only non-empty answers are kept, so a failed lookup is retried by the
+    /// next response.
+    async fn resolve_cached(&self, host: &str) -> Vec<IpAddr> {
+        if let Some(resolution) = self
+            .resolutions
+            .lock()
+            .expect("alt-svc resolutions lock")
+            .get(host)
+            .filter(|resolution| resolution.resolved_at.elapsed() < RESOLUTION_REFRESH)
+        {
+            return resolution.ips.clone();
+        }
+
+        let ips = resolve_host(host).await;
+
+        if !ips.is_empty() {
+            let mut resolutions = self.resolutions.lock().expect("alt-svc resolutions lock");
+
+            if resolutions.len() >= RESOLUTION_CAPACITY {
+                resolutions
+                    .retain(|_, resolution| resolution.resolved_at.elapsed() < RESOLUTION_REFRESH);
+            }
+
+            if resolutions.len() < RESOLUTION_CAPACITY {
+                resolutions.insert(host.to_owned(), Resolution {
+                    ips: ips.clone(),
+                    resolved_at: Instant::now(),
+                });
+            }
+        }
+
+        ips
     }
 
     /// Resolve the recorded origin for one transport endpoint.

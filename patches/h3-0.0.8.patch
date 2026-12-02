@@ -812,6 +812,76 @@ index 44302f1..7122577 100644
                  //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.1
                  //= type=implication
                  //# DATA frames MUST be associated with an HTTP request or response.
+diff --git a/src/shared_state.rs b/src/shared_state.rs
+index 2b8f08cd..5a0c38b3 100644
+--- a/src/shared_state.rs
++++ b/src/shared_state.rs
+@@ -5,6 +5,8 @@ use std::{
+     sync::{atomic::AtomicBool, OnceLock},
+ };
+ 
++use tokio::sync::Notify;
++
+ use futures_util::task::AtomicWaker;
+ 
+ use crate::{config::Settings, error::internal_error::ErrorOrigin};
+@@ -14,6 +16,8 @@ use crate::{config::Settings, error::internal_error::ErrorOrigin};
+ pub struct SharedState {
+     /// The settings, sent by the peer
+     settings: OnceLock<Settings>,
++    /// Woken when the peer's settings are stored
++    settings_arrived: Notify,
+     /// The connection error
+     connection_error: OnceLock<ErrorOrigin>,
+     /// The connection is closing
+@@ -26,6 +30,7 @@ impl Default for SharedState {
+     fn default() -> Self {
+         Self {
+             settings: OnceLock::new(),
++            settings_arrived: Notify::new(),
+             connection_error: OnceLock::new(),
+             closing: AtomicBool::new(false),
+             waker: AtomicWaker::new(),
+@@ -79,6 +84,28 @@ pub trait ConnectionState {
+             .map(Cow::Borrowed)
+             .unwrap_or_default()
+     }
++    /// Wait until the peer's settings have arrived and return them
++    ///
++    /// Resolves at once when they already have. The wait has no deadline of its own: it
++    /// never resolves when the peer sends no settings.
++    fn peer_settings(&self) -> impl std::future::Future<Output = Cow<'_, Settings>> + Send
++    where
++        Self: Sync,
++    {
++        async move {
++            let shared = self.shared_state();
++            let mut arrived = std::pin::pin!(shared.settings_arrived.notified());
++            // Registering before the check means a store between the check and the await
++            // still wakes this waiter.
++            arrived.as_mut().enable();
++
++            if shared.settings.get().is_none() {
++                arrived.await;
++            }
++
++            self.settings()
++        }
++    }
+     /// Set the connection to closing
+     fn set_closing(&self) {
+         self.shared_state()
+@@ -93,7 +120,9 @@ pub trait ConnectionState {
+     }
+     /// Set the settings
+     fn set_settings(&self, settings: Settings) {
+-        let _ = self.shared_state().settings.set(settings);
++        let shared = self.shared_state();
++        let _ = shared.settings.set(settings);
++        shared.settings_arrived.notify_waiters();
+     }
+ 
+     /// Returns the waker for the connection
 diff --git a/src/webtransport/session_id.rs b/src/webtransport/session_id.rs
 index b6f4424..074458a 100644
 --- a/src/webtransport/session_id.rs

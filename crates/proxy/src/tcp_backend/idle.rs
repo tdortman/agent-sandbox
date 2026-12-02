@@ -40,11 +40,14 @@ use rama_http::{
     Body, Request, Response,
     body::{Frame, SizeHint, StreamingBody},
 };
-use tokio::sync::oneshot;
+use tokio::{
+    io::Interest,
+    sync::{oneshot, watch},
+};
 use tracing::info;
 
 use super::is_websocket_upgrade_response;
-use crate::freeze::cgroup_frozen;
+use crate::freeze::unfrozen_for;
 
 /// Unfrozen idle time before the graceful close starts.
 const IDLE_BUDGET: Duration = Duration::from_secs(30);
@@ -53,17 +56,13 @@ const IDLE_BUDGET: Duration = Duration::from_secs(30);
 /// dropped.
 const IDLE_GRACE: Duration = Duration::from_secs(5);
 
-/// Interval at which the owner's freezer state and the connection's activity
-/// are sampled.
-const IDLE_POLL: Duration = Duration::from_secs(1);
-
 /// Request activity of one downstream connection.
 #[derive(Debug, Default)]
 pub struct ConnectionActivity {
     in_flight: AtomicUsize,
-    /// A request started or finished since the last sample.
-    touched: AtomicBool,
     upgraded: AtomicBool,
+    /// Ticks when a request starts or finishes or the connection upgrades.
+    changes: watch::Sender<()>,
 }
 
 impl ConnectionActivity {
@@ -72,7 +71,7 @@ impl ConnectionActivity {
     #[must_use]
     pub fn begin(self: &Arc<Self>) -> RequestGuard {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
-        self.touched.store(true, Ordering::Relaxed);
+        self.changes.send_replace(());
         RequestGuard {
             activity: Arc::clone(self),
         }
@@ -84,6 +83,7 @@ impl ConnectionActivity {
     pub fn track_response(&self, guard: RequestGuard, mut response: Response) -> Response {
         if is_websocket_upgrade_response(&response) {
             self.upgraded.store(true, Ordering::Relaxed);
+            self.changes.send_replace(());
             return response;
         }
 
@@ -96,29 +96,34 @@ impl ConnectionActivity {
     }
 
     /// Resolves once the connection has waited for a request head for
-    /// `budget` of unfrozen time (`owner_cgroup` is `None`: of any time),
-    /// sampling every `poll`. Pends forever for an upgraded connection.
-    pub async fn expired(&self, owner_cgroup: Option<&Path>, budget: Duration, poll: Duration) {
-        let mut idle = Duration::ZERO;
+    /// `budget` of unfrozen time (`owner_cgroup` is `None`: of any time).
+    /// Every request that starts or finishes restarts the budget, and it does
+    /// not run while a request is in progress. Pends forever for an upgraded
+    /// connection.
+    ///
+    /// The activity is read after the change watch marks its current tick
+    /// seen, so a request that starts or finishes later ends the wait.
+    pub async fn expired(&self, owner_cgroup: Option<&Path>, budget: Duration) {
+        let mut changes = self.changes.subscribe();
+
         loop {
-            tokio::time::sleep(poll).await;
-            let active = self.touched.swap(false, Ordering::Relaxed)
-                || self.in_flight.load(Ordering::Relaxed) > 0
-                || self.upgraded.load(Ordering::Relaxed);
-            if active {
-                idle = Duration::ZERO;
-            } else if !owner_cgroup.is_some_and(cgroup_frozen) {
-                idle += poll;
-                if idle >= budget {
-                    return;
-                }
+            changes.borrow_and_update();
+
+            if self.upgraded.load(Ordering::Relaxed) || self.in_flight.load(Ordering::Relaxed) > 0 {
+                let _ = changes.changed().await;
+                continue;
+            }
+
+            tokio::select! {
+                () = unfrozen_for(owner_cgroup, budget) => return,
+                _ = changes.changed() => {}
             }
         }
     }
 }
 
-/// Interval at which [`peer_gone`] checks the socket for an error and for
-/// bytes or an end of stream waiting to be read.
+/// Interval at which [`peer_gone`] looks at the socket again while unread
+/// bytes are pending, which keep it readable.
 const PEER_POLL: Duration = Duration::from_millis(250);
 
 /// Interval at which [`peer_gone`] re-reads the socket table once the peer
@@ -146,16 +151,17 @@ pub async fn peer_gone(socket: &tokio::net::TcpStream, client: SocketAddr) {
     let mut probe = [0_u8; 1];
 
     loop {
-        if !matches!(socket.take_error(), Ok(None)) {
-            return;
+        // Readable covers bytes, an end of stream and a reset; the error
+        // interest covers a socket error that arrives without either.
+        match socket.ready(Interest::READABLE | Interest::ERROR).await {
+            Ok(ready) if !ready.is_error() => {}
+            _ => return,
         }
 
-        match tokio::time::timeout(PEER_POLL, socket.peek(&mut probe)).await {
-            // Nothing to read yet.
-            Err(_) => {}
-            Ok(Err(_)) => return,
+        match socket.peek(&mut probe).await {
+            Err(_) => return,
             // A FIN: ask the socket table which kind it is.
-            Ok(Ok(0)) => {
+            Ok(0) => {
                 let state = tokio::task::spawn_blocking(move || local_tcp_socket(client))
                     .await
                     .unwrap_or(LocalTcpSocket::Unknown);
@@ -165,7 +171,7 @@ pub async fn peer_gone(socket: &tokio::net::TcpStream, client: SocketAddr) {
                 tokio::time::sleep(PEER_TABLE_POLL).await;
             }
             // Bytes the server has not read yet: the client is still sending.
-            Ok(Ok(_)) => tokio::time::sleep(PEER_POLL).await,
+            Ok(_) => tokio::time::sleep(PEER_POLL).await,
         }
     }
 }
@@ -223,7 +229,7 @@ where
 
     tokio::select! {
         result = &mut serving => return result,
-        () = activity.expired(owner_cgroup, IDLE_BUDGET, IDLE_POLL) => {}
+        () = activity.expired(owner_cgroup, IDLE_BUDGET) => {}
     }
 
     info!("closing idle downstream connection gracefully");
@@ -231,7 +237,7 @@ where
 
     tokio::select! {
         result = &mut serving => result,
-        () = activity.expired(owner_cgroup, IDLE_GRACE, IDLE_POLL) => {
+        () = activity.expired(owner_cgroup, IDLE_GRACE) => {
             info!("dropped downstream connection that ignored the graceful close");
             Ok(())
         }
@@ -247,7 +253,7 @@ pub struct RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.activity.in_flight.fetch_sub(1, Ordering::Relaxed);
-        self.activity.touched.store(true, Ordering::Relaxed);
+        self.activity.changes.send_replace(());
     }
 }
 
@@ -301,7 +307,6 @@ mod tests {
 
     use super::{ConnectionActivity, serve_bounded};
 
-    const POLL: Duration = Duration::from_secs(1);
     const BUDGET: Duration = Duration::from_secs(30);
 
     fn scope(frozen: bool) -> tempfile::TempDir {
@@ -311,18 +316,14 @@ mod tests {
     }
 
     fn set_frozen(scope: &tempfile::TempDir, frozen: bool) {
-        std::fs::write(
-            scope.path().join("cgroup.freeze"),
-            if frozen { "1\n" } else { "0\n" },
-        )
-        .expect("write freeze state");
+        crate::freeze::set_frozen(scope.path(), frozen);
     }
 
     /// Run the idle bound of `activity`; the task finishes when it expires.
     fn watch(activity: &Arc<ConnectionActivity>, scope: &Path) -> JoinHandle<()> {
         let activity = Arc::clone(activity);
         let scope = scope.to_path_buf();
-        tokio::spawn(async move { activity.expired(Some(&scope), BUDGET, POLL).await })
+        tokio::spawn(async move { activity.expired(Some(&scope), BUDGET).await })
     }
 
     #[tokio::test(start_paused = true)]
@@ -347,7 +348,7 @@ mod tests {
             "a frozen owner's idle connection survives"
         );
         set_frozen(&scope, false);
-        sleep(BUDGET + POLL * 2).await;
+        sleep(BUDGET + Duration::from_secs(1)).await;
         assert!(watch.is_finished());
     }
 
@@ -377,7 +378,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_shorter_than_a_sample_still_resets_the_budget() {
+    async fn a_momentary_request_still_resets_the_budget() {
         let activity = Arc::new(ConnectionActivity::default());
         let scope = scope(false);
         let watch = watch(&activity, scope.path());

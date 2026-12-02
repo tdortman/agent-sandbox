@@ -5,7 +5,8 @@
 //! the first stream bytes to tell HTTP(S) apart from raw TCP. The peek reads
 //! at most a bounded prefix into memory and replays it to whichever path runs
 //! next, so the classified bytes reach the HTTP stack or the passthrough
-//! splice unchanged.
+//! splice unchanged: the caller wraps the stream in a `PrefixedIo` with the
+//! returned replay.
 //!
 //! The peek stops as soon as the leading bytes decide the protocol. Streams
 //! whose first byte already rules out TLS and HTTP (Postgres, MySQL, RESP,
@@ -24,14 +25,11 @@
 use std::{path::Path, time::Duration};
 
 use agent_sandbox_core::{TcpSniff, sniff_tcp};
-use rama_core::{
-    bytes::Bytes,
-    io::{PrefixedIo, ReplayReader},
-};
+use rama_core::{bytes::Bytes, io::ReplayReader};
 use rama_tcp::TcpStream;
 use tokio::io::AsyncReadExt;
 
-use crate::freeze::cgroup_frozen;
+use crate::freeze::unfrozen_for;
 
 /// Bytes held back for classification: leading empty lines, the longest
 /// method token the sniffer considers, its space and an absolute-form target
@@ -43,50 +41,45 @@ const PEEK_LEN: usize = 512;
 /// to carry a server-first raw protocol (SMTP greeting, MySQL handshake, ...).
 const PEEK_DEADLINE: Duration = Duration::from_millis(500);
 
-/// Interval between freezer state checks while the client stays silent.
-const FREEZE_POLL: Duration = Duration::from_millis(50);
-
 /// Classify a downstream stream by peeking at its first bytes.
 ///
 /// `owner_cgroup` is the cgroup directory of the process that opened the
 /// flow; silent time while it is frozen is not counted. Returns the outcome
-/// together with the stream whose peeked bytes are replayed ahead of the
-/// socket. `TcpSniff::Unknown` means the deadline expired, the prefix buffer
+/// together with the peeked bytes, to be replayed ahead of `stream`.
+/// `TcpSniff::Unknown` means the deadline expired, the prefix buffer
 /// filled, or the stream closed mid-prefix without anything classifiable,
 /// which the caller treats as raw passthrough.
-pub async fn peek_protocol(mut stream: TcpStream, owner_cgroup: Option<&Path>) -> PeekedProtocol {
+pub async fn peek_protocol(stream: &mut TcpStream, owner_cgroup: Option<&Path>) -> PeekedProtocol {
     let mut buffer = [0_u8; PEEK_LEN];
     let mut filled = 0;
-    let mut silent = Duration::ZERO;
+    let deadline = unfrozen_for(owner_cgroup, PEEK_DEADLINE);
+    tokio::pin!(deadline);
 
     let outcome = loop {
         let sniff = sniff_tcp(&buffer[..filled]);
         if sniff != TcpSniff::NeedMore {
             break PeekOutcome::Classified(sniff);
         }
-        if filled == buffer.len() || silent >= PEEK_DEADLINE {
+        if filled == buffer.len() {
             break PeekOutcome::Classified(TcpSniff::Unknown);
         }
 
         // The read consumes into `buffer`: a plain socket peek would return
         // the same unread bytes again without waiting for the rest.
-        match tokio::time::timeout(FREEZE_POLL, stream.read(&mut buffer[filled..])).await {
-            Ok(Ok(read)) if read > 0 => filled += read,
-            Ok(_) if filled == 0 => break PeekOutcome::ClosedEmpty,
-            Ok(_) => break PeekOutcome::Classified(TcpSniff::Unknown),
-            Err(_) => {
-                if !owner_cgroup.is_some_and(cgroup_frozen) {
-                    silent += FREEZE_POLL;
-                }
-            }
+        tokio::select! {
+            biased;
+            read = stream.read(&mut buffer[filled..]) => match read {
+                Ok(read) if read > 0 => filled += read,
+                _ if filled == 0 => break PeekOutcome::ClosedEmpty,
+                _ => break PeekOutcome::Classified(TcpSniff::Unknown),
+            },
+            () = &mut deadline => break PeekOutcome::Classified(TcpSniff::Unknown),
         }
     };
 
-    let replay = ReplayReader::new(Bytes::copy_from_slice(&buffer[..filled]));
-
     PeekedProtocol {
         outcome,
-        stream: PrefixedIo::new(replay, stream),
+        replay: ReplayReader::new(Bytes::copy_from_slice(&buffer[..filled])),
     }
 }
 
@@ -100,12 +93,12 @@ pub enum PeekOutcome {
     ClosedEmpty,
 }
 
-/// One peeked downstream stream with its replayed bytes.
+/// The decision for one peeked downstream stream with its peeked bytes.
 pub struct PeekedProtocol {
     /// The protocol decision for the peeked bytes.
     pub outcome: PeekOutcome,
-    /// The stream with peeked bytes replayed ahead of the socket.
-    pub stream: PrefixedIo<ReplayReader, TcpStream>,
+    /// The peeked bytes, to be replayed ahead of the socket.
+    pub replay: ReplayReader,
 }
 
 #[cfg(test)]
@@ -130,7 +123,7 @@ mod tests {
             client
         });
         let (downstream, _) = listener.accept().await.expect("accept");
-        let outcome = peek_protocol(TcpStream::new(downstream), None)
+        let outcome = peek_protocol(&mut TcpStream::new(downstream), None)
             .await
             .outcome;
         let _ = client.await;
@@ -182,7 +175,7 @@ mod tests {
         });
         let (downstream, _) = listener.accept().await.expect("accept");
         let started = Instant::now();
-        let outcome = peek_protocol(TcpStream::new(downstream), None)
+        let outcome = peek_protocol(&mut TcpStream::new(downstream), None)
             .await
             .outcome;
         assert_eq!(classified(outcome), TcpSniff::Unknown);
@@ -211,7 +204,7 @@ mod tests {
                 .expect("connect"),
         );
         let (downstream, _) = listener.accept().await.expect("accept");
-        let outcome = peek_protocol(TcpStream::new(downstream), None)
+        let outcome = peek_protocol(&mut TcpStream::new(downstream), None)
             .await
             .outcome;
         assert_eq!(outcome, PeekOutcome::ClosedEmpty);
@@ -233,12 +226,13 @@ mod tests {
         client.shutdown().await.expect("half-close the write side");
         let (downstream, _) = listener.accept().await.expect("accept");
 
-        let peeked = peek_protocol(TcpStream::new(downstream), None).await;
+        let mut downstream = TcpStream::new(downstream);
+        let peeked = peek_protocol(&mut downstream, None).await;
         assert_eq!(classified(peeked.outcome), TcpSniff::Http);
 
         // The replayed bytes carry the whole request, then the end of stream.
         let mut replayed = Vec::new();
-        let mut stream = peeked.stream;
+        let mut stream = rama_core::io::PrefixedIo::new(peeked.replay, downstream);
         tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut replayed)
             .await
             .expect("read replay");
@@ -262,7 +256,7 @@ mod tests {
             client
         });
         let (downstream, _) = listener.accept().await.expect("accept");
-        let outcome = peek_protocol(TcpStream::new(downstream), None)
+        let outcome = peek_protocol(&mut TcpStream::new(downstream), None)
             .await
             .outcome;
         let _ = client.await;
@@ -275,13 +269,9 @@ mod tests {
         // has its freeze requested, yet `cgroup.events` never reports it
         // frozen. The owner sits in a child cgroup of that scope.
         let scope = tempfile::tempdir().expect("scope dir");
-        let freeze = scope.path().join("cgroup.freeze");
-        std::fs::write(&freeze, "1\n").expect("freeze requested");
+        let frozen_scope = scope.path().to_path_buf();
+        crate::freeze::set_frozen(&frozen_scope, true);
         let owner = scope.path().join("child");
-        std::fs::create_dir(&owner).expect("child cgroup");
-        std::fs::write(owner.join("cgroup.freeze"), "0\n").expect("child freeze");
-        std::fs::write(owner.join("cgroup.events"), "populated 1\nfrozen 0\n")
-            .expect("child events");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let client = tokio::spawn(async move {
@@ -291,7 +281,7 @@ mod tests {
                 .await
                 .expect("connect");
             tokio::time::sleep(PEEK_DEADLINE * 3).await;
-            std::fs::write(&freeze, "0\n").expect("thaw");
+            crate::freeze::set_frozen(&frozen_scope, false);
             client
                 .write_all(&[0x16, 0x03, 0x01, 0x00, 0xC0])
                 .await
@@ -299,7 +289,7 @@ mod tests {
             client
         });
         let (downstream, _) = listener.accept().await.expect("accept");
-        let outcome = peek_protocol(TcpStream::new(downstream), Some(&owner))
+        let outcome = peek_protocol(&mut TcpStream::new(downstream), Some(&owner))
             .await
             .outcome;
         let _ = client.await;
@@ -311,9 +301,9 @@ mod tests {
         // The first segment carries two bytes of the TLS record header, then
         // the freeze outlasts the deadline before the rest arrives.
         let scope = tempfile::tempdir().expect("scope dir");
-        let freeze = scope.path().join("cgroup.freeze");
-        std::fs::write(&freeze, "1\n").expect("freeze requested");
         let owner = scope.path().to_path_buf();
+        crate::freeze::set_frozen(&owner, true);
+        let thawed = owner.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let client = tokio::spawn(async move {
@@ -322,7 +312,7 @@ mod tests {
                 .expect("connect");
             client.write_all(&[0x16, 0x03]).await.expect("first write");
             tokio::time::sleep(PEEK_DEADLINE * 3).await;
-            std::fs::write(&freeze, "0\n").expect("thaw");
+            crate::freeze::set_frozen(&thawed, false);
             client
                 .write_all(&[0x01, 0x00, 0xC0])
                 .await
@@ -330,7 +320,7 @@ mod tests {
             client
         });
         let (downstream, _) = listener.accept().await.expect("accept");
-        let outcome = peek_protocol(TcpStream::new(downstream), Some(&owner))
+        let outcome = peek_protocol(&mut TcpStream::new(downstream), Some(&owner))
             .await
             .outcome;
         let _ = client.await;

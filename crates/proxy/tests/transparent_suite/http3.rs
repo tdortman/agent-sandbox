@@ -10,7 +10,7 @@ use tokio::{
 };
 
 use crate::{
-    support::{Http3Client, IpVersion, TransparentHarness, loopback},
+    support::{Http3Client, IpVersion, SessionRebind, TransparentHarness, loopback},
     transparent_common::{assert_release_matches_claim, wait_for_release},
 };
 
@@ -486,6 +486,107 @@ async fn transparent_http3_webtransport_child_reaches_upstream() {
     assert_eq!(harness.h3_origin().request_heads()[0], "CONNECT /allow");
 }
 
+/// The WebTransport association applies a client's move while the session
+/// carries no streams or datagrams: the move alone has to wake it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transparent_http3_idle_webtransport_migration_rebinds_policy_flow() {
+    let harness = TransparentHarness::start_http3(loopback(IpVersion::V4)).await;
+    let client = Http3Client::with_local_ip(&harness.ca_file(), loopback(IpVersion::V4));
+    let events = harness.policy_events();
+    let rebound = || {
+        !events
+            .lock()
+            .expect("policy events lock")
+            .rebinds
+            .is_empty()
+    };
+
+    let body = Box::pin(expect_http3(
+        &harness,
+        client.webtransport_probe_after_rebind(
+            harness.proxy_address,
+            "localhost",
+            "/allow",
+            SessionRebind {
+                local_ip: loopback(IpVersion::V4),
+                settled: &rebound,
+            },
+        ),
+    ))
+    .await;
+
+    assert_eq!(body, b"webtransport-response\n");
+    wait_for_release(&harness).await;
+    let events = events.lock().expect("policy events lock");
+    assert_eq!(events.rebinds.len(), 1);
+    assert_eq!(events.rebinds[0].source_ip(), loopback(IpVersion::V4));
+
+    assert_eq!(
+        events.rebinds[0].destination_port().get(),
+        harness.h3_origin().address.port()
+    );
+}
+
+/// A client that runs but never sends its SETTINGS loses its extended
+/// CONNECT once the proxy's SETTINGS budget is spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transparent_http3_running_owner_without_settings_is_refused() {
+    let harness = TransparentHarness::start_http3_with_owner(loopback(IpVersion::V4)).await;
+    let client = Http3Client::new(&harness.ca_file());
+
+    let mut stall = client
+        .connect_before_settings(harness.proxy_address, "localhost", "/allow")
+        .await
+        .expect("extended CONNECT before SETTINGS");
+
+    timeout(Duration::from_secs(10), stall.status())
+        .await
+        .expect("the proxy gives up on the SETTINGS")
+        .expect_err("an extended CONNECT without SETTINGS must not be answered");
+
+    assert_eq!(harness.h3_origin().attempts(), 0);
+}
+
+/// A client frozen before it sent its SETTINGS keeps its whole SETTINGS
+/// budget: the request outlives the budget while policyd reports the owner
+/// frozen and is served once the thawed client sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transparent_http3_frozen_owner_sends_its_settings_after_the_thaw() {
+    let harness = TransparentHarness::start_http3_with_owner(loopback(IpVersion::V4)).await;
+    let client = Http3Client::new(&harness.ca_file());
+    harness.policy.set_owner_frozen(true);
+
+    let mut stall = client
+        .connect_before_settings(harness.proxy_address, "localhost", "/allow")
+        .await
+        .expect("extended CONNECT before SETTINGS");
+
+    // Twice the two seconds a running client gets.
+    assert!(
+        timeout(Duration::from_secs(4), stall.status())
+            .await
+            .is_err(),
+        "the request must keep waiting while its owner is frozen\nproxy log:\n{}",
+        std::fs::read_to_string(&harness.proxy_log).unwrap_or_default()
+    );
+
+    harness.policy.set_owner_frozen(false);
+    stall
+        .send_settings()
+        .await
+        .expect("SETTINGS after the thaw");
+
+    let status = expect_http3(&harness, async {
+        timeout(Duration::from_secs(5), stall.status())
+            .await
+            .map_err(|_| "no response after the SETTINGS arrived".to_owned())?
+    })
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(harness.h3_origin().attempts(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transparent_http3_retries_webtransport_session_without_rechecking_policy() {
     let harness =
@@ -853,6 +954,32 @@ async fn transparent_http3_migration_rebinds_policy_flow() {
     );
 
     drop(events);
+
+    // Migrating makes the client retire its first connection ID and the proxy
+    // issue a replacement. Both changes must be applied while the association
+    // is live, not when teardown drains what is left.
+    let log = std::fs::read_to_string(&harness.proxy_log).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+
+    let closed = lines
+        .iter()
+        .position(|line| line.contains("downstream HTTP/3 connection closed"))
+        .unwrap_or_else(|| panic!("proxy must log the downstream close\n{log}"));
+
+    assert!(
+        lines[..closed]
+            .iter()
+            .any(|line| line.contains("QUIC connection ID released from policy association")),
+        "the retired connection ID must be released before the association closes\n{log}"
+    );
+
+    assert!(
+        !lines[closed..].iter().any(|line| {
+            line.contains("QUIC connection ID bound to policy association")
+                || line.contains("QUIC connection ID released from policy association")
+        }),
+        "no connection-ID change may wait for teardown\n{log}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -915,6 +1042,46 @@ async fn transparent_http3_tracks_authenticated_connection_ids() {
             "bound CID must map to the claimed policy association: {line}"
         );
     }
+}
+
+/// The association applies connection-ID changes that arrive while it has
+/// nothing else to do: no request, no stream and no address change wakes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transparent_http3_idle_association_applies_connection_id_changes() {
+    const RELEASED: &str = "QUIC connection ID released from policy association";
+
+    let harness = TransparentHarness::start_http3(loopback(IpVersion::V4)).await;
+    let client = Http3Client::new(&harness.ca_file());
+
+    let mut response = client
+        .request(harness.proxy_address, "localhost", "/allow")
+        .await
+        .expect("HTTP/3 request");
+
+    // Read to the end without giving up the connection.
+    while response.next_chunk().await.is_some() {}
+
+    let log = || std::fs::read_to_string(&harness.proxy_log).unwrap_or_default();
+
+    // The first round may still find the association busy with the finished
+    // request; the later ones find it idle.
+    for round in 1..=3 {
+        client
+            .rotate_connection_ids()
+            .expect("rotate connection IDs");
+
+        wait_for_h3_condition(|| log().matches(RELEASED).count() >= round, 5).await;
+    }
+
+    let log = log();
+
+    assert!(
+        !log.contains("downstream HTTP/3 connection closed"),
+        "the connection must still be open\n{log}"
+    );
+
+    drop(response);
+    wait_for_release(&harness).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

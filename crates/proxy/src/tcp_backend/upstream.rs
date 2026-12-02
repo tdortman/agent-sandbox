@@ -36,8 +36,8 @@ use rama_tls::client::{NegotiatedTlsParameters, TlsClientConfig};
 use rama_tls_rustls::client::{RustlsClientConfigExt, TlsConnector};
 
 use super::{
-    FlowState, SemanticRequestBody, canonical_http10_origin, force_websocket_http11,
-    is_h2_protocol_negotiation_failure, is_protocol_negotiation_failure, request_head_clone,
+    FlowState, SemanticRequestBody, force_websocket_http11, is_h2_protocol_negotiation_failure,
+    is_protocol_negotiation_failure, request_head_clone,
 };
 use crate::{
     policy::ActiveChecks, semantic::SemanticRequest, upstream_tls::UpstreamClientIdentities,
@@ -219,16 +219,20 @@ impl UpstreamClients {
             .get_ref::<TargetHttpVersion>()
             .or_else(|| connection.conn.extensions().get_ref::<TargetHttpVersion>())
             .map_or(Version::HTTP_11, |target| target.0);
-        let retry = request_head_clone(
-            &connection.input,
-            version,
-            Body::new(ReplayBody::new(body.clone())),
-        );
+        // Only an HTTP/2 connection can be retried; skip the head clone
+        // otherwise.
+        let retry = (version == Version::HTTP_2).then(|| {
+            request_head_clone(
+                &connection.input,
+                version,
+                Body::new(ReplayBody::new(body.clone())),
+            )
+        });
         match send_connection(connection).await {
             Err(error)
-                if version == Version::HTTP_2
-                    && body.can_replay()
-                    && is_unprocessed_h2(error.as_ref()) =>
+                if body.can_replay()
+                    && is_unprocessed_h2(error.as_ref())
+                    && let Some(retry) = retry =>
             {
                 // One retry, preserving the destination, policy context and
                 // HTTP version.
@@ -635,8 +639,15 @@ pub async fn send_upstream_request(
 
     let upstream_authority = super::authority_for_policy(upstream_host, upstream_port);
 
-    let upstream_origin =
-        canonical_http10_origin(&format!("{}://{upstream_authority}", upstream_url.scheme()))?;
+    // The origin the HTTP/1.0 and h2c lists are keyed by: scheme and
+    // authority of the URL parsed above, without a trailing-dot host.
+    if upstream_host.ends_with('.') {
+        return Err(BoxError::from(format!(
+            "upstream origin must not use a trailing dot: {upstream_authority:?}"
+        )));
+    }
+
+    let upstream_origin = format!("{}://{upstream_authority}", upstream_url.scheme());
 
     let target = semantic_request.forwarding_target();
     let semantic_body = semantic_request.into_body();

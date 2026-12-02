@@ -421,8 +421,9 @@ pub enum ResponseEvent {
     /// The final response head.
     Final(ResponseHead),
 
-    /// One body chunk.
-    BodyChunk(Vec<u8>),
+    /// One body chunk of the given byte length; the sequence validates
+    /// ordering and size and never reads the payload.
+    BodyChunk(usize),
 
     /// Trailing response headers.
     Trailers(SemanticHeaders),
@@ -531,11 +532,11 @@ impl ResponseSequence {
                 self.final_seen = true;
             }
 
-            ResponseEvent::BodyChunk(chunk) => {
+            ResponseEvent::BodyChunk(length) => {
                 if !self.final_seen || self.trailers_seen {
                     return Err(EventError::InvalidOrdering);
                 }
-                if chunk.len() > MAX_BODY_CHUNK_BYTES {
+                if length > MAX_BODY_CHUNK_BYTES {
                     return Err(EventError::BufferFull);
                 }
             }
@@ -707,14 +708,12 @@ mod tests {
             ))
             .expect("final");
 
-        sequence
-            .push(ResponseEvent::BodyChunk(vec![1]))
-            .expect("body");
+        sequence.push(ResponseEvent::BodyChunk(1)).expect("body");
 
         sequence.push(ResponseEvent::Complete).expect("complete");
 
         assert_eq!(
-            sequence.push(ResponseEvent::BodyChunk(vec![2])),
+            sequence.push(ResponseEvent::BodyChunk(1)),
             Err(EventError::AfterTerminal)
         );
     }
@@ -747,7 +746,7 @@ mod tests {
         let mut sequence = ResponseSequence::new();
 
         assert_eq!(
-            sequence.push(ResponseEvent::BodyChunk(vec![1])),
+            sequence.push(ResponseEvent::BodyChunk(1)),
             Err(EventError::InvalidOrdering)
         );
 
@@ -775,16 +774,14 @@ mod tests {
             ))
             .expect("final");
 
-        sequence
-            .push(ResponseEvent::BodyChunk(vec![1]))
-            .expect("body");
+        sequence.push(ResponseEvent::BodyChunk(1)).expect("body");
 
         sequence
             .push(ResponseEvent::Trailers(SemanticHeaders::new()))
             .expect("trailers");
 
         assert_eq!(
-            sequence.push(ResponseEvent::BodyChunk(vec![2])),
+            sequence.push(ResponseEvent::BodyChunk(1)),
             Err(EventError::InvalidOrdering)
         );
 
@@ -819,7 +816,7 @@ mod tests {
             .expect("final");
 
         assert_eq!(
-            sequence.push(ResponseEvent::BodyChunk(vec![0; MAX_BODY_CHUNK_BYTES + 1])),
+            sequence.push(ResponseEvent::BodyChunk(MAX_BODY_CHUNK_BYTES + 1)),
             Err(EventError::BufferFull)
         );
     }
@@ -837,7 +834,7 @@ mod tests {
             sequence.push(event).expect("pre-head terminal");
 
             assert_eq!(
-                sequence.push(ResponseEvent::BodyChunk(vec![1])),
+                sequence.push(ResponseEvent::BodyChunk(1)),
                 Err(EventError::AfterTerminal)
             );
         }

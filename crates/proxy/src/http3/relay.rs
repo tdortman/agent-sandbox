@@ -19,7 +19,7 @@ use tracing::info;
 
 use crate::{
     alt_svc::AltSvcStore,
-    freeze::wait_unfrozen,
+    freeze::unfrozen_for,
     http3::{
         BoxError, Http3State,
         association::{Http3RequestContext, MAX_INFORMATIONAL_RESPONSES},
@@ -43,9 +43,6 @@ use crate::{
 
 /// Unfrozen time a downstream client gets to send its SETTINGS.
 const SETTINGS_BUDGET: Duration = Duration::from_secs(2);
-
-/// Interval between SETTINGS checks.
-const SETTINGS_POLL: Duration = Duration::from_millis(10);
 
 pub(super) type UpstreamRequestStream =
     h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -227,8 +224,8 @@ pub(super) async fn wait_for_downstream_settings(
     protocol: SessionProtocol,
     owner_cgroup: Option<&Path>,
 ) -> Result<(), BoxError> {
-    let supported = wait_unfrozen(owner_cgroup, SETTINGS_BUDGET, SETTINGS_POLL, || {
-        let settings = stream.settings();
+    let supported = settings_within_budget(owner_cgroup, async {
+        let settings = stream.peer_settings().await;
 
         settings.enable_extended_connect()
             && (!protocol.needs_datagrams() || settings.enable_datagram())
@@ -246,6 +243,19 @@ pub(super) async fn wait_for_downstream_settings(
         protocol.name()
     )
     .into())
+}
+
+/// The outcome of `settings`, or `false` once `owner_cgroup` has been
+/// unfrozen for [`SETTINGS_BUDGET`] without it resolving.
+async fn settings_within_budget(
+    owner_cgroup: Option<&Path>,
+    settings: impl Future<Output = bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        supported = settings => supported,
+        () = unfrozen_for(owner_cgroup, SETTINGS_BUDGET) => false,
+    }
 }
 
 pub(super) async fn serve_request(
@@ -1338,63 +1348,91 @@ pub(super) const fn map_stream_error(error: &StreamError) -> Code {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::time::Duration;
 
     use agent_sandbox_core::AttributionToken;
 
     use super::{
-        SETTINGS_BUDGET, SETTINGS_POLL, body_task_result, build_upstream_request,
-        has_capsule_protocol, require_capsule_protocol, semantic_request, session_open_error,
+        SETTINGS_BUDGET, body_task_result, build_upstream_request, has_capsule_protocol,
+        require_capsule_protocol, semantic_request, session_open_error, settings_within_budget,
         upstream_headers,
     };
-    use crate::{
-        freeze::wait_unfrozen,
-        http3::{
-            BoxError,
-            session::{SessionKey, SessionProtocol},
-        },
+    use crate::http3::{
+        BoxError,
+        session::{SessionKey, SessionProtocol},
     };
+
+    /// Resolves with `true` once `after` has passed.
+    async fn settings_after(after: Duration) -> bool {
+        tokio::time::sleep(after).await;
+        true
+    }
 
     #[tokio::test(start_paused = true)]
     async fn settings_wait_survives_a_freeze_longer_than_its_budget() {
         let scope = tempfile::tempdir().expect("scope dir");
-        let freeze = scope.path().join("cgroup.freeze");
-        std::fs::write(&freeze, "1\n").expect("freeze requested");
-        let settings = Arc::new(AtomicBool::new(false));
+        crate::freeze::set_frozen(scope.path(), true);
+        let thawed = scope.path().to_path_buf();
 
         // The client is frozen for five budgets and sends its SETTINGS only
         // after the thaw.
-        let thaw = {
-            let settings = Arc::clone(&settings);
-            tokio::spawn(async move {
-                tokio::time::sleep(SETTINGS_BUDGET * 5).await;
-                std::fs::write(&freeze, "0\n").expect("thaw");
-                tokio::time::sleep(SETTINGS_BUDGET / 4).await;
-                settings.store(true, Ordering::SeqCst);
-            })
-        };
+        let thaw = tokio::spawn(async move {
+            tokio::time::sleep(SETTINGS_BUDGET * 5).await;
+            crate::freeze::set_frozen(&thawed, false);
+        });
 
-        let received = wait_unfrozen(Some(scope.path()), SETTINGS_BUDGET, SETTINGS_POLL, || {
-            settings.load(Ordering::SeqCst)
-        })
+        let received = settings_within_budget(
+            Some(scope.path()),
+            settings_after(SETTINGS_BUDGET * 5 + SETTINGS_BUDGET / 4),
+        )
         .await;
         thaw.await.expect("thaw task");
         assert!(received, "frozen time must not count against the budget");
     }
 
     #[tokio::test(start_paused = true)]
+    async fn settings_wait_resumes_its_budget_after_a_thaw() {
+        let scope = tempfile::tempdir().expect("scope dir");
+        let owner = scope.path().to_path_buf();
+
+        // Three quarters of the budget pass thawed, then the owner is frozen
+        // for a long while. Only a quarter is left after the thaw, so
+        // SETTINGS that arrive half a budget later are too late.
+        let freeze = tokio::spawn(async move {
+            tokio::time::sleep(SETTINGS_BUDGET * 3 / 4).await;
+            crate::freeze::set_frozen(&owner, true);
+            tokio::time::sleep(SETTINGS_BUDGET * 10).await;
+            crate::freeze::set_frozen(&owner, false);
+        });
+        let late = tokio::spawn({
+            let owner = scope.path().to_path_buf();
+            async move {
+                settings_within_budget(
+                    Some(&owner),
+                    settings_after(
+                        SETTINGS_BUDGET * 3 / 4 + SETTINGS_BUDGET * 10 + SETTINGS_BUDGET / 2,
+                    ),
+                )
+                .await
+            }
+        });
+
+        assert!(
+            !late.await.expect("waiter"),
+            "the budget resumes, not restarts"
+        );
+        freeze.await.expect("freeze task");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn settings_wait_still_times_out_for_a_running_client() {
         let scope = tempfile::tempdir().expect("scope dir");
-        std::fs::write(scope.path().join("cgroup.freeze"), "0\n").expect("running");
         let started = tokio::time::Instant::now();
 
         let received =
-            wait_unfrozen(Some(scope.path()), SETTINGS_BUDGET, SETTINGS_POLL, || false).await;
+            settings_within_budget(Some(scope.path()), std::future::pending::<bool>()).await;
         assert!(!received);
-        assert!(started.elapsed() >= SETTINGS_BUDGET);
+        assert_eq!(started.elapsed(), SETTINGS_BUDGET);
     }
 
     fn request(uri: &str, host: Option<&str>) -> http::Request<()> {

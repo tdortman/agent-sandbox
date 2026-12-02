@@ -1,7 +1,7 @@
 //! WebTransport session handling for downstream HTTP/3 associations:
 //! preparation, approval, session association, and stream relay.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use bytes::{Buf, Bytes};
 use h3::{
@@ -675,28 +675,22 @@ impl WebTransportAssociation {
     }
 
     async fn run(mut self) -> Result<(), BoxError> {
-        let mut migration_tick = tokio::time::interval(Duration::from_millis(10));
-
         let result = loop {
-            if let Err(error) = self.connection_ids.drain_or_close(&self.connection) {
+            if let Err(error) = rebind_migrated_path(
+                &self.connection,
+                &mut self.connection_ids,
+                &self.state.policy,
+                &self.claim,
+                self.destination,
+                &mut self.bound_source,
+            )
+            .await
+            {
                 break Err(error);
             }
 
             tokio::select! {
-                _ = migration_tick.tick() => {
-                    if let Err(error) = rebind_migrated_path(
-                        &self.connection,
-                        &mut self.connection_ids,
-                        &self.state.policy,
-                        &self.claim,
-                        self.destination,
-                        &mut self.bound_source,
-                    )
-                    .await
-                    {
-                        break Err(error);
-                    }
-                }
+                () = self.connection.routing_changed() => {}
 
                 incoming = self.incoming_rx.recv() => {
                     let Some(delivery) = incoming else {
