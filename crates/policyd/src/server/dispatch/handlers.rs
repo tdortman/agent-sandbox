@@ -154,11 +154,35 @@ pub async fn handle(
             Ok(RpcReply::Simple(SimpleOkReply::OK))
         }
 
+        RpcRequest::SubscribeFrozenCgroups { proxy_session } => Ok(RpcReply::FrozenCgroups {
+            cgroups: store.frozen_cgroups(&proxy_session).await?,
+        }),
+
+        RpcRequest::SubscribeDecisionGeneration { proxy_session } => {
+            Ok(RpcReply::DecisionGeneration {
+                generation: store
+                    .decision_generation_for(proxy_session.as_ref())
+                    .await?,
+            })
+        }
+
         RpcRequest::RegisterUi {
             ui_client: _,
             resume_session,
+            pending_withdrawals,
             ctx,
-        } => handle_register_ui(store, client, peer, resolve(&ctx)?, resume_session).await,
+        } => {
+            let ctx = resolve(&ctx)?;
+            handle_register_ui(
+                store,
+                client,
+                peer,
+                ctx,
+                resume_session,
+                pending_withdrawals,
+            )
+            .await
+        }
 
         RpcRequest::UnregisterUi => {
             store.end_ui_session(client.id).await;
@@ -466,6 +490,7 @@ async fn handle_register_ui(
     peer: ClientPeer,
     ctx: ResolvedRequestContext,
     resume_session: Option<String>,
+    pending_withdrawals: bool,
 ) -> Result<RpcReply, PolicydError> {
     let paths = ctx.paths;
 
@@ -498,6 +523,7 @@ async fn handle_register_ui(
                 client_id: client.id,
             },
             resume_session.as_deref(),
+            pending_withdrawals,
         )
         .await;
 
@@ -565,6 +591,7 @@ mod tests {
                 Some("sandbox-a".into()),
             ),
             None,
+            false,
         )
         .await;
 

@@ -14,8 +14,8 @@ use super::{
 ///
 /// Callers own snapshot refresh and any checks outside these rules, including
 /// policyd's deny-inode defense; `policy_replica` keeps a copy fresh and
-/// carries the inode defense. Session approvals and other live verdicts are
-/// not cached here.
+/// carries the inode defense. A snapshot may carry a sandbox's Session
+/// runtime decisions as rules; once decisions are never in one.
 pub struct StaticPolicyAllow {
     rules: Vec<StaticRule>,
 

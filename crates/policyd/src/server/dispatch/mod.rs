@@ -39,6 +39,9 @@ pub async fn dispatch(
             | RpcRequest::BindNetworkRevocation { .. }
             | RpcRequest::ObserveNetworkGrants { .. }
             | RpcRequest::PublishNetworkGrants
+            | RpcRequest::SubscribeDecisionGeneration {
+                proxy_session: None
+            }
     ) && peer.uid != 0
     {
         return Err(PolicydError::UnauthorizedRequest);
@@ -289,6 +292,7 @@ mod tests {
             RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: RequestContext {
                     uid: Some(1000),
                     sandbox_session_id: Some("sandbox-a".into()),
@@ -798,6 +802,7 @@ mod tests {
         let register_ui = || RpcRequest::RegisterUi {
             ui_client: Some("standalone".into()),
             resume_session: None,
+            pending_withdrawals: false,
             ctx: RequestContext {
                 sandbox_session_id: Some("sandbox-a".into()),
                 ..RequestContext::default()

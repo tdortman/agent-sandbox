@@ -5,7 +5,10 @@ use std::{
     io::{Read as _, Write as _},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{
+        LazyLock, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -39,10 +42,11 @@ const fn policy_rule_count(policy: &Policy) -> usize {
         + policy.secrets.deny.len()
 }
 
-/// How long a loaded policy file is reused while the file itself is unchanged.
+/// How long a loaded policy file is reused while the file is unchanged.
+///
 /// Bounds how long a retargeted symlink inside a rule path goes unnoticed; an
 /// edit or atomic replacement of the file invalidates the entry at once.
-const POLICY_CACHE_TTL: Duration = Duration::from_secs(2);
+pub const POLICY_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Distinct `load_policy` arguments cached before the cache is cleared.
 const POLICY_CACHE_CAP: usize = 256;
@@ -95,18 +99,87 @@ struct CachedPolicy {
 static POLICY_CACHE: LazyLock<Mutex<HashMap<PolicyCacheKey, CachedPolicy>>> =
     LazyLock::new(Mutex::default);
 
-#[must_use]
-/// Load the merged policy for a path, applying all layered policy files.
+static POLICY_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// How many [`load_policy`] loads, in this process, found a policy file
+/// changed.
 ///
-/// Reads the default system policy and any per-user/per-project policy under
-/// `home`/`project_root`, merges them with deny-wins semantics, and expands
-/// `~` paths against `home`. Returns the default empty policy on error.
+/// A load counts when it finds another file version than its cached copy, a
+/// reparse that came out different, or a full cache it has to clear (the
+/// dropped copies can no longer show a change). The first load of a file
+/// does not count: no earlier load returned anything else for it. The count
+/// moves only after the new policy is what later loads return, so a reader
+/// that sees it move and then loads sees the change.
+#[must_use]
+pub fn policy_changes() -> u64 {
+    POLICY_CHANGES.load(Ordering::SeqCst)
+}
+
+/// Count the cached policy files whose version changed on disk.
+///
+/// Their cached copies are dropped. A caller that polls this sees an edit in
+/// [`policy_changes`] without any load reading the file.
+pub fn observe_policy_files() {
+    let Ok(mut cache) = POLICY_CACHE.lock() else {
+        return;
+    };
+    let before = cache.len();
+
+    cache.retain(|key, cached| {
+        PolicyFileVersion::of(&key.path).is_ok_and(|version| version == cached.version)
+    });
+
+    if cache.len() != before {
+        POLICY_CHANGES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// When and as which file version a policy was loaded, so a holder of the
+/// policy can tell whether [`load_policy`] would still return it.
+#[derive(Clone, Copy)]
+pub struct PolicyStamp {
+    version: Option<PolicyFileVersion>,
+    loaded: Instant,
+}
+
+impl PolicyStamp {
+    /// Whether [`load_policy`] for `path` would still return the policy this
+    /// stamp came with: the file keeps its identity, size and timestamps and
+    /// the load is younger than [`POLICY_CACHE_TTL`]. Costs one `stat`.
+    #[must_use]
+    pub fn is_current(&self, path: &Path) -> bool {
+        self.loaded.elapsed() < POLICY_CACHE_TTL
+            && PolicyFileVersion::of(path).is_ok_and(|version| version == self.version)
+    }
+}
+
+/// A loaded policy and the stamp of its load.
+pub struct LoadedPolicy {
+    /// What [`load_policy`] returns.
+    pub policy: Policy,
+
+    /// `None` when the file cannot be stat'ed: every such load reads the file
+    /// again, so no copy of the policy stays current.
+    pub stamp: Option<PolicyStamp>,
+}
+
+/// [`load_policy`] for a path, with the stamp of the load.
 ///
 /// Parsing and path expansion are reused for [`POLICY_CACHE_TTL`] while the
 /// file the path resolves to keeps its identity, size, and timestamps.
-pub fn load_policy(path: &Path, home: Option<&Path>, project_root: Option<&Path>) -> Policy {
+#[must_use]
+pub fn load_policy_stamped(
+    path: &Path,
+    home: Option<&Path>,
+    project_root: Option<&Path>,
+) -> LoadedPolicy {
     let Ok(version) = PolicyFileVersion::of(path) else {
-        return load_policy_uncached(path, home, project_root);
+        let policy = load_policy_uncached(path, home, project_root);
+        POLICY_CHANGES.fetch_add(1, Ordering::SeqCst);
+        return LoadedPolicy {
+            policy,
+            stamp: None,
+        };
     };
     let key = PolicyCacheKey {
         path: path.to_path_buf(),
@@ -119,21 +192,53 @@ pub fn load_policy(path: &Path, home: Option<&Path>, project_root: Option<&Path>
         && cached.version == version
         && cached.loaded.elapsed() < POLICY_CACHE_TTL
     {
-        return cached.policy.clone();
+        let stamp = PolicyStamp {
+            version,
+            loaded: cached.loaded,
+        };
+        return LoadedPolicy {
+            policy: cached.policy.clone(),
+            stamp: Some(stamp),
+        };
     }
 
     let policy = load_policy_uncached(path, home, project_root);
-    if let Ok(mut cache) = POLICY_CACHE.lock() {
-        if cache.len() >= POLICY_CACHE_CAP {
+    let loaded = Instant::now();
+    let changed = if let Ok(mut cache) = POLICY_CACHE.lock() {
+        let cleared = cache.len() >= POLICY_CACHE_CAP;
+        if cleared {
             cache.clear();
         }
-        cache.insert(key, CachedPolicy {
+        let previous = cache.insert(key, CachedPolicy {
             version,
-            loaded: Instant::now(),
+            loaded,
             policy: policy.clone(),
         });
+        cleared
+            || previous
+                .is_some_and(|previous| previous.version != version || previous.policy != policy)
+    } else {
+        true
+    };
+    if changed {
+        POLICY_CHANGES.fetch_add(1, Ordering::SeqCst);
     }
-    policy
+    LoadedPolicy {
+        policy,
+        stamp: Some(PolicyStamp { version, loaded }),
+    }
+}
+
+#[must_use]
+/// Load the merged policy for a path, applying all layered policy files.
+///
+/// Reads the default system policy and any per-user/per-project policy under
+/// `home`/`project_root`, merges them with deny-wins semantics, and expands
+/// `~` paths against `home`. Returns the default empty policy on error.
+///
+/// See [`load_policy_stamped`] for how long a load is reused.
+pub fn load_policy(path: &Path, home: Option<&Path>, project_root: Option<&Path>) -> Policy {
+    load_policy_stamped(path, home, project_root).policy
 }
 
 fn load_policy_uncached(path: &Path, home: Option<&Path>, project_root: Option<&Path>) -> Policy {
@@ -1114,6 +1219,44 @@ mod tests {
         assert_eq!(
             loaded.filesystem.allow[1].path,
             Path::new("/home/user/.local/share/foo")
+        );
+    }
+
+    #[test]
+    fn a_rewritten_policy_file_moves_the_change_count() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let path = tmp.path().join("policy.json");
+        let _ = load_policy(&path, None, None);
+
+        let before = policy_changes();
+        let mut policy = Policy::default();
+        policy.filesystem.allow = vec![FilesystemRule::new("/srv/data", FileAccess::Read, "")];
+        atomic_write_policy(&path, &policy, None, None, None).expect("write policy");
+        let _ = load_policy(&path, None, None);
+
+        assert!(policy_changes() > before, "a rewritten file is a change");
+    }
+
+    #[test]
+    fn observing_counts_a_rewritten_policy_file_nobody_loaded_again() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let path = tmp.path().join("policy.json");
+        let _ = load_policy(&path, None, None);
+
+        observe_policy_files();
+        let before = policy_changes();
+        let mut policy = Policy::default();
+        policy.filesystem.allow = vec![FilesystemRule::new("/srv/data", FileAccess::Read, "")];
+        atomic_write_policy(&path, &policy, None, None, None).expect("write policy");
+        observe_policy_files();
+
+        assert!(
+            policy_changes() > before,
+            "the rewrite is seen without a load"
+        );
+        assert_eq!(
+            load_policy(&path, None, None).filesystem.allow,
+            policy.filesystem.allow
         );
     }
 

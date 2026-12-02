@@ -1,24 +1,29 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use agent_sandbox_core::{
-    FileAccess, FilesystemRule, InodeIdentity, NetworkRuleKey, Policy, ResolvedRequestContext,
-    ResourceAccess, ResourceKind, SocketAccess, Verdict, contains_glob_syntax,
-    discover_git_project_root, expand_policy_path, host_pattern_matches,
-    normalize_directory_traverse_access, normalize_host, rpc::RpcReply, with_canonical_memo,
+    FileAccess, FilesystemRule, FilesystemRuleKey, FilesystemSection, InodeIdentity,
+    NetworkRuleKey, Policy, ResolvedRequestContext, ResourceAccess, ResourceKind, SocketAccess,
+    Verdict, contains_glob_syntax, discover_git_project_root, expand_policy_path,
+    host_pattern_matches, normalize_directory_traverse_access, normalize_host, rpc::RpcReply,
+    with_canonical_memo,
 };
 
 use super::{
     decision_context::ContextKey,
-    types::{DenyCacheEntry, DenyFingerprint, DenyInodeCache, PolicyStore},
+    types::{DenyCacheEntry, DenyFingerprint, DenyInodeCache, PolicyDecisionState, PolicyStore},
 };
 
 /// Upper bound on files indexed by the deny inode cache across all deny
 /// rules. Keeps a deny rule on a huge tree (e.g. a btrfs snapshot dir with
 /// millions of files) from consuming unbounded memory and blocking checks.
 const MAX_DENY_INODE_ENTRIES: usize = 100_000;
+
+/// Deny inode caches kept, most recently used first, so contexts whose deny
+/// rules differ can alternate without rebuilding each other's cache.
+const DENY_INODE_CACHES: usize = 4;
 
 /// Static allow key of a sandbox session.
 pub(super) fn sandbox_session_static_allow_key(session_id: &str) -> String {
@@ -64,7 +69,13 @@ impl PolicyStore {
         let mut inner = self.inner.lock().await;
 
         if consume {
-            inner.session.once_allow.remove(&key)
+            let spent = inner.session.once_allow.remove(&key);
+
+            if spent {
+                self.decision_generation.bump();
+            }
+
+            spent
         } else {
             inner.session.once_allow.contains(&key)
         }
@@ -157,12 +168,81 @@ impl PolicyStore {
         let fingerprint = Self::blocking(|| {
             Self::deny_fingerprint(&merged, ctx.paths.home(), ctx.paths.project_root())
         });
+        let denied_inodes = self
+            .with_deny_inode_cache(&fingerprint, |cache| cache.inodes.keys().copied().collect())
+            .await;
+        let mut filesystem = merged.filesystem.clone();
+        self.append_session_filesystem(&mut filesystem, &*self.inner.lock().await, ctx);
+
         RpcReply::FilesystemSnapshot {
-            denied_inodes: self
-                .with_deny_inode_cache(&fingerprint, |cache| cache.inodes.keys().copied().collect())
-                .await,
-            filesystem: merged.filesystem,
+            denied_inodes,
+            filesystem,
         }
+    }
+
+    /// Append the Session runtime filesystem decisions that cover `ctx` to
+    /// `filesystem`: approvals as allow rules, denials as deny rules, in a
+    /// fixed order so unchanged decisions export unchanged bytes.
+    ///
+    /// A gate that answers from the result answers every open of its sandbox
+    /// instance, so the decisions are included only when policyd routes each
+    /// of those opens to the same approval UI sessions as `ctx`. They route
+    /// by sandbox session once a request resolves to one, so `ctx` must name
+    /// one, and every process of the sandbox must resolve to it: the session
+    /// is registered by its launcher and is the only launcher-registered one
+    /// in its agent scope, which attributes a process that left the
+    /// launcher's process tree. Hard-link matches of session approvals are
+    /// not replicated: opens that rely on one keep asking policyd.
+    pub(super) fn append_session_filesystem(
+        &self,
+        filesystem: &mut FilesystemSection,
+        inner: &PolicyDecisionState,
+        ctx: &ResolvedRequestContext,
+    ) {
+        let Some(session_id) = ctx.sandbox_session_id.as_deref() else {
+            return;
+        };
+
+        if !self.session_owns_its_scope(session_id) {
+            return;
+        }
+
+        let session_ids = Self::deciding_ui_session_ids(inner, ctx);
+        let decided = |buckets: &HashMap<String, HashSet<FilesystemRuleKey>>| -> BTreeSet<_> {
+            session_ids
+                .iter()
+                .filter_map(|id| buckets.get(id))
+                .flatten()
+                .map(|entry| FilesystemRule::new(entry.path.clone(), entry.access, ""))
+                .collect()
+        };
+
+        filesystem
+            .allow
+            .extend(decided(&inner.session.session_filesystem_allow));
+        filesystem
+            .deny
+            .extend(decided(&inner.session.session_filesystem_deny));
+    }
+
+    /// Whether `session_id` is launcher-registered with an agent scope no
+    /// other launcher-registered session shares.
+    fn session_owns_its_scope(&self, session_id: &str) -> bool {
+        self.with_registrations(|sessions| {
+            let Some(cgroup) = sessions
+                .get(session_id)
+                .filter(|registration| registration.launcher.pid().is_some())
+                .and_then(|registration| registration.cgroup.as_ref())
+            else {
+                return false;
+            };
+
+            !sessions.iter().any(|(id, other)| {
+                id != session_id
+                    && other.launcher.pid().is_some()
+                    && other.cgroup.as_ref() == Some(cgroup)
+            })
+        })
     }
 
     pub(crate) async fn filesystem_policy_denied(
@@ -255,19 +335,31 @@ impl PolicyStore {
     ) -> T {
         let _rebuild_guard = self.deny_inode_rebuild.lock().await;
 
-        let stale = {
-            let inner = self.inner.lock().await;
-            Self::fingerprint_changed(&inner.deny_inode_cache, fingerprint)
+        let cached = {
+            let mut inner = self.inner.lock().await;
+            let hit = inner
+                .deny_inode_caches
+                .iter()
+                .position(|cache| !Self::fingerprint_changed(cache, fingerprint));
+
+            if let Some(position) = hit {
+                inner.deny_inode_caches[..=position].rotate_right(1);
+            }
+
+            drop(inner);
+            hit.is_some()
         };
 
-        if stale {
+        if !cached {
             let fp = fingerprint.to_vec();
 
             // The walk can hit disk for a long time; keep it off the
             // async runtime so other requests stay responsive.
             match tokio::task::spawn_blocking(move || Self::rebuild_deny_inode_cache(fp)).await {
                 Ok(new_cache) => {
-                    self.inner.lock().await.deny_inode_cache = new_cache;
+                    let mut inner = self.inner.lock().await;
+                    inner.deny_inode_caches.insert(0, new_cache);
+                    inner.deny_inode_caches.truncate(DENY_INODE_CACHES);
                 }
 
                 Err(err) => {
@@ -277,7 +369,10 @@ impl PolicyStore {
         }
 
         let inner = self.inner.lock().await;
-        f(&inner.deny_inode_cache)
+        match inner.deny_inode_caches.first() {
+            Some(cache) => f(cache),
+            None => f(&DenyInodeCache::default()),
+        }
     }
 
     /// Compute a fingerprint for the deny rules: one `DenyFingerprint` per
@@ -582,7 +677,11 @@ impl PolicyStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, path::Path, sync::Arc};
+    use std::{
+        collections::HashSet,
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     use agent_sandbox_core::{
         ApprovalScope, DbusMessageKind, DbusTarget, DeviceAccess, FileAccess, FilesystemRule,
@@ -593,7 +692,7 @@ mod tests {
     use tokio::{net::UnixStream, sync::Mutex};
 
     use super::is_protected_host_ipc_socket;
-    use crate::store::{UiSessionContext, types::UiClient};
+    use crate::store::{DenyFingerprint, UiSessionContext, types::UiClient};
 
     #[test]
     fn protected_host_ipc_socket_is_builtin_denied() {
@@ -1286,6 +1385,62 @@ mod tests {
                 .await,
             Some(Verdict::denied(VerdictSource::policy()))
         );
+    }
+
+    /// Two contexts with different deny rules, asking in turn, each keep
+    /// their own hard-link defense.
+    #[tokio::test]
+    async fn alternating_deny_rule_sets_keep_their_own_inode_caches() {
+        /// A hard link to a file denied by `rules`.
+        struct Linked {
+            alias: PathBuf,
+            rules: Vec<DenyFingerprint>,
+        }
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let linked = |name: &str| {
+            let file = dir.path().join(name);
+            let alias = dir.path().join(format!("{name}.alias"));
+            std::fs::write(&file, name).expect("write file");
+            std::fs::hard_link(&file, &alias).expect("hard link");
+            let mut policy = Policy::default();
+            policy
+                .filesystem
+                .deny
+                .push(FilesystemRule::new(file, FileAccess::All, ""));
+
+            Linked {
+                alias,
+                rules: super::PolicyStore::deny_fingerprint(&policy, None, None),
+            }
+        };
+        let first = linked("first");
+        let second = linked("second");
+        let store = super::super::types::PolicyStore::new(crate::store::test_args(
+            dir.path().join("sock"),
+            dir.path().join("sandbox.sock"),
+            dir.path().join("declarative.json"),
+            dir.path().join("export.json"),
+            std::time::Duration::from_mins(1),
+            false,
+        ));
+
+        for _ in 0..2 {
+            for (own, other) in [(&first, &second), (&second, &first)] {
+                assert!(
+                    store
+                        .deny_inode_denied(&own.alias, FileAccess::Read, &own.rules)
+                        .await
+                );
+                assert!(
+                    !store
+                        .deny_inode_denied(&other.alias, FileAccess::Read, &own.rules)
+                        .await
+                );
+            }
+        }
+
+        assert_eq!(store.inner.lock().await.deny_inode_caches.len(), 2);
     }
 
     #[tokio::test]

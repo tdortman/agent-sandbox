@@ -23,7 +23,8 @@ use super::{
     prompt::{ClientContext, Prompt, TargetParser},
 };
 
-/// Settle `push` unless policyd no longer waits on it.
+/// Settle `push` unless policyd no longer waits on it. `withdrawn` closes
+/// the dialog when policyd withdraws the request while it is open.
 ///
 /// # Errors
 /// Returns [`UiCliError`] when a dialog cannot run or RPC communication with
@@ -32,6 +33,7 @@ pub async fn handle_push(
     client: &ClientContext<'_>,
     dialogs: &Dialogs<impl Renderer>,
     push: UiPush,
+    withdrawn: Withdrawn,
 ) -> Result<(), UiCliError> {
     // Pushes queue while a dialog is open; a decision on an earlier
     // prompt can settle the request behind this one in the meantime.
@@ -48,9 +50,11 @@ pub async fn handle_push(
         PendingCheck::Unknown => info!("pending status unknown; prompting anyway"),
     }
 
-    let watched = push.clone();
+    let Some(prompt) = kinds::prompt_for(client, push) else {
+        return Ok(());
+    };
 
-    settle(client, dialogs, kinds::prompt_for(client, push), &watched).await
+    settle(client, dialogs, prompt, withdrawn).await
 }
 
 /// What policyd reports about the request a push prompts for.
@@ -94,28 +98,11 @@ async fn still_pending(client: &ClientContext<'_>, push: &UiPush) -> PendingChec
     }
 }
 
-/// How often an open dialog asks policyd whether its request is still
-/// pending.
-const OPEN_DIALOG_POLL: Duration = Duration::from_secs(1);
-
-/// Resolve once policyd no longer lists the request `push` prompts for: it
-/// was answered elsewhere, cancelled or timed out. An unanswered status
-/// check keeps waiting.
-async fn until_resolved(client: &ClientContext<'_>, push: &UiPush) {
-    loop {
-        tokio::time::sleep(OPEN_DIALOG_POLL).await;
-
-        if matches!(still_pending(client, push).await, PendingCheck::Resolved) {
-            return;
-        }
-    }
-}
-
 async fn settle(
     client: &ClientContext<'_>,
     dialogs: &Dialogs<impl Renderer>,
     prompt: Prompt,
-    push: &UiPush,
+    withdrawn: Withdrawn,
 ) -> Result<(), UiCliError> {
     let Prompt {
         origin,
@@ -133,19 +120,10 @@ async fn settle(
         TargetParser::clone(&parse_target),
     );
 
-    // The dialog stays open until the user answers or policyd stops waiting
-    // on the request; a queued prompt must not stay behind a dead dialog.
-    let withdrawn = Withdrawn::default();
-    let review = dialogs.review(review, Some(validator), withdrawn.clone());
-    tokio::pin!(review);
-
-    let outcome = tokio::select! {
-        outcome = &mut review => outcome?,
-        () = until_resolved(client, push) => {
-            withdrawn.raise();
-            review.await?
-        }
-    };
+    // The dialog stays open until the user answers or policyd withdraws the
+    // request, which closes it through `withdrawn`; a queued prompt must not
+    // stay behind a dead dialog.
+    let outcome = dialogs.review(review, Some(validator), withdrawn).await?;
 
     let decision = match outcome {
         ApprovalReviewOutcome::Submitted(result) => {

@@ -11,7 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    sync::Arc,
 };
 
 use agent_sandbox_core::{
@@ -20,7 +20,7 @@ use agent_sandbox_core::{
     PendingHttpId, ProxyRequestId, ProxySessionToken, ResourceCheckReply, ResourceRuleKey,
     SecretCheckReply, SecretRequest, SecretTarget,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot, watch};
 
 use super::{
     decision_context::ContextKey,
@@ -28,10 +28,11 @@ use super::{
     lifecycle::CgroupFreezeHold,
     prompt_queue::PromptQueue,
     types::{
-        ConnectionBucket, DenyInodeCache, HandedOverUiSession, HttpPendingKey, HttpScopeKey,
-        Pending, ProxyCancellation, ProxyFlowState, ProxySessionState, UiClient, UiSessionContext,
+        DenyInodeCache, HandedOverUiSession, HttpPendingKey, HttpScopeKey, Pending,
+        ProxyCancellation, ProxyFlowState, ProxySessionState, UiClient, UiSessionContext,
         VerdictEntry,
     },
+    ui_route::UiRoute,
 };
 
 /// One check on a trusted proxy session: which session, which request
@@ -228,6 +229,22 @@ pub struct PendingBoard {
     pub(crate) http_waiters: HashMap<ProxyCheckId, PendingHttpId>,
     /// In-flight counts and queue positions per sandbox scope.
     pub(crate) queue: PromptQueue,
+
+    /// Sent whenever a pending is queued, taken off the board or put back:
+    /// every change to who stands before whom in line.
+    pub(crate) changed: watch::Sender<()>,
+
+    /// Pendings that left the board for good and whose UI prompts are not
+    /// yet withdrawn. `departures` holds a permit while this is not empty.
+    pub(super) departed: Vec<Withdrawal>,
+    pub(crate) departures: Arc<Notify>,
+}
+
+/// A pending that left the board: the request a UI may still prompt for and
+/// the route of the UIs it was prompted on.
+pub(super) struct Withdrawal {
+    pub(super) id: String,
+    pub(super) route: UiRoute,
 }
 
 /// The full decision state behind `PolicyStore::inner`.
@@ -236,6 +253,8 @@ pub struct PolicyDecisionState {
     pub(crate) session: SessionState,
     pub(crate) pending: PendingBoard,
     pub(crate) proxy_cancellations: HashMap<ProxyCheckId, ProxyCancellation>,
+    /// Clients that registered understanding `pending_withdrawn` pushes.
+    pub(crate) withdrawal_clients: HashSet<u64>,
     pub(crate) ui_clients: HashMap<u64, UiClient>,
     /// Contexts of the sessions of connected UI clients.
     pub(crate) ui_context_by_session: HashMap<String, UiSessionContext>,
@@ -249,11 +268,17 @@ pub struct PolicyDecisionState {
     pub(crate) dbus_verdict_cache: HashMap<ContextKey<DbusTarget>, VerdictEntry>,
     pub(crate) secret_verdict_cache: HashMap<ContextKey<SecretRequest>, VerdictEntry>,
     pub(crate) http_verdict_cache: HashMap<HttpPendingKey, VerdictEntry>,
-    pub(crate) ui_spawn_last: HashMap<String, Instant>,
     pub(crate) sandbox_filesystem_static_allow: HashMap<String, Vec<FilesystemRule>>,
-    pub(crate) deny_inode_cache: DenyInodeCache,
-    pub(crate) connections: HashMap<ConnectionBucket, usize>,
+    pub(crate) deny_inode_caches: Vec<DenyInodeCache>,
     pub(crate) proxy_flows: HashMap<NetworkFlowKey, ProxyFlowState>,
+
+    /// The claimed flow of each attribution token. Holds every claimed flow;
+    /// a lookup confirms the token on the flow it finds, so a stale entry
+    /// finds nothing.
+    pub(crate) flow_by_token: HashMap<AttributionToken, NetworkFlowKey>,
+
+    /// When expired unclaimed flows were last dropped from `proxy_flows`.
+    pub(crate) flows_pruned: Option<std::time::Instant>,
     pub(crate) proxy_session: Option<ProxySessionState>,
 }
 

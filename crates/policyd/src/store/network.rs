@@ -295,7 +295,7 @@ impl PolicyStore {
             }
 
             if waiters.is_empty() {
-                inner.pending.pending.remove(pending_id);
+                inner.pending.take(pending_id);
             } else {
                 inner
                     .pending
@@ -304,7 +304,7 @@ impl PolicyStore {
             }
         } else {
             canceled.extend(waiters.into_iter().map(|waiter| waiter.tx));
-            inner.pending.pending.remove(pending_id);
+            inner.pending.take(pending_id);
         }
 
         canceled

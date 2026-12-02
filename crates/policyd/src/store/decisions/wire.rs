@@ -149,7 +149,7 @@ impl PolicyStore {
 
         let pending = {
             let mut inner = self.inner.lock().await;
-            inner.pending.pending.remove(&pending_id)
+            inner.pending.lift(&pending_id)
         };
 
         let pending = pending.ok_or_else(|| {

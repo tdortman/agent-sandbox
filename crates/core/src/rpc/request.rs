@@ -201,6 +201,11 @@ pub enum RpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_session: Option<String>,
 
+        /// Whether the client understands `pending_withdrawn` pushes. A
+        /// client that does not say so never receives one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pending_withdrawals: bool,
+
         /// Context of the registering process.
         #[serde(default)]
         ctx: RequestContext,
@@ -379,6 +384,24 @@ pub enum RpcRequest {
 
         /// The connection being released.
         connection_id: ProxyConnectionId,
+    },
+
+    /// Subscribe this connection to the cgroups policyd holds frozen. The
+    /// reply carries the current set; policyd then writes the full set again
+    /// on every change until the connection closes.
+    SubscribeFrozenCgroups {
+        /// Token identifying the proxy session.
+        proxy_session: ProxySessionToken,
+    },
+
+    /// Subscribe this connection to policyd's decision generation: a value
+    /// that changes whenever an answer policyd gave earlier could come out
+    /// differently. The reply carries the current generation; policyd then
+    /// writes it again after every change until the connection closes.
+    SubscribeDecisionGeneration {
+        /// Token identifying the proxy session. Absent for a root peer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy_session: Option<ProxySessionToken>,
     },
 
     /// Check whether a network connection to a host is allowed.
@@ -720,6 +743,8 @@ fn validate_proxy_fields(value: &serde_json::Value) -> Result<(), String> {
         "release_network_flow" => {
             &["op", "proxy_session", "attribution_token", "connection_id"][..]
         }
+        "subscribe_frozen_cgroups" => &["op", "proxy_session"][..],
+        "subscribe_decision_generation" => &["op", "proxy_session"][..],
         _ => return Ok(()),
     };
 
@@ -772,6 +797,8 @@ impl RpcRequest {
             | Self::CheckNetworkFlow { .. }
             | Self::CancelCheck { .. }
             | Self::ReleaseNetworkFlow { .. }
+            | Self::SubscribeFrozenCgroups { .. }
+            | Self::SubscribeDecisionGeneration { .. }
             | Self::BridgeLoopback { .. }
             | Self::RegisterSandbox { .. } => None,
         }
@@ -818,6 +845,8 @@ impl RpcRequest {
             | Self::RebindNetworkFlow { .. }
             | Self::CancelCheck { .. }
             | Self::ReleaseNetworkFlow { .. }
+            | Self::SubscribeFrozenCgroups { .. }
+            | Self::SubscribeDecisionGeneration { .. }
             | Self::BridgeLoopback { .. } => false,
         }
     }

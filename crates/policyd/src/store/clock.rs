@@ -11,7 +11,8 @@
 //! sandbox rewound by this scope's frozen time.
 //!
 //! The rewound interval starts when the scope is seen frozen (`frozen 1` in
-//! its `cgroup.events`, polled by a short-lived watcher) and ends just before
+//! its `cgroup.events`, which a short-lived watcher re-reads whenever the
+//! kernel reports the file modified) and ends just before
 //! the thaw, so a clock inside the sandbox never moves back past the time
 //! every task was stopped. The kernel can leave `frozen 0` there although
 //! every task has stopped (a task waiting on a seccomp notification its
@@ -26,13 +27,18 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io,
-    os::unix::fs::MetadataExt as _,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::inotify::{AddWatchFlags, InitFlags, Inotify},
+};
 use tracing::{error, warn};
 
 /// Control device of the `agent_sandbox_timens` kernel module.
@@ -43,10 +49,6 @@ const OWN_TIME_NAMESPACE: &str = "/proc/self/ns/time";
 /// How long after a freeze request every task of the scope is taken to have
 /// stopped, whether or not `cgroup.events` says so.
 const TRAP_GRACE: Duration = Duration::from_secs(1);
-
-/// Interval at which the watcher reads `cgroup.events`; it bounds how late
-/// the stop is noticed, and so how much of a freeze goes unrewound.
-const TRAP_POLL: Duration = Duration::from_millis(5);
 
 /// Longest rewind the module takes (`2^32` seconds).
 const MAX_REWIND_NANOS: u64 = (1 << 32) * 1_000_000_000;
@@ -159,9 +161,10 @@ pub(super) struct FrozenSince {
 }
 
 impl FrozenSince {
-    /// Track a freeze requested on `scope` just now. A watcher thread polls
-    /// the scope until it is frozen, the request is [`TRAP_GRACE`] old or
-    /// this value and its clones are gone.
+    /// Track a freeze requested on `scope` just now. A watcher thread waits
+    /// for the scope's `cgroup.events` to change until it reports frozen or
+    /// the request is [`TRAP_GRACE`] old. It cannot notice that this value
+    /// and its clones are gone, so it outlives them by at most that bound.
     pub(super) fn requested(scope: &Path) -> Self {
         let bound = Instant::now() + TRAP_GRACE;
         let stopped = Arc::new(Mutex::new(None));
@@ -212,9 +215,27 @@ fn reports_frozen(events: &Path) -> bool {
 }
 
 /// Record in `stopped` the instant `events` first reports the cgroup frozen,
-/// stopping at `bound` or when the watcher holds the last reference.
+/// stopping at `bound`.
+///
+/// The inotify watch is armed before `events` is first read, so a change
+/// after a read is already queued when the wait for the next one starts and
+/// ends that wait at once. Without the watch the stop is not recorded, and
+/// the interval counts from `bound`.
 fn watch_frozen(events: &Path, stopped: &Arc<Mutex<Option<Instant>>>, bound: Instant) {
-    while Instant::now() < bound && Arc::strong_count(stopped) > 1 {
+    let inotify = match Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK) {
+        Ok(inotify) => inotify,
+        Err(error) => {
+            warn!(%error, "cannot create an inotify instance for a frozen scope");
+            return;
+        }
+    };
+
+    if let Err(error) = inotify.add_watch(events, AddWatchFlags::IN_MODIFY) {
+        warn!(%error, "cannot watch the events of a frozen scope");
+        return;
+    }
+
+    loop {
         if reports_frozen(events) {
             // Taken after the read, so the stop happened before it.
             *stopped.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
@@ -222,7 +243,24 @@ fn watch_frozen(events: &Path, stopped: &Arc<Mutex<Option<Instant>>>, bound: Ins
             return;
         }
 
-        thread::sleep(TRAP_POLL);
+        let Some(remaining) = bound.checked_duration_since(Instant::now()) else {
+            return;
+        };
+
+        // Rounded up to the poll's millisecond, so a nearly spent bound
+        // does not spin.
+        let timeout = PollTimeout::try_from(remaining + Duration::from_millis(1))
+            .unwrap_or(PollTimeout::NONE);
+
+        let mut ready = [PollFd::new(inotify.as_fd(), PollFlags::POLLIN)];
+
+        if poll(&mut ready, timeout).is_err_and(|errno| errno != Errno::EINTR) {
+            return;
+        }
+
+        // Empty the queue so the next wait sees only later changes; a change
+        // after this is read again before the wait.
+        while inotify.read_events().is_ok() {}
     }
 }
 
@@ -636,6 +674,30 @@ pub(super) mod tests {
         assert!(since.start() < requested + TRAP_GRACE);
         assert!(since.start() < requested + Duration::from_millis(500));
         assert!(since.start() >= requested);
+    }
+
+    #[test]
+    fn a_scope_seen_frozen_when_its_events_change_counts_from_the_change() {
+        let dir = tempdir().expect("temporary directory");
+        let events = dir.path().join("cgroup.events");
+        fs::write(&events, "populated 1\nfrozen 0\n").expect("events");
+        let since = FrozenSince::requested(dir.path());
+
+        // Long enough for the watcher to be waiting on the file; the
+        // change must end that wait, not the grace bound.
+        thread::sleep(Duration::from_millis(100));
+        fs::write(&events, "populated 1\nfrozen 1\n").expect("events");
+        let changed = Instant::now();
+
+        wait_until_seen(&since);
+
+        let seen = since.start();
+
+        assert!(
+            seen < changed + Duration::from_millis(200),
+            "{:?}",
+            seen.saturating_duration_since(changed)
+        );
     }
 
     #[test]

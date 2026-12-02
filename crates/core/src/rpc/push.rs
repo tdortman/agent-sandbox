@@ -360,9 +360,36 @@ pub enum UiPush {
         /// Package that made the request, if attributed.
         package: Option<String>,
     },
+
+    /// A pending request no longer waits for an answer: it was answered
+    /// through another UI or the CLI, cancelled by its requester or timed
+    /// out. Sent only to UI clients that registered with
+    /// `pending_withdrawals`, because older clients cannot decode it.
+    PendingWithdrawn {
+        /// Identifier of the request, as in the push that prompted for it.
+        id: String,
+    },
 }
 
 impl UiPush {
+    /// Identifier of the request this push prompts for; `None` for a push
+    /// that is not a prompt.
+    #[must_use]
+    pub fn request_id(&self) -> Option<String> {
+        match self {
+            Self::HttpRequest { id, .. } => Some(id.to_string()),
+
+            Self::NetworkRequest { id, .. }
+            | Self::ElevationRequest { id, .. }
+            | Self::FilesystemRequest { id, .. }
+            | Self::ResourceRequest { id, .. }
+            | Self::DbusRequest { id, .. }
+            | Self::SecretRequest { id, .. } => Some(id.clone()),
+
+            Self::PendingWithdrawn { .. } => None,
+        }
+    }
+
     /// Whether `pending` is the request this push prompts for.
     #[must_use]
     pub fn is_for(&self, pending: &PendingSummary) -> bool {

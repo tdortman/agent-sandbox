@@ -3,11 +3,13 @@
 //! The broker runs as the sandbox user and cannot ask policyd for the merged
 //! policy, so policyd keeps one root-owned file per exported session in the
 //! directory it shares with sandboxes, holding the filesystem rules merged
-//! for that session's user, project and package. A session is exported only
-//! once policyd has started its filesystem monitor: without one nothing
-//! checks reads, and the agent could read the merged rules, which are secret
-//! from it. The file is rewritten only when its bytes change and removed with
-//! the session. The merged policy denies the whole export directory, and
+//! for that session's user, project and package, with the Session runtime
+//! decisions of the approval UIs bound to the session added to its allow and
+//! deny rules. A session is exported only once policyd has started its
+//! filesystem monitor: without one nothing checks reads, and the agent could
+//! read the merged rules, which are secret from it. The file is rewritten
+//! only when its bytes change and removed with the session. The merged policy
+//! denies the whole export directory, and
 //! [`PolicyStore::session_export_verdict`] lets only the session's own broker
 //! read its own file.
 
@@ -30,8 +32,8 @@ const DIRECTORY_MODE: u32 = 0o755;
 const FILE_MODE: u32 = 0o644;
 
 /// Reap ended sandboxes and rewrite every monitored session's export each
-/// [`REFRESH_INTERVAL`], so edits to policy files reach the broker without a
-/// policyd request.
+/// [`REFRESH_INTERVAL`], so edits to policy files reach the broker and the
+/// decision generation's subscribers without a policyd request.
 pub async fn run_session_export_ticker(store: Arc<PolicyStore>) {
     let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -39,7 +41,10 @@ pub async fn run_session_export_ticker(store: Arc<PolicyStore>) {
     loop {
         ticker.tick().await;
         store.reap_ended_sessions().await;
-        PolicyStore::blocking(|| store.export_session_filesystems());
+        PolicyStore::blocking(|| {
+            store.export_session_filesystems();
+            store.observe_policy_files();
+        });
     }
 }
 
@@ -101,7 +106,15 @@ impl PolicyStore {
             return;
         };
 
-        let result = serde_json::to_vec_pretty(&self.merged_for(&ctx).filesystem)
+        let mut filesystem = self.merged_for(&ctx).filesystem.clone();
+
+        // Contended state is read as holding no session decisions: a grant
+        // is never kept past its revocation, and the next tick retries.
+        if let Ok(inner) = self.inner.try_lock() {
+            self.append_session_filesystem(&mut filesystem, &inner, &ctx);
+        }
+
+        let result = serde_json::to_vec_pretty(&filesystem)
             .map_err(std::io::Error::other)
             .and_then(|bytes| write_if_changed(&path, &bytes));
 
@@ -289,15 +302,19 @@ mod tests {
     };
 
     use agent_sandbox_core::{
-        FileAccess, FilesystemRule, FilesystemSection, Policy, ProcessIds, ResolvedRequestContext,
-        SandboxPaths, Verdict, VerdictSource,
+        ApprovalScope, FileAccess, FilesystemRule, FilesystemSection, Policy, ProcessIds,
+        ResolvedRequestContext, RpcReply, SandboxPaths, Verdict, VerdictSource,
     };
 
-    use crate::store::{
-        PolicyStore,
-        context::read_proc_ppid,
-        test_args,
-        types::{ExportReader, SandboxSessionRegistration},
+    use crate::{
+        server::peer::ClientPeer,
+        store::{
+            DecisionAction, PolicyStore, UiClientHandle, UiSessionContext,
+            context::read_proc_ppid,
+            test_args,
+            types::{ExportReader, SandboxSessionRegistration},
+        },
+        wire::{FilesystemScopeOp, ScopeWire},
     };
 
     struct Fixture {
@@ -544,7 +561,7 @@ mod tests {
         let agent = read_proc_ppid(std::process::id()).expect("parent of the test process");
         let session_ctx = context(Some("sess-1"), agent);
 
-        let merged = fixture.store.merged_for(&session_ctx).filesystem;
+        let merged = fixture.store.merged_for(&session_ctx).filesystem.clone();
         assert!(
             merged
                 .deny
@@ -722,5 +739,216 @@ mod tests {
                 .await,
             Some(Verdict::denied(VerdictSource::policy()))
         );
+    }
+
+    /// The decisions one test sandbox holds: its UI session, bound to the
+    /// sandbox session, and the project the sandbox runs in.
+    struct SessionUi {
+        handle: UiClientHandle,
+        id: String,
+    }
+
+    impl Fixture {
+        /// Register `id` as launcher-registered in an agent scope of its own,
+        /// running in `project`.
+        fn register_in_scope(&self, id: &str, project: &Path) {
+            self.register(id, std::process::id(), 0);
+            self.store.sandbox_sessions.update(|sessions| {
+                let registration = sessions.get_mut(id).expect("registered session");
+                registration.project_root = project.to_path_buf();
+                registration.cgroup = Some(PathBuf::from(format!("/scope/{id}")));
+            });
+        }
+
+        /// Bind an approval UI to `sandbox`, or to no sandbox for a
+        /// standalone UI that routes by `project`.
+        async fn bind_ui(&self, sandbox: Option<&str>, project: &Path) -> SessionUi {
+            let (writer, _reader) = tokio::net::UnixStream::pair().expect("unix stream pair");
+            let handle = PolicyStore::new_client_handle(Arc::new(tokio::sync::Mutex::new(
+                writer.into_split().1,
+            )));
+            let id = self
+                .store
+                .start_ui_session(
+                    &handle,
+                    ClientPeer {
+                        pid: std::process::id(),
+                        uid: 1000,
+                        gid: 0,
+                    },
+                    UiSessionContext {
+                        cwd: Some(project.to_path_buf()),
+                        project_root: Some(project.to_path_buf()),
+                        sandbox_session_id: sandbox.map(str::to_owned),
+                        ..UiSessionContext::default()
+                    },
+                    None,
+                    false,
+                )
+                .await;
+
+            SessionUi { handle, id }
+        }
+
+        /// Record a session-scope decision of `ui` for `path` as the
+        /// sandbox `ctx` asked for it.
+        async fn decide(
+            &self,
+            ui: &SessionUi,
+            action: DecisionAction,
+            path: &str,
+            ctx: &ResolvedRequestContext,
+        ) {
+            let reply = self
+                .store
+                .apply_filesystem_scope(
+                    FilesystemScopeOp {
+                        path: PathBuf::from(path),
+                        access: FileAccess::Read,
+                        scope: ApprovalScope::Session,
+                        wire: ScopeWire::from_resolved(ctx, Some(ui.id.clone())),
+                    },
+                    action,
+                )
+                .await;
+            assert!(matches!(reply, RpcReply::ScopeAction(_)), "got {reply:?}");
+        }
+
+        async fn snapshot(&self, ctx: &ResolvedRequestContext) -> FilesystemSection {
+            match self.store.filesystem_snapshot(ctx).await {
+                RpcReply::FilesystemSnapshot { filesystem, .. } => filesystem,
+                other => panic!("expected a filesystem snapshot, got {other:?}"),
+            }
+        }
+    }
+
+    /// What a gate's own sandbox asks about itself: the context of its
+    /// snapshot request.
+    fn sandbox_context(session: Option<&str>, project: &Path) -> ResolvedRequestContext {
+        ResolvedRequestContext::new(
+            SandboxPaths::from_wire(None, None, Some(project.to_path_buf())),
+            ProcessIds::default(),
+            session.map(str::to_owned),
+        )
+    }
+
+    #[tokio::test]
+    async fn session_decisions_reach_only_their_own_sandbox_snapshot_and_export() {
+        let fixture = Fixture::new();
+        fixture.declare(&["/srv/project"], &[]);
+        let project = fixture.dir.path().join("project");
+        fixture.register_in_scope("sess-a", &project);
+        fixture.register_in_scope("sess-b", &project);
+        let ctx_a = sandbox_context(Some("sess-a"), &project);
+        let ctx_b = sandbox_context(Some("sess-b"), &project);
+        let ui_a = fixture.bind_ui(Some("sess-a"), &project).await;
+        let _ui_b = fixture.bind_ui(Some("sess-b"), &project).await;
+
+        fixture
+            .decide(&ui_a, DecisionAction::Approve, "/srv/granted", &ctx_a)
+            .await;
+        fixture
+            .decide(&ui_a, DecisionAction::Deny, "/srv/project/refused", &ctx_a)
+            .await;
+
+        // The approval is in the sandbox's snapshot and, written at once by
+        // the decision, in its export; the other sandbox of the same project
+        // holds neither.
+        let snapshot = fixture.snapshot(&ctx_a).await;
+        assert!(allows(&snapshot, "/srv/granted"));
+        assert!(denies(&snapshot, "/srv/project/refused"));
+        assert!(!allows(&snapshot, "/srv/project/refused"));
+        assert!(allows(&snapshot, "/srv/project"), "policy rules stay");
+        let exported = fixture.exported("sess-a");
+        assert!(allows(&exported, "/srv/granted"));
+        assert!(denies(&exported, "/srv/project/refused"));
+
+        let other = fixture.snapshot(&ctx_b).await;
+        assert!(!allows(&other, "/srv/granted"));
+        assert!(!denies(&other, "/srv/project/refused"));
+        assert!(!allows(&fixture.exported("sess-b"), "/srv/granted"));
+        assert!(!denies(&fixture.exported("sess-b"), "/srv/project/refused"));
+
+        // Ending the UI session takes the decisions back.
+        fixture.store.end_ui_session(ui_a.handle.id).await;
+        fixture.store.export_session_filesystems();
+        let ended = fixture.snapshot(&ctx_a).await;
+        assert!(!allows(&ended, "/srv/granted"));
+        assert!(!denies(&ended, "/srv/project/refused"));
+        assert!(!allows(&fixture.exported("sess-a"), "/srv/granted"));
+    }
+
+    #[tokio::test]
+    async fn a_context_without_a_sandbox_session_gets_no_session_decisions() {
+        let fixture = Fixture::new();
+        fixture.declare(&[], &[]);
+        let project = fixture.dir.path().join("project");
+        fixture.register_in_scope("sess-a", &project);
+
+        // A standalone UI covers the sessionless requests of its project, so
+        // policyd itself honours its approval for them.
+        let standalone = fixture.bind_ui(None, &project).await;
+        let ctx = sandbox_context(None, &project);
+        fixture
+            .decide(&standalone, DecisionAction::Approve, "/srv/granted", &ctx)
+            .await;
+        assert_eq!(
+            fixture
+                .store
+                .filesystem_allow_source(Path::new("/srv/granted"), FileAccess::Read, &ctx)
+                .await,
+            Some(Verdict::allowed(VerdictSource::Scope(
+                ApprovalScope::Session
+            )))
+        );
+
+        assert!(!allows(&fixture.snapshot(&ctx).await, "/srv/granted"));
+        assert!(
+            !allows(
+                &fixture
+                    .snapshot(&sandbox_context(Some("sess-a"), &project))
+                    .await,
+                "/srv/granted"
+            ),
+            "a sandbox is not covered by the UI of its project's sessionless requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_decisions_wait_for_a_sandbox_that_owns_its_agent_scope() {
+        let fixture = Fixture::new();
+        fixture.declare(&[], &[]);
+        let project = fixture.dir.path().join("project");
+        let ctx = sandbox_context(Some("sess-a"), &project);
+        let ui = fixture.bind_ui(Some("sess-a"), &project).await;
+
+        // No registration: nothing says which processes belong to it.
+        fixture
+            .decide(&ui, DecisionAction::Approve, "/srv/granted", &ctx)
+            .await;
+        assert!(!allows(&fixture.snapshot(&ctx).await, "/srv/granted"));
+
+        // Registered but outside any agent scope, so a process that left the
+        // launcher's tree would not resolve to it.
+        fixture.register_in_scope("sess-a", &project);
+        fixture.store.sandbox_sessions.update(|sessions| {
+            sessions.get_mut("sess-a").expect("registered").cgroup = None;
+        });
+        assert!(!allows(&fixture.snapshot(&ctx).await, "/srv/granted"));
+
+        // Another launcher-registered session in the same agent scope.
+        fixture.register_in_scope("sess-a", &project);
+        fixture.register_in_scope("sess-b", &project);
+        fixture.store.sandbox_sessions.update(|sessions| {
+            sessions.get_mut("sess-b").expect("registered").cgroup =
+                Some(PathBuf::from("/scope/sess-a"));
+        });
+        assert!(!allows(&fixture.snapshot(&ctx).await, "/srv/granted"));
+
+        fixture.store.sandbox_sessions.update(|sessions| {
+            sessions.get_mut("sess-b").expect("registered").cgroup =
+                Some(PathBuf::from("/scope/sess-b"));
+        });
+        assert!(allows(&fixture.snapshot(&ctx).await, "/srv/granted"));
     }
 }

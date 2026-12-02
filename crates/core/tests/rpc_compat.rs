@@ -7,7 +7,10 @@
 //! sandboxes need a restart. The replies carry a field no current type has,
 //! as a newer policyd may send.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 use agent_sandbox_core::{
     FileAccess, ProxyReplyBody, RequestContext, ResourceKind, RpcMessage, RpcReply, RpcRequest,
@@ -192,6 +195,8 @@ fn requests_from_running_proxy_and_nfq_still_decode() {
         r#"{"op":"check_network_flow","proxy_session":"0101010101010101010101010101010101010101010101010101010101010101","request_id":"01890a5d-ac96-774b-bcce-b302099a8058","attribution_token":"0202020202020202020202020202020202020202020202020202020202020202"}"#,
         r#"{"op":"cancel_check","proxy_session":"0101010101010101010101010101010101010101010101010101010101010101","request_id":"01890a5d-ac96-774b-bcce-b302099a8058"}"#,
         r#"{"op":"release_network_flow","proxy_session":"0101010101010101010101010101010101010101010101010101010101010101","attribution_token":"0202020202020202020202020202020202020202020202020202020202020202","connection_id":"6f1c2a52-4e0b-4c4f-9a39-0b7d2f2c9e11"}"#,
+        r#"{"op":"subscribe_frozen_cgroups","proxy_session":"0101010101010101010101010101010101010101010101010101010101010101"}"#,
+        r#"{"op":"subscribe_decision_generation","proxy_session":"0101010101010101010101010101010101010101010101010101010101010101"}"#,
     ];
     let ops = lines.map(|line| match proxy_request(line) {
         RpcRequest::ClaimNetworkFlow { .. } => "claim_network_flow",
@@ -201,11 +206,23 @@ fn requests_from_running_proxy_and_nfq_still_decode() {
         RpcRequest::CheckNetworkFlow { .. } => "check_network_flow",
         RpcRequest::CancelCheck { .. } => "cancel_check",
         RpcRequest::ReleaseNetworkFlow { .. } => "release_network_flow",
+        RpcRequest::SubscribeFrozenCgroups { .. } => "subscribe_frozen_cgroups",
+        RpcRequest::SubscribeDecisionGeneration {
+            proxy_session: Some(_),
+        } => "subscribe_decision_generation",
         other => panic!("{line}: decoded as {other:?}"),
     });
     for (line, op) in lines.iter().zip(ops) {
         assert!(line.starts_with(&format!(r#"{{"op":"{op}""#)), "{line}");
     }
+
+    // A root peer subscribes without a session token.
+    let RpcRequest::SubscribeDecisionGeneration { proxy_session } =
+        request(r#"{"op":"subscribe_decision_generation"}"#)
+    else {
+        panic!("tokenless subscription decoded as another request");
+    };
+    assert!(proxy_session.is_none());
 }
 
 #[test]
@@ -227,6 +244,23 @@ fn proxy_replies_with_unknown_fields_keep_their_meaning() {
         claim.owner_cgroup.as_deref(),
         Some(Path::new("/sys/fs/cgroup/agent"))
     );
+
+    let RpcReply::FrozenCgroups { cgroups } =
+        reply(r#"{"result":"frozen_cgroups","cgroups":["/sys/fs/cgroup/agent"],"added_later":1}"#)
+    else {
+        panic!("frozen cgroups decoded as another reply");
+    };
+    assert_eq!(
+        cgroups,
+        BTreeSet::from([PathBuf::from("/sys/fs/cgroup/agent")])
+    );
+
+    let RpcReply::DecisionGeneration { generation } = reply(
+        r#"{"result":"decision_generation","generation":18446744073709551615,"added_later":1}"#,
+    ) else {
+        panic!("decision generation decoded as another reply");
+    };
+    assert_eq!(generation, u64::MAX);
 
     let RpcReply::Proxy(proxy) = reply(
         r#"{"result":"proxy","request_id":"01890a5d-ac96-774b-bcce-b302099a8058","reply":{"kind":"http_check","reply":{"ok":true,"allowed":true,"source":"allow","request":{"method":"GET","url":"https://example.test/a"},"added_later":1}},"added_later":1}"#,
@@ -449,4 +483,30 @@ fn secret_and_package_rpc_messages_round_trip_through_json() {
     };
     assert_eq!(push_id, "secret:1");
     assert_eq!(push_request, secret_request);
+}
+
+#[test]
+fn ui_registration_from_before_withdrawals_asks_for_none() {
+    let RpcRequest::RegisterUi {
+        pending_withdrawals,
+        ..
+    } = request(
+        r#"{"op":"register_ui","ui_client":"standalone","ctx":{"sandbox_session_id":"s1"}}"#,
+    )
+    else {
+        panic!("registration decoded as another request");
+    };
+
+    assert!(!pending_withdrawals);
+}
+
+#[test]
+fn a_withdrawal_decodes_as_a_push() {
+    let line = r#"{"type":"pending_withdrawn","id":"net:1"}"#;
+
+    let Ok(RpcMessage::UiPush(push)) = serde_json::from_str(line) else {
+        panic!("{line}: not decoded as a push");
+    };
+
+    assert_eq!(push.request_id(), None);
 }

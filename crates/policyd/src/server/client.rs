@@ -7,8 +7,11 @@ use agent_sandbox_core::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixStream, unix::OwnedWriteHalf},
-    sync::Mutex,
+    net::{
+        UnixStream,
+        unix::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{Mutex, watch},
     time,
 };
 
@@ -36,7 +39,7 @@ pub async fn handle_client(
     let peer = ClientPeer::from_stream(&stream);
     let bucket = ConnectionBucket::for_peer(peer.pid, peer.uid, role == SocketRole::Sandbox);
 
-    if !store.try_acquire_connection(&bucket).await {
+    if !store.try_acquire_connection(&bucket) {
         let (_reader, writer) = stream.into_split();
         let writer = Arc::new(Mutex::new(writer));
         reply(writer, &PolicydError::TooManyConnections.into()).await;
@@ -111,6 +114,13 @@ pub async fn handle_client(
             &req,
             RpcRequest::OpenProxySession | RpcRequest::ResumeProxySession { .. }
         );
+
+        // Watching starts before the handler reads the set for its reply, so
+        // a change after that read is published.
+        let frozen_cgroups = matches!(req, RpcRequest::SubscribeFrozenCgroups { .. })
+            .then(|| store.cgroup_freeze.watch_frozen());
+        let generation = matches!(req, RpcRequest::SubscribeDecisionGeneration { .. })
+            .then(|| store.decision_generation.subscribe());
         let is_register = matches!(req, RpcRequest::RegisterUi { .. });
 
         let resp = match with_heartbeats(
@@ -130,6 +140,26 @@ pub async fn handle_client(
         let resp = envelope_proxy_reply(role, request_id, resp);
         let register_succeeded = is_register && resp.is_ok();
         reply(writer.clone(), &resp).await;
+
+        if let Some(frozen_cgroups) = frozen_cgroups
+            && resp.is_ok()
+        {
+            publish_changes(&writer, &mut reader, frozen_cgroups, |cgroups| {
+                RpcReply::FrozenCgroups { cgroups }
+            })
+            .await;
+            break;
+        }
+
+        if let Some(generation) = generation
+            && resp.is_ok()
+        {
+            publish_changes(&writer, &mut reader, generation, |generation| {
+                RpcReply::DecisionGeneration { generation }
+            })
+            .await;
+            break;
+        }
 
         if role == SocketRole::Proxy && is_open_proxy_session && resp.is_ok() {
             proxy_session_owner = true;
@@ -170,7 +200,7 @@ async fn finish_client(
     }
 
     store.end_ui_session(client.id).await;
-    store.release_connection(&bucket).await;
+    store.release_connection(&bucket);
 
     if let Some(err) = read_error {
         return Err(err);
@@ -307,6 +337,32 @@ async fn read_line_limited(
     })?))
 }
 
+/// Write the watched value to its subscriber after every change, until the
+/// subscriber closes the connection or writes to it.
+///
+/// The subscription is not a request in flight: it carries no heartbeats and
+/// has no deadline, however long the value stays the same.
+async fn publish_changes<T: Clone>(
+    writer: &Arc<Mutex<OwnedWriteHalf>>,
+    reader: &mut BufReader<OwnedReadHalf>,
+    mut watched: watch::Receiver<T>,
+    publication: impl Fn(T) -> RpcReply,
+) {
+    loop {
+        tokio::select! {
+            changed = watched.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+
+                let value = watched.borrow_and_update().clone();
+                reply(writer.clone(), &publication(value)).await;
+            }
+            _ = reader.fill_buf() => return,
+        }
+    }
+}
+
 /// Await `work`, writing a heartbeat line every `interval` until it finishes.
 /// `None` writes none, which is what a client that did not opt in must get.
 ///
@@ -342,22 +398,33 @@ async fn with_heartbeats<T>(
     }
 }
 
+/// Write a reply. [`RpcMessage`] is untagged, so a reply serializes the same
+/// bare as inside its envelope.
 async fn reply(writer: Arc<Mutex<OwnedWriteHalf>>, payload: &RpcReply) {
-    send(writer, &RpcMessage::Reply(payload.clone())).await;
+    write_line(writer, serde_json::to_vec(payload)).await;
 }
 
 async fn send(writer: Arc<Mutex<OwnedWriteHalf>>, message: &RpcMessage) {
-    let line = match message.encode_line() {
+    write_line(writer, serde_json::to_vec(message)).await;
+}
+
+/// Write one serialized message and its newline.
+async fn write_line(
+    writer: Arc<Mutex<OwnedWriteHalf>>,
+    serialized: Result<Vec<u8>, serde_json::Error>,
+) {
+    let mut line = match serialized {
         Ok(line) => line,
         Err(error) => {
             tracing::error!(%error, "failed to serialize policyd RPC message");
             return;
         }
     };
+    line.push(b'\n');
 
     let mut w = writer.lock().await;
 
-    if w.write_all(line.as_bytes()).await.is_err() {
+    if w.write_all(&line).await.is_err() {
         return;
     }
 
@@ -368,18 +435,69 @@ async fn send(writer: Arc<Mutex<OwnedWriteHalf>>, message: &RpcMessage) {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 
     use agent_sandbox_core::{
-        AttributionToken, FlowContext, FlowProtocol, FlowRegistration, HttpRequest, NetworkFlowKey,
-        NormalizedPolicyHost, ProxyConnectionId, ProxyReplyBody, ProxyRequestId, RequestContext,
-        RpcConnection, RpcReply, RpcRequest,
+        ApprovalScope, AttributionToken, FileAccess, FlowContext, FlowProtocol, FlowRegistration,
+        HttpRequest, NetworkFlowKey, NormalizedPolicyHost, ProcessIds, ProxyConnectionId,
+        ProxyReplyBody, ProxyRequestId, ProxySessionToken, RequestContext, ResolvedRequestContext,
+        RpcConnection, RpcMessage, RpcReply, RpcRequest, SandboxPaths,
         socket_owner::{OwnerResolution, SocketProtocol, SocketTuple, resolve_owner_snapshot},
     };
-    use tokio::{io::AsyncReadExt, net::UnixListener};
+    use tokio::{io::AsyncReadExt, net::UnixListener, task::JoinHandle};
 
     use super::{SocketRole, handle_client, with_heartbeats};
-    use crate::store::PolicyStore;
+    use crate::{
+        server::peer::ClientPeer,
+        store::{DecisionAction, PolicyStore, UiSessionContext},
+        wire::{FilesystemScopeOp, ScopeWire},
+    };
+
+    /// A client connection and the task serving it.
+    struct Served {
+        connection: RpcConnection,
+        task: JoinHandle<std::io::Result<()>>,
+    }
+
+    /// Connect to `listener` and serve the connection as `role`.
+    async fn serve(listener: &UnixListener, store: &Arc<PolicyStore>, role: SocketRole) -> Served {
+        let path = listener.local_addr().expect("listener address");
+        let path = path.as_pathname().expect("listener path");
+        let connection = RpcConnection::connect(path).await.expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+
+        Served {
+            connection,
+            task: tokio::spawn(handle_client(store.clone(), stream, role)),
+        }
+    }
+
+    /// The next publication on a frozen-cgroups subscription.
+    async fn next_frozen(connection: &mut RpcConnection) -> BTreeSet<PathBuf> {
+        match connection.read_message().await.expect("publication") {
+            RpcMessage::Reply(RpcReply::FrozenCgroups { cgroups }) => cgroups,
+            other => panic!("expected frozen cgroups, got {other:?}"),
+        }
+    }
+
+    /// The next publication on a decision generation subscription.
+    async fn next_generation(connection: &mut RpcConnection) -> u64 {
+        match connection.read_message().await.expect("publication") {
+            RpcMessage::Reply(RpcReply::DecisionGeneration { generation }) => generation,
+            other => panic!("expected a decision generation, got {other:?}"),
+        }
+    }
+
+    /// Read publications until the subscriber knows the store's generation,
+    /// and return it. Several changes may reach the subscriber as one
+    /// publication or as several.
+    async fn catch_up(connection: &mut RpcConnection, store: &PolicyStore, mut known: u64) -> u64 {
+        while known != store.decision_generation.current() {
+            known = next_generation(connection).await;
+        }
+
+        known
+    }
 
     /// Run `work_for` of slow work through [`with_heartbeats`] and return
     /// every line the client side of the socket received meanwhile.
@@ -603,5 +721,275 @@ mod tests {
         })
         .await
         .expect("sequential RPCs must not hang");
+    }
+
+    #[tokio::test]
+    async fn frozen_cgroups_subscription_publishes_each_freeze_and_thaw() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let listener = UnixListener::bind(dir.path().join("proxy.sock")).expect("bind");
+            let cgroup = dir.path().join("sandbox");
+            let freeze = cgroup.join("cgroup.freeze");
+            std::fs::create_dir(&cgroup).expect("cgroup directory");
+            std::fs::write(&freeze, "0").expect("freeze file");
+            let store = Arc::new(
+                PolicyStore::new(crate::store::test_args(
+                    dir.path().join("host.sock"),
+                    dir.path().join("sandbox.sock"),
+                    dir.path().join("policy.json"),
+                    dir.path().join("export.json"),
+                    Duration::from_secs(30),
+                    true,
+                ))
+                .with_freeze_registry(dir.path().join("freeze-state")),
+            );
+            let mut lease = serve(&listener, &store, SocketRole::Proxy).await;
+            let RpcReply::ProxySession(session) = lease
+                .connection
+                .request(RpcRequest::OpenProxySession)
+                .await
+                .expect("open the proxy session")
+            else {
+                panic!("expected session token");
+            };
+            let subscribe = |proxy_session| RpcRequest::SubscribeFrozenCgroups { proxy_session };
+
+            // The session token does not let a sandbox peer subscribe, and
+            // the proxy socket does not let a stranger to the session.
+            let mut sandbox = serve(&listener, &store, SocketRole::Sandbox).await;
+            let refused = sandbox
+                .connection
+                .request(subscribe(session.proxy_session.clone()))
+                .await
+                .expect("sandbox subscription must reply");
+            assert!(matches!(refused, RpcReply::Error(_)), "got {refused:?}");
+            let mut stranger = serve(&listener, &store, SocketRole::Proxy).await;
+            let refused = stranger
+                .connection
+                .request(subscribe(ProxySessionToken::from_bytes([9; 32])))
+                .await
+                .expect("subscription without the session must reply");
+            assert!(matches!(refused, RpcReply::Error(_)), "got {refused:?}");
+
+            let mut subscriber = serve(&listener, &store, SocketRole::Proxy).await;
+            let RpcReply::FrozenCgroups { cgroups } = subscriber
+                .connection
+                .request(subscribe(session.proxy_session.clone()))
+                .await
+                .expect("subscription must reply")
+            else {
+                panic!("expected the frozen cgroups");
+            };
+            assert_eq!(cgroups, BTreeSet::new());
+
+            let first = store.cgroup_freeze.hold(cgroup.clone()).expect("freeze");
+            assert_eq!(
+                next_frozen(&mut subscriber.connection).await,
+                BTreeSet::from([cgroup.clone()])
+            );
+            assert_eq!(std::fs::read_to_string(&freeze).expect("freeze file"), "1");
+
+            // A shared hold changes nothing: the next publication is the thaw.
+            let shared = store.cgroup_freeze.hold(cgroup).expect("share the hold");
+            shared.release().await;
+            first.release().await;
+            assert_eq!(
+                next_frozen(&mut subscriber.connection).await,
+                BTreeSet::new()
+            );
+            assert_eq!(std::fs::read_to_string(&freeze).expect("freeze file"), "0");
+
+            // The subscription ends with its connection and never held the
+            // session lease.
+            drop(subscriber.connection);
+            subscriber
+                .task
+                .await
+                .expect("subscription task joins")
+                .expect("no subscription error");
+            assert!(store.open_proxy_session(u64::MAX).await.is_err());
+        })
+        .await
+        .expect("the subscription must not hang");
+    }
+
+    #[tokio::test]
+    async fn decision_generation_subscription_publishes_every_answer_changing_event() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let listener = UnixListener::bind(dir.path().join("proxy.sock")).expect("bind");
+            let declarative = dir.path().join("policy.json");
+            let store = Arc::new(PolicyStore::new(crate::store::test_args(
+                dir.path().join("host.sock"),
+                dir.path().join("sandbox.sock"),
+                declarative.clone(),
+                dir.path().join("export.json"),
+                Duration::from_secs(30),
+                true,
+            )));
+            let mut lease = serve(&listener, &store, SocketRole::Proxy).await;
+            let RpcReply::ProxySession(session) = lease
+                .connection
+                .request(RpcRequest::OpenProxySession)
+                .await
+                .expect("open the proxy session")
+            else {
+                panic!("expected session token");
+            };
+            let subscribe = |proxy_session| RpcRequest::SubscribeDecisionGeneration { proxy_session };
+
+            // Only a proxy that holds the session, or a root peer, subscribes.
+            let mut sandbox = serve(&listener, &store, SocketRole::Sandbox).await;
+            let refused = sandbox
+                .connection
+                .request(subscribe(Some(session.proxy_session.clone())))
+                .await
+                .expect("sandbox subscription must reply");
+            assert!(matches!(refused, RpcReply::Error(_)), "got {refused:?}");
+            let mut stranger = serve(&listener, &store, SocketRole::Proxy).await;
+            let refused = stranger
+                .connection
+                .request(subscribe(Some(ProxySessionToken::from_bytes([9; 32]))))
+                .await
+                .expect("subscription without the session must reply");
+            assert!(matches!(refused, RpcReply::Error(_)), "got {refused:?}");
+            let refused = stranger
+                .connection
+                .request(subscribe(None))
+                .await
+                .expect("proxy subscription without a token must reply");
+            assert!(matches!(refused, RpcReply::Error(_)), "got {refused:?}");
+
+            if !nix::unistd::Uid::effective().is_root() {
+                for role in [SocketRole::Sandbox, SocketRole::Host] {
+                    let mut unprivileged = serve(&listener, &store, role).await;
+                    let refused = unprivileged
+                        .connection
+                        .request(subscribe(None))
+                        .await
+                        .expect("unprivileged subscription must reply");
+                    assert!(matches!(refused, RpcReply::Error(_)), "got {refused:?}");
+                }
+            }
+
+            let mut subscriber = serve(&listener, &store, SocketRole::Proxy).await;
+            let RpcReply::DecisionGeneration { generation } = subscriber
+                .connection
+                .request(subscribe(Some(session.proxy_session.clone())))
+                .await
+                .expect("subscription must reply")
+            else {
+                panic!("expected the decision generation");
+            };
+            assert_eq!(generation, store.decision_generation.current());
+            let connection = &mut subscriber.connection;
+            let mut known = generation;
+
+            let home = dir.path().join("home");
+            let ctx = ResolvedRequestContext {
+                paths: SandboxPaths::new(&home, &home, home.join("project")),
+                ids: ProcessIds::default(),
+                sandbox_session_id: None,
+                package: None,
+            };
+
+            // The decisions below must not owe their publication to the
+            // first merge of this context.
+            let _ = store.merged_for(&ctx);
+            known = catch_up(connection, &store, known).await;
+
+            // A UI session binds, then decides for its session.
+            let handle = PolicyStore::new_client_handle(std::sync::Arc::new(
+                tokio::sync::Mutex::new(
+                    tokio::net::UnixStream::pair()
+                        .expect("unix stream pair")
+                        .0
+                        .into_split()
+                        .1,
+                ),
+            ));
+            let session_id = store
+                .start_ui_session(
+                    &handle,
+                    ClientPeer {
+                        pid: std::process::id(),
+                        uid: 1000,
+                        gid: 0,
+                    },
+                    UiSessionContext {
+                        cwd: None,
+                        home: None,
+                        project_root: None,
+                        sandbox_session_id: None,
+                        owner_uid: None,
+                        client_id: 0,
+                    },
+                    None,
+                    false,
+                )
+                .await;
+            let bound = catch_up(connection, &store, known).await;
+            assert_ne!(bound, known, "a bound UI session must change the generation");
+            known = bound;
+
+            let reply = store
+                .apply_filesystem_scope(
+                    FilesystemScopeOp {
+                        path: home.join("granted"),
+                        access: FileAccess::Read,
+                        scope: ApprovalScope::Session,
+                        wire: ScopeWire::from_resolved(&ctx, Some(session_id)),
+                    },
+                    DecisionAction::Approve,
+                )
+                .await;
+            assert!(matches!(reply, RpcReply::ScopeAction(_)), "got {reply:?}");
+            let decided = catch_up(connection, &store, known).await;
+            assert_ne!(decided, known, "a session decision must change the generation");
+            known = decided;
+
+            store.end_ui_session(handle.id).await;
+            let ended = catch_up(connection, &store, known).await;
+            assert_ne!(ended, known, "an ended UI session must change the generation");
+            known = ended;
+
+            // A policy file rewritten under the cache changes it when the next
+            // check reads the file.
+            for rules in [
+                r#"{"filesystem":{"allow":[{"path":"/tmp/a","access":"read"}]}}"#,
+                r#"{"filesystem":{"allow":[{"path":"/tmp/a","access":"read"},{"path":"/tmp/b","access":"read"}]}}"#,
+            ] {
+                std::fs::write(&declarative, rules).expect("rewrite the policy");
+                let _ = store.merged_for(&ctx);
+                let reloaded = catch_up(connection, &store, known).await;
+                assert_ne!(reloaded, known, "a rewritten policy file must change the generation");
+                known = reloaded;
+            }
+
+            // An edit nobody asks about is published by the periodic look at
+            // the loaded policy files.
+            std::fs::write(&declarative, r#"{"filesystem":{"allow":[]}}"#)
+                .expect("rewrite the policy");
+            store.observe_policy_files();
+            let observed = catch_up(connection, &store, known).await;
+            assert_ne!(observed, known, "an observed policy edit must change the generation");
+            known = observed;
+
+            // Reading a context's policy files for the first time changes no
+            // earlier answer.
+            let other_home = dir.path().join("other-home");
+            let other = ResolvedRequestContext {
+                paths: SandboxPaths::new(&other_home, &other_home, other_home.join("project")),
+                ..ctx.clone()
+            };
+            let _ = store.merged_for(&other);
+            assert_eq!(
+                store.decision_generation.current(),
+                known,
+                "a first load must not retire what subscribers cached"
+            );
+        })
+        .await
+        .expect("the subscription must not hang");
     }
 }

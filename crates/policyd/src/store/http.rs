@@ -119,9 +119,11 @@ impl PolicyStore {
                 return Some(Verdict::denied(VerdictSource::User));
             }
             if inner.session.http_once_deny.remove(&key) {
+                self.decision_generation.bump();
                 return Some(Verdict::denied(VerdictSource::User));
             }
             if inner.session.http_once_allow.remove(&key) {
+                self.decision_generation.bump();
                 return Some(Verdict::allowed(VerdictSource::Scope(ApprovalScope::Once)));
             }
             let allowed = session_ids.iter().any(|session_id| {
@@ -302,6 +304,7 @@ impl PolicyStore {
             board
                 .queue
                 .enqueue(&id.to_string(), slot, created_at, &board.pending);
+            board.changed.send_replace(());
             id
         };
 
@@ -429,7 +432,7 @@ impl PolicyStore {
 
         if waiters.is_empty() {
             inner.pending.http_futures.remove(&pending_id);
-            inner.pending.pending.remove(&pending_id.to_string());
+            inner.pending.take(&pending_id.to_string());
         }
 
         Some(waiter.tx)
@@ -441,10 +444,9 @@ impl PolicyStore {
                 .proxy_session
                 .as_ref()
                 .is_some_and(|session| session.token == waiter.proxy_session)
-            && inner.proxy_flows.values().any(|flow| {
-                flow.connection_id.is_some()
-                    && flow.attribution_token.as_ref() == Some(&waiter.attribution_token)
-            })
+            && inner
+                .flow_for_token(&waiter.attribution_token)
+                .is_some_and(|flow| flow.connection_id.is_some())
     }
 
     /// Resolve a pending HTTP ID. `once` releases all live waiters already
@@ -458,8 +460,7 @@ impl PolicyStore {
     ) -> bool {
         let mut inner = self.inner.lock().await;
 
-        let Some(Pending::Http(pending)) = inner.pending.pending.remove(&pending_id.to_string())
-        else {
+        let Some(Pending::Http(pending)) = inner.pending.take(&pending_id.to_string()) else {
             return false;
         };
 

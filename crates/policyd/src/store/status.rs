@@ -15,7 +15,7 @@ impl PolicyStore {
 
         StatusReply {
             ok: true,
-            merged,
+            merged: Policy::clone(&merged),
             pending,
         }
     }
@@ -50,7 +50,10 @@ impl PolicyStore {
             .collect()
     }
 
-    pub(crate) async fn merged_for_async(self: &Arc<Self>, ctx: &ResolvedRequestContext) -> Policy {
+    pub(crate) async fn merged_for_async(
+        self: &Arc<Self>,
+        ctx: &ResolvedRequestContext,
+    ) -> Arc<Policy> {
         let store = Arc::clone(self);
         let ctx = ctx.clone();
 
@@ -58,7 +61,7 @@ impl PolicyStore {
             .await
             .unwrap_or_else(|err| {
                 tracing::error!(error = %err, "merged_for worker panicked");
-                Policy::default()
+                Arc::default()
             })
     }
 

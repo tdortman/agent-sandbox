@@ -675,6 +675,7 @@ async fn connect_and_register_ui(
     project: &Path,
     home: &Path,
     sandbox_session_id: &str,
+    pending_withdrawals: bool,
 ) -> RegisteredUi {
     let stream = connect_when_ready(host_socket).await;
     let (read, mut write) = stream.into_split();
@@ -683,6 +684,7 @@ async fn connect_and_register_ui(
     let register = serde_json::json!({
         "op": "register_ui",
         "ui_client": "test-ui",
+        "pending_withdrawals": pending_withdrawals,
         "ctx": {
             "cwd": project,
             "home": home,
@@ -761,7 +763,7 @@ async fn interactive_secret_approval_covers_six_scopes_dedup_settlement_and_vali
         reader: mut ui_reader,
         _writer: _ui_writer,
         session_id: ui_session_id,
-    } = connect_and_register_ui(&host_socket, &project, &home, "sandbox-codex").await;
+    } = connect_and_register_ui(&host_socket, &project, &home, "sandbox-codex", false).await;
 
     // 1. Missing PID fails closed when undecided in interactive mode.
     let no_pid_reply = rpc_line(
@@ -1155,6 +1157,181 @@ async fn interactive_secret_approval_covers_six_scopes_dedup_settlement_and_vali
     assert_eq!(
         proj_pkg_policy.secrets.allow[0].target.access,
         SecretAccess::ReadWrite
+    );
+
+    server.abort();
+}
+
+const SECRET_TIMED_OUT: &str =
+    "agent-sandbox: secret approval timed out (no response from policy UI)";
+
+/// Two prompts queue while no policy UI is connected. A UI registering over
+/// the host socket ends both waits for a UI at once, and the first prompt
+/// leaving the board opens the window of the one queued behind it.
+#[tokio::test]
+async fn ui_registration_and_the_prompt_ahead_leaving_end_the_waits_of_queued_prompts() {
+    let root = tempdir().expect("temporary directory");
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(project.join(".agent-sandbox/packages")).expect("create project dirs");
+    std::fs::create_dir_all(home.join(".config/agent-sandbox/packages")).expect("create home dirs");
+
+    let window = Duration::from_secs(2);
+    let mut args = test_args(root.path());
+    args.interactive_approval = true;
+    args.approval_timeout = window;
+
+    let host_socket = args.host_socket.clone();
+    let store = Arc::new(PolicyStore::new(args));
+    let server = tokio::spawn(PolicyServer::new(Arc::clone(&store)).run());
+
+    let request = |service: &str| {
+        let store = Arc::clone(&store);
+
+        let request = SecretRequest {
+            partition: SecretPartition::Host,
+            collection: "kdewallet".into(),
+            is_default_collection: true,
+            attributes: BTreeMap::from([("service".into(), service.into())]),
+            label: service.into(),
+            access: SecretAccess::Read,
+            operation: SecretOperation::GetSecret,
+            replace: false,
+            batch: None,
+        };
+
+        // No pid: a prompt freezes the requester's agent scope and fails
+        // closed for a pid outside one, such as the test runner.
+        let ctx = ResolvedRequestContext {
+            paths: SandboxPaths::from_wire(
+                Some(project.clone()),
+                Some(home.clone()),
+                Some(project.clone()),
+            ),
+            ids: ProcessIds::from_options(None, Some(1000)),
+            sandbox_session_id: Some("sandbox-codex".into()),
+            package: Some("codex".into()),
+        };
+
+        async move { store.request_secret_approval(request, ctx).await }
+    };
+
+    // Both requests are waiting for a UI by the time one registers.
+    let mut prompts = tokio::task::JoinSet::new();
+
+    for service in ["one", "other"] {
+        prompts.spawn(request(service));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let registering = std::time::Instant::now();
+    let _ui = connect_and_register_ui(&host_socket, &project, &home, "sandbox-codex", false).await;
+
+    // Nobody decides, so each prompt times out one window after its turn
+    // began: the first turn at the registration, the second when the first
+    // prompt left.
+    for turn in 1..=2 {
+        let reply = tokio::time::timeout(Duration::from_secs(15), prompts.join_next())
+            .await
+            .expect("a queued prompt never got its turn")
+            .expect("two prompts were queued")
+            .expect("request task");
+
+        assert_eq!(reply.error.as_deref(), Some(SECRET_TIMED_OUT));
+
+        let waited = registering.elapsed();
+
+        assert!(
+            waited >= window * turn,
+            "turn {turn} ended early, after {waited:?}"
+        );
+
+        assert!(
+            waited < window * turn + window / 2,
+            "turn {turn} began late and ended after {waited:?}"
+        );
+    }
+
+    server.abort();
+}
+
+/// A pending that times out is withdrawn from the UI clients that registered
+/// for it, and from no other: a client that did not could not decode the
+/// push and would drop the connection.
+#[tokio::test]
+async fn a_pending_leaving_the_board_is_withdrawn_from_clients_that_registered_for_it() {
+    let root = tempdir().expect("temporary directory");
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(project.join(".agent-sandbox/packages")).expect("create project dirs");
+    std::fs::create_dir_all(home.join(".config/agent-sandbox/packages")).expect("create home dirs");
+
+    let mut args = test_args(root.path());
+    args.interactive_approval = true;
+
+    let host_socket = args.host_socket.clone();
+    let store = Arc::new(PolicyStore::new(args));
+    let server = tokio::spawn(PolicyServer::new(Arc::clone(&store)).run());
+
+    // The prompt goes to the lowest-numbered UI, so the one that cannot
+    // decode a withdrawal registers first.
+    let mut old_ui =
+        connect_and_register_ui(&host_socket, &project, &home, "sandbox-codex", false).await;
+    let mut new_ui =
+        connect_and_register_ui(&host_socket, &project, &home, "sandbox-codex", true).await;
+
+    let request = SecretRequest {
+        partition: SecretPartition::Host,
+        collection: "kdewallet".into(),
+        is_default_collection: true,
+        attributes: BTreeMap::from([("service".into(), "withdrawn".into())]),
+        label: "withdrawn".into(),
+        access: SecretAccess::Read,
+        operation: SecretOperation::GetSecret,
+        replace: false,
+        batch: None,
+    };
+
+    // No pid: a prompt freezes the requester's agent scope and fails closed
+    // for a pid outside one, such as the test runner.
+    let ctx = ResolvedRequestContext {
+        paths: SandboxPaths::from_wire(
+            Some(project.clone()),
+            Some(home.clone()),
+            Some(project.clone()),
+        ),
+        ids: ProcessIds::from_options(None, Some(1000)),
+        sandbox_session_id: Some("sandbox-codex".into()),
+        package: Some("codex".into()),
+    };
+
+    let waiter = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.request_secret_approval(request, ctx).await }
+    });
+
+    let prompt = read_ui_push(&mut old_ui.reader).await;
+    assert_eq!(prompt["type"], "secret_request");
+
+    // Nobody decides, so the request times out and leaves the board.
+    let withdrawn = read_ui_push(&mut new_ui.reader).await;
+    assert_eq!(withdrawn["type"], "pending_withdrawn");
+    assert_eq!(withdrawn["id"], prompt["id"]);
+
+    let reply = waiter.await.expect("waiter join");
+    assert_eq!(reply.error.as_deref(), Some(SECRET_TIMED_OUT));
+
+    let mut extra = String::new();
+
+    let heard = tokio::time::timeout(
+        Duration::from_millis(300),
+        old_ui.reader.read_line(&mut extra),
+    )
+    .await;
+
+    assert!(
+        heard.is_err(),
+        "a client that did not register for withdrawals was sent {extra:?}"
     );
 
     server.abort();

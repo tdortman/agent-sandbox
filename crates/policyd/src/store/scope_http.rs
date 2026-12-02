@@ -258,6 +258,9 @@ impl PolicyStore {
                     inner.session.http_once_allow.remove(&key);
                     inner.session.http_once_deny.remove(&key);
                 }
+
+                drop(inner);
+                self.decision_generation.bump();
             }
         } else {
             for pending_id in pending_ids {

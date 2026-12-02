@@ -129,27 +129,13 @@ impl RpcConnection {
     /// Returns [`RpcClientError::InvalidJson`] if serialization fails, or
     /// [`RpcClientError::Io`] if the write fails.
     pub async fn write_request(&mut self, req: &RpcRequest) -> Result<(), RpcClientError> {
-        self.write_line(serde_json::to_string(req)? + "\n").await
+        self.write_line(&(serde_json::to_string(req)? + "\n")).await
     }
 
-    async fn write_line(&mut self, line: String) -> Result<(), RpcClientError> {
+    async fn write_line(&mut self, line: &str) -> Result<(), RpcClientError> {
         self.writer.write_all(line.as_bytes()).await?;
         self.writer.flush().await?;
         Ok(())
-    }
-
-    /// Write a request that asks policyd for heartbeat lines while it works.
-    async fn write_request_with_heartbeat(
-        &mut self,
-        req: &RpcRequest,
-    ) -> Result<(), RpcClientError> {
-        let mut value = serde_json::to_value(req)?;
-
-        if let Some(object) = value.as_object_mut() {
-            object.insert(HEARTBEAT_FIELD.to_owned(), true.into());
-        }
-
-        self.write_line(value.to_string() + "\n").await
     }
 
     /// Read the next message from the connection.
@@ -197,7 +183,7 @@ impl RpcConnection {
     /// Returns any error from writing the request or
     /// [`read_message`](Self::read_message).
     pub async fn request(&mut self, req: RpcRequest) -> Result<RpcReply, RpcClientError> {
-        self.write_request_with_heartbeat(&req).await?;
+        self.write_line(&heartbeat_line(&req)?).await?;
         self.read_reply(None).await
     }
 
@@ -216,11 +202,36 @@ impl RpcConnection {
         req: RpcRequest,
         silence: Duration,
     ) -> Result<RpcReply, RpcClientError> {
-        time::timeout(silence, self.write_request_with_heartbeat(&req))
+        self.request_line_within(&heartbeat_line(&req)?, silence)
+            .await
+    }
+
+    /// [`request_within`](Self::request_within) for a request already
+    /// serialized by [`heartbeat_line`].
+    async fn request_line_within(
+        &mut self,
+        line: &str,
+        silence: Duration,
+    ) -> Result<RpcReply, RpcClientError> {
+        time::timeout(silence, self.write_line(line))
             .await
             .map_err(|_| RpcClientError::Timeout)??;
         self.read_reply(Some(silence)).await
     }
+}
+
+/// The wire line of `req` asking for heartbeat lines while policyd works.
+fn heartbeat_line(req: &RpcRequest) -> Result<String, RpcClientError> {
+    let mut line = serde_json::to_string(req)?;
+
+    // Every request serializes as a JSON object with its `op` first.
+    let object_end = line.pop();
+    debug_assert_eq!(object_end, Some('}'));
+    line.push_str(",\"");
+    line.push_str(HEARTBEAT_FIELD);
+    line.push_str("\":true}\n");
+
+    Ok(line)
 }
 
 /// Whether the listener on a connected Unix socket runs as a host process
@@ -308,14 +319,12 @@ impl PersistentRpcClient {
         req: RpcRequest,
         timeout: Duration,
     ) -> Result<RpcReply, RpcClientError> {
-        let replay = req.is_replayable().then(|| req.clone());
-        let mut result = self.send(req, timeout).await;
+        let line = heartbeat_line(&req)?;
+        let mut result = self.send(&line, timeout).await;
 
-        if matches!(result, Err(RpcClientError::Closed))
-            && let Some(req) = replay
-        {
+        if matches!(result, Err(RpcClientError::Closed)) && req.is_replayable() {
             self.connection = ClientConnection::Disconnected;
-            result = self.send(req, timeout).await;
+            result = self.send(&line, timeout).await;
         }
 
         if result.is_err() {
@@ -346,15 +355,11 @@ impl PersistentRpcClient {
         }
     }
 
-    async fn send(
-        &mut self,
-        req: RpcRequest,
-        timeout: Duration,
-    ) -> Result<RpcReply, RpcClientError> {
+    async fn send(&mut self, line: &str, timeout: Duration) -> Result<RpcReply, RpcClientError> {
         let connection = time::timeout(timeout, self.ensure_connected())
             .await
             .map_err(|_| RpcClientError::Timeout)??;
-        connection.request_within(req, timeout).await
+        connection.request_line_within(line, timeout).await
     }
 }
 
@@ -405,6 +410,21 @@ mod tests {
 
     const ALLOWED_REPLY: &[u8] = br#"{"result":"check","ok":true,"allowed":true,"source":"allow"}
 "#;
+
+    /// The heartbeat opt-in is one extra field on whatever the request
+    /// serializes to, for requests with and without fields of their own.
+    #[test]
+    fn heartbeat_line_is_the_request_with_the_heartbeat_field() {
+        for req in [request(), RpcRequest::PublishNetworkGrants] {
+            let line = super::heartbeat_line(&req).expect("encode request");
+            assert!(line.ends_with("}\n"), "one line: {line:?}");
+
+            let mut expected = serde_json::to_value(&req).expect("request value");
+            expected[super::HEARTBEAT_FIELD] = true.into();
+            let sent: serde_json::Value = serde_json::from_str(&line).expect("sent JSON");
+            assert_eq!(sent, expected);
+        }
+    }
 
     #[tokio::test]
     async fn persistent_client_reuses_one_connection() {

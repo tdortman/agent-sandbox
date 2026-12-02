@@ -38,7 +38,7 @@ use super::{
     prompt_queue::{PromptSlot, scope_of},
     resource::ResourceApproval,
     secrets::SecretApproval,
-    state::{PendingBoard, PolicyDecisionState},
+    state::{PendingBoard, PolicyDecisionState, Withdrawal},
     types::{
         MAX_PENDING_APPROVALS, MAX_WAITERS_PER_PENDING, Pending, PolicyStore, VerdictEntry,
         enforce_verdict_cache_limit,
@@ -56,10 +56,6 @@ pub(super) const TOO_MANY_PENDING: &str = "agent-sandbox: too many pending appro
 /// approval requests in flight it may have.
 pub(super) const TOO_MANY_SANDBOX_PENDING: &str =
     "agent-sandbox: too many pending approvals for this sandbox";
-
-/// How often a queued wait checks whether it has reached the head of its
-/// owner's queue.
-const QUEUE_POLL: Duration = Duration::from_millis(100);
 
 /// Why a verdict wait ended without a verdict. `C` is what the wait's cancel
 /// signal yields, so a wait with no cancel signal has no cancelled exit.
@@ -320,6 +316,7 @@ impl PendingBoard {
         let pending = make(id.clone(), created_at);
         self.pending.insert(id.clone(), pending.clone());
         self.queue.enqueue(&id, slot, created_at, &self.pending);
+        self.changed.send_replace(());
         Some(pending)
     }
 
@@ -373,7 +370,7 @@ impl PendingBoard {
         waiters: fn(&mut Self) -> &mut HashMap<String, W>,
         pending_id: &str,
     ) {
-        self.pending.remove(pending_id);
+        self.take(pending_id);
         waiters(self).remove(pending_id);
     }
 
@@ -395,7 +392,46 @@ impl PendingBoard {
 
         if senders.is_empty() {
             waiting.remove(pending_id);
-            self.pending.remove(pending_id);
+            self.take(pending_id);
+        }
+    }
+
+    /// Take `pending_id` off the board and withdraw its UI prompts; `None`
+    /// when it is not queued.
+    pub(super) fn take(&mut self, pending_id: &str) -> Option<Pending> {
+        self.lift(pending_id).inspect(|pending| {
+            self.withdraw(Withdrawal::of(pending));
+        })
+    }
+
+    /// Take `pending_id` off the board and leave its UI prompts standing:
+    /// for a pending a decision is applied to, which goes back when the
+    /// decision fails.
+    pub(super) fn lift(&mut self, pending_id: &str) -> Option<Pending> {
+        self.pending.remove(pending_id).inspect(|_| {
+            self.changed.send_replace(());
+        })
+    }
+
+    /// Queue the withdrawal of the UI prompts of a pending that left the
+    /// board for good.
+    pub(super) fn withdraw(&mut self, departed: Withdrawal) {
+        self.departed.push(departed);
+        self.departures.notify_one();
+    }
+
+    /// Queue a taken pending again.
+    fn put_back(&mut self, pending: Pending) {
+        self.pending.insert(pending.id().to_owned(), pending);
+        self.changed.send_replace(());
+    }
+}
+
+impl Withdrawal {
+    pub(super) fn of(pending: &Pending) -> Self {
+        Self {
+            id: pending.id().to_owned(),
+            route: PolicyStore::route_for_pending(pending),
         }
     }
 }
@@ -428,6 +464,10 @@ impl PolicyStore {
         tokio::pin!(rx);
         tokio::pin!(cancel);
 
+        // Subscribed before the first look, so a registration between a look
+        // and the wait for the next one still ends that wait.
+        let mut ui_registered = self.ui_registered.subscribe();
+
         loop {
             let registered = self.has_ui_for_context(ctx).await;
             on_ui_poll(registered);
@@ -444,7 +484,8 @@ impl PolicyStore {
 
             tokio::select! {
                 biased;
-                () = time::sleep((ui_deadline - now).min(Duration::from_millis(50))) => {}
+                _ = ui_registered.changed() => {}
+                () = time::sleep(ui_deadline - now) => {}
                 verdict = &mut rx => return verdict.map_err(|_| VerdictExit::ChannelClosed),
                 cancelled = &mut cancel => return Err(VerdictExit::Cancelled(cancelled)),
             }
@@ -452,8 +493,16 @@ impl PolicyStore {
 
         let queued_wait = async {
             let reached_head = async {
+                // Subscribed before the first look, so a change between a
+                // look and the wait for the next one still ends that wait.
+                let mut board_changed = self.inner.lock().await.pending.changed.subscribe();
+                let mut sessions_changed = self.sandbox_sessions.changed.subscribe();
+
                 while !self.is_queue_head(pending_id).await {
-                    time::sleep(QUEUE_POLL).await;
+                    tokio::select! {
+                        _ = board_changed.changed() => {}
+                        _ = sessions_changed.changed() => {}
+                    }
                 }
             };
 
@@ -764,7 +813,7 @@ impl PolicyStore {
         let id = K::id(&pending);
 
         // A concurrent decision may have taken the pending first.
-        let taken = self.inner.lock().await.pending.pending.remove(id).is_some();
+        let taken = self.inner.lock().await.pending.take(id).is_some();
 
         if !taken {
             return;
@@ -777,8 +826,7 @@ impl PolicyStore {
 
     /// Queue a taken pending again: the decision on it was not applied.
     pub(super) async fn put_back(&self, pending: Pending) {
-        let id = pending.id().to_owned();
-        self.inner.lock().await.pending.pending.insert(id, pending);
+        self.inner.lock().await.pending.put_back(pending);
     }
 
     /// Apply an approve or deny decision to the pending it names, then
@@ -804,6 +852,8 @@ impl PolicyStore {
             Err(err) => return *err,
         };
 
+        let departed = Withdrawal::of(&taken.pending);
+
         let decision = Decision {
             wire: taken.wire,
             scope: taken.scope,
@@ -823,6 +873,12 @@ impl PolicyStore {
 
         if let Some(pending) = decided.unapplied {
             self.put_back(pending).await;
+        } else {
+            let mut inner = self.inner.lock().await;
+
+            if !inner.pending.pending.contains_key(&departed.id) {
+                inner.pending.withdraw(departed);
+            }
         }
 
         decided.reply
@@ -1335,5 +1391,125 @@ mod tests {
 
         let reply = second.await.expect("request task");
         assert!(reply.verdict.allowed, "got: {reply:?}");
+    }
+
+    /// With the clock paused, the time a window takes is exactly the timers
+    /// it set: a wait that only checked on a tick would start it late.
+    #[tokio::test(start_paused = true)]
+    async fn queued_prompt_window_opens_the_moment_the_one_ahead_is_answered() {
+        let timeout = Duration::from_millis(400);
+        let store = store(timeout);
+        let _ui = register_ui(&store).await;
+
+        let first = request(&store, "Read");
+        let first_id = queued(&store, 1).await.remove(0);
+        let second = request(&store, "Write");
+        queued(&store, 2).await;
+
+        let reply = approve(&store, &first_id, ApprovalScope::Once, target("Read")).await;
+        assert!(reply.scope_succeeded(), "got: {reply:?}");
+        let answered = tokio::time::Instant::now();
+
+        assert!(first.await.expect("request task").verdict.allowed);
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the queued prompt never reached the head")
+            .expect("request task");
+
+        let waited = answered.elapsed();
+
+        assert_eq!(reply.error.as_deref(), Some(D_BUS_TIMED_OUT));
+        assert!(waited >= timeout, "the window was cut short: {waited:?}");
+
+        assert!(
+            waited < timeout + Duration::from_millis(50),
+            "the window opened late: {waited:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verdict_wait_proceeds_as_soon_as_a_ui_registers() {
+        let store = store(Duration::from_secs(30));
+        let heard = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
+        let (_verdict, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let wait = tokio::spawn({
+            let store = Arc::clone(&store);
+            let heard = Arc::clone(&heard);
+
+            async move {
+                let _ = store
+                    .wait_for_verdict_or(
+                        &ctx(),
+                        "dbus:unqueued",
+                        rx,
+                        std::future::pending::<std::convert::Infallible>(),
+                        |registered| {
+                            if registered {
+                                heard
+                                    .lock()
+                                    .expect("heard")
+                                    .get_or_insert(tokio::time::Instant::now());
+                            }
+                        },
+                    )
+                    .await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(heard.lock().expect("heard").is_none());
+
+        let (_ui, writer) = UnixStream::pair().expect("unix stream pair");
+        let (_, writer) = writer.into_split();
+
+        let handle = crate::store::types::UiClientHandle {
+            id: 1,
+            writer: Arc::new(Mutex::new(writer)),
+        };
+
+        let registered = tokio::time::Instant::now();
+
+        store
+            .start_ui_session(
+                &handle,
+                crate::server::peer::ClientPeer {
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                },
+                UiSessionContext {
+                    cwd: Some("/repo".into()),
+                    home: Some("/home/user".into()),
+                    project_root: Some("/repo".into()),
+                    sandbox_session_id: Some(SANDBOX_SESSION.into()),
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+            .await;
+
+        // Looked at on a 1 ms tick, which says nothing of when it was heard.
+        for _ in 0..200 {
+            if heard.lock().expect("heard").is_some() {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let heard = heard
+            .lock()
+            .expect("heard")
+            .expect("the registration was never heard");
+        wait.abort();
+
+        assert!(
+            heard.duration_since(registered) < Duration::from_millis(10),
+            "the registration was heard {:?} late",
+            heard.duration_since(registered)
+        );
     }
 }

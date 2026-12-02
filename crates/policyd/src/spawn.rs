@@ -6,6 +6,7 @@ use std::{
     hash::BuildHasher,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -18,6 +19,10 @@ use crate::{
 };
 
 const MAX_UI_SPAWN_THROTTLES: usize = 1024;
+
+/// Launch times of recent policy UI spawns by throttle key, shared with the
+/// tasks that clear a key when its UI exits at once.
+pub(crate) type SpawnThrottle = Arc<Mutex<HashMap<String, Instant>>>;
 
 /// Build the environment for a spawned policy UI: base HOME/USER vars plus the
 /// sandbox policy socket and any session/project context, forwarding UI
@@ -109,13 +114,9 @@ impl PolicyStore {
         let cwd = spawn.cwd.map(PathBuf::from);
         let project_root = spawn.project_root.map(PathBuf::from);
         let uid = spawn.uid;
+        let throttle = Arc::clone(&self.ui_spawn_last);
 
-        let mut throttle = {
-            let inner = self.inner.lock().await;
-            inner.ui_spawn_last.clone()
-        };
-
-        let throttle = match tokio::task::spawn_blocking(move || {
+        let launched = match tokio::task::spawn_blocking(move || {
             let spawn = UiSpawnContext {
                 has_matching_ui: false,
                 sandbox_session_id: sandbox_session_id.as_deref(),
@@ -125,20 +126,21 @@ impl PolicyStore {
                 project_root: project_root.as_deref(),
             };
 
-            maybe_spawn_ui(&args, &mut throttle, &spawn);
-            throttle
+            let mut throttle = throttle.lock().unwrap_or_else(PoisonError::into_inner);
+            maybe_spawn_ui(&args, &mut throttle, &spawn)
         })
         .await
         {
-            Ok(throttle) => throttle,
+            Ok(launched) => launched,
             Err(err) => {
                 tracing::warn!(error = %err, "policy UI spawn worker panicked");
                 return;
             }
         };
 
-        let mut inner = self.inner.lock().await;
-        inner.ui_spawn_last = throttle;
+        if let Some(launched) = launched {
+            tokio::spawn(report_launch(Arc::clone(&self.ui_spawn_last), launched));
+        }
     }
 
     /// Resolve the uid to run the policy UI as and spawn it when `ui_ready`
@@ -201,25 +203,35 @@ impl PolicyStore {
     }
 }
 
-/// Spawn the policy UI (throttled to the key built from uid, session and paths)
-/// when no matching UI is connected.
+/// A policy UI that was just launched, waiting for [`report_launch`] to
+/// tell an immediate exit from a start.
+pub struct LaunchedUi {
+    child: tokio::process::Child,
+    spawn_key: String,
+    uid: u32,
+    user: String,
+    notify: Option<Command>,
+}
+
+/// Launch the policy UI when no matching UI is connected, throttled to the
+/// key built from uid, session and paths.
 ///
-/// Child spawn and wait errors are logged and swallowed by the caller.
+/// The launch is not waited on: the returned [`LaunchedUi`] is reported on off
+/// the caller's path. Spawn errors are logged and yield `None`.
+///
+/// Must run inside a tokio runtime.
 pub fn maybe_spawn_ui<S: BuildHasher>(
     args: &PolicydArgs,
     ui_spawn_last: &mut HashMap<String, Instant, S>,
     spawn: &UiSpawnContext<'_>,
-) {
-    let Some(cmd) = args
+) -> Option<LaunchedUi> {
+    let cmd = args
         .ui_spawn_cmd
         .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-    else {
-        return;
-    };
+        .map(|p| p.to_string_lossy().into_owned())?;
 
     if spawn.has_matching_ui {
-        return;
+        return None;
     }
 
     let Some(uid) = spawn.uid.filter(|u| *u > 0) else {
@@ -229,7 +241,7 @@ pub fn maybe_spawn_ui<S: BuildHasher>(
             "cannot spawn policy UI (missing uid)"
         );
 
-        return;
+        return None;
     };
 
     let spawn_key = format!(
@@ -246,37 +258,89 @@ pub fn maybe_spawn_ui<S: BuildHasher>(
         .get(&spawn_key)
         .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(10))
     {
-        return;
+        return None;
     }
 
     ui_spawn_last.insert(spawn_key.clone(), now);
     evict_oldest(ui_spawn_last, MAX_UI_SPAWN_THROTTLES, |instant| *instant);
 
     let Ok(Some(user)) = User::from_uid(nix::unistd::Uid::from_raw(uid)) else {
-        return;
+        return None;
     };
 
     let Some(runuser) = tool_path("AGENT_SANDBOX_RUNUSER", "runuser") else {
         tracing::warn!("cannot spawn policy UI (runuser not found)");
-        return;
+        return None;
     };
 
-    let mut command = build_ui_spawn_command(&runuser, args, &cmd, &user, uid, spawn);
-    let spawn_result = command.spawn();
+    let command = build_ui_spawn_command(&runuser, args, &cmd, &user, uid, spawn);
 
-    let Ok(mut child) = spawn_result else {
-        if let Err(err) = spawn_result {
+    // Reaped by tokio's orphan queue when dropped, however long it lives.
+    let child = match tokio::process::Command::from(command).spawn() {
+        Ok(child) => child,
+        Err(err) => {
             tracing::warn!(uid, error = %err, "policy UI spawn failed");
+            return None;
         }
-
-        return;
     };
 
-    std::thread::sleep(Duration::from_millis(100));
+    let notify = tool_path("AGENT_SANDBOX_NOTIFY_SEND", "notify-send").map(|notify| {
+        let env = ui_spawn_env(
+            args,
+            &user,
+            uid,
+            spawn.home,
+            spawn.cwd,
+            spawn.project_root,
+            spawn.sandbox_session_id,
+        );
 
-    match child.try_wait() {
-        Ok(Some(status)) => {
-            ui_spawn_last.remove(&spawn_key);
+        let mut command = Command::new(&runuser);
+
+        command
+            .args([
+                "-p",
+                "-u",
+                &user.name,
+                "--",
+                &notify,
+                "agent-sandbox",
+                "Approval needed. Respond to the policy prompt.",
+            ])
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        command
+    });
+
+    Some(LaunchedUi {
+        child,
+        spawn_key,
+        uid,
+        user: user.name,
+        notify,
+    })
+}
+
+/// How long a launched UI may take to exit for the launch to count as
+/// failed.
+const UI_EARLY_EXIT_WINDOW: Duration = Duration::from_millis(100);
+
+/// Wait up to [`UI_EARLY_EXIT_WINDOW`] for the launched UI to exit. An early
+/// exit clears its spawn throttle entry, so the next request launches
+/// another; a UI still running is announced with a desktop notification.
+async fn report_launch(throttle: SpawnThrottle, mut launched: LaunchedUi) {
+    let uid = launched.uid;
+
+    match tokio::time::timeout(UI_EARLY_EXIT_WINDOW, launched.child.wait()).await {
+        Ok(Ok(status)) => {
+            throttle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&launched.spawn_key);
+
             tracing::warn!(
                 uid,
                 exit_code = ?status.code(),
@@ -284,39 +348,16 @@ pub fn maybe_spawn_ui<S: BuildHasher>(
             );
         }
 
-        Ok(None) => {
-            tracing::info!(uid, user = %user.name, "spawned policy UI");
-
-            if let Some(notify) = tool_path("AGENT_SANDBOX_NOTIFY_SEND", "notify-send") {
-                let env = ui_spawn_env(
-                    args,
-                    &user,
-                    uid,
-                    spawn.home,
-                    spawn.cwd,
-                    spawn.project_root,
-                    spawn.sandbox_session_id,
-                );
-                let _ = Command::new(&runuser)
-                    .args([
-                        "-p",
-                        "-u",
-                        &user.name,
-                        "--",
-                        &notify,
-                        "agent-sandbox",
-                        "Approval needed. Respond to the policy prompt.",
-                    ])
-                    .envs(env)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-            }
+        Ok(Err(err)) => {
+            tracing::warn!(uid, error = %err, "policy UI spawn wait failed");
         }
 
-        Err(err) => {
-            tracing::warn!(uid, error = %err, "policy UI spawn wait failed");
+        Err(_) => {
+            tracing::info!(uid, user = %launched.user, "spawned policy UI");
+
+            if let Some(notify) = launched.notify.take() {
+                let _ = tokio::process::Command::from(notify).spawn();
+            }
         }
     }
 }
@@ -423,5 +464,51 @@ mod tests {
         let debug = format!("{command:?}");
         assert!(!debug.contains("agent-sandbox-ui.log"));
         assert!(debug.contains("runuser"));
+    }
+
+    fn launched(script: &str, key: &str) -> LaunchedUi {
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn the stand-in UI");
+
+        LaunchedUi {
+            child,
+            spawn_key: key.into(),
+            uid: 1000,
+            user: "user".into(),
+            notify: None,
+        }
+    }
+
+    fn throttled(key: &str) -> SpawnThrottle {
+        Arc::new(Mutex::new(HashMap::from([(
+            key.to_owned(),
+            Instant::now(),
+        )])))
+    }
+
+    #[tokio::test]
+    async fn a_ui_that_exits_at_once_lets_the_next_request_launch_another() {
+        let throttle = throttled("early");
+        let started = Instant::now();
+
+        report_launch(Arc::clone(&throttle), launched("exit 3", "early")).await;
+
+        assert!(throttle.lock().expect("throttle").is_empty());
+        assert!(
+            started.elapsed() < UI_EARLY_EXIT_WINDOW,
+            "waited out the window"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ui_that_keeps_running_stays_throttled() {
+        let throttle = throttled("running");
+
+        report_launch(Arc::clone(&throttle), launched("exec sleep 30", "running")).await;
+
+        assert!(throttle.lock().expect("throttle").contains_key("running"));
     }
 }

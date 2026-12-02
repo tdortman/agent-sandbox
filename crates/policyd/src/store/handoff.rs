@@ -224,6 +224,11 @@ impl PolicyStore {
                     .into_iter()
                     .map(|flow| (flow.registration.flow().clone(), flow)),
             );
+            for (key, flow) in &inner.proxy_flows {
+                if let Some(token) = &flow.attribution_token {
+                    inner.flow_by_token.insert(token.clone(), key.clone());
+                }
+            }
         }
 
         for session in handoff.ui_sessions {

@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
 };
@@ -98,6 +99,20 @@ pub enum RpcReply {
 
     /// Result of claiming a network flow attribution.
     FlowClaim(FlowClaimReply),
+
+    /// The cgroups policyd holds frozen: the reply to a subscription, and
+    /// each later publication on the subscribed connection.
+    FrozenCgroups {
+        /// Every cgroup with a freeze requested on it.
+        cgroups: BTreeSet<PathBuf>,
+    },
+
+    /// Policyd's decision generation: the reply to a subscription, and each
+    /// later publication on the subscribed connection.
+    DecisionGeneration {
+        /// Opaque; compared for equality only.
+        generation: u64,
+    },
 
     /// Filesystem access check result.
     FilesystemCheck(FilesystemCheckReply),
@@ -249,8 +264,7 @@ impl VerdictSource {
         }
     }
 
-    /// Whether an allow from this source may be replayed from a cache for an
-    /// IP-literal destination.
+    /// Whether an allow from this source may be replayed from a cache.
     ///
     /// Replayable: the static policy layers, whose revocation retires the
     /// cache. Not replayable:

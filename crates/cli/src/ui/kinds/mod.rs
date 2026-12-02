@@ -19,12 +19,12 @@ use super::prompt::{ClientContext, Origin, Prompt};
 ///
 /// Network, elevation, filesystem and resource pushes carry no sandbox
 /// session; they settle under the client's own. D-Bus and HTTP pushes name
-/// theirs.
-pub fn prompt_for(client: &ClientContext<'_>, push: UiPush) -> Prompt {
+/// theirs. A withdrawal is not a prompt: `None`.
+pub fn prompt_for(client: &ClientContext<'_>, push: UiPush) -> Option<Prompt> {
     let session_id = client.session_id;
     let own_sandbox_session = client.sandbox_session_id.map(str::to_owned);
 
-    match push {
+    let prompt = match push {
         UiPush::NetworkRequest {
             id,
             host,
@@ -199,7 +199,11 @@ pub fn prompt_for(client: &ClientContext<'_>, push: UiPush) -> Prompt {
             ),
             request,
         ),
-    }
+
+        UiPush::PendingWithdrawn { .. } => return None,
+    };
+
+    Some(prompt)
 }
 
 /// Working directory, home and project root a push reports for its

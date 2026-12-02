@@ -139,12 +139,10 @@ struct FakePolicyd {
     _dir: tempfile::TempDir,
     socket: PathBuf,
     requests: Arc<Mutex<Vec<RpcRequest>>>,
-    pending: Arc<Mutex<Vec<PendingSummary>>>,
 }
 
 impl FakePolicyd {
     fn start(pending: Vec<PendingSummary>) -> Self {
-        let pending = Arc::new(Mutex::new(pending));
         let dir = tempfile::tempdir().expect("socket directory");
         let socket = dir.path().join("policy.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake policyd");
@@ -152,7 +150,6 @@ impl FakePolicyd {
 
         thread::spawn({
             let requests = Arc::clone(&requests);
-            let pending = Arc::clone(&pending);
             move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { return };
@@ -169,7 +166,7 @@ impl FakePolicyd {
                         RpcRequest::Status { .. } => RpcReply::Status(StatusReply {
                             ok: true,
                             merged: Policy::default(),
-                            pending: pending.lock().expect("pending").clone(),
+                            pending: pending.clone(),
                         }),
                         _ => RpcReply::Simple(SimpleOkReply::OK),
                     };
@@ -190,14 +187,7 @@ impl FakePolicyd {
             _dir: dir,
             socket,
             requests,
-            pending,
         }
-    }
-
-    /// Stop listing every pending request, as if they were answered
-    /// elsewhere.
-    fn resolve_all(&self) {
-        self.pending.lock().expect("pending").clear();
     }
 
     /// Requests received so far, status checks excluded.
@@ -279,6 +269,7 @@ async fn settle_network_push(policyd: &FakePolicyd, script: &Arc<Script>) {
         &client,
         &Dialogs::new(ScriptedRenderer(Arc::clone(script))),
         network_push(),
+        Withdrawn::default(),
     )
     .await
     .expect("settlement succeeds");
@@ -492,7 +483,7 @@ async fn prompt_for_a_request_settled_while_queued_is_skipped() {
 }
 
 #[tokio::test]
-async fn open_dialog_closes_when_its_request_is_settled_elsewhere() {
+async fn open_dialog_closes_when_its_request_is_withdrawn() {
     let policyd = FakePolicyd::start(vec![pending_network()]);
     let paths = SandboxPaths::new("/work/project", "/home/user", "/work/project");
 
@@ -505,22 +496,30 @@ async fn open_dialog_closes_when_its_request_is_settled_elsewhere() {
 
     let dialogs = Dialogs::new(OpenDialogRenderer);
 
-    let answered_elsewhere = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        policyd.resolve_all();
+    let withdrawn = Withdrawn::default();
+
+    // Open longer than an interval a status poll would have fired in.
+    let withdrawn_by_policyd = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        withdrawn.raise();
     };
 
     let (settled, ()) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
-            handle_push(&client, &dialogs, network_push()),
-            answered_elsewhere
+            handle_push(&client, &dialogs, network_push(), withdrawn.clone()),
+            withdrawn_by_policyd
         )
     })
     .await
-    .expect("the dialog stayed open after its request was settled");
+    .expect("the dialog stayed open after its request was withdrawn");
 
     settled.expect("settlement succeeds");
     assert!(policyd.decisions().is_empty());
+    assert_eq!(
+        policyd.status_checks(),
+        1,
+        "only the check before the dialog opened"
+    );
 }
 
 #[test]

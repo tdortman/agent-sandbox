@@ -54,7 +54,8 @@ pub use types::{
     PendingNetwork, PendingResource, PendingSecret, PolicyStore, PolicydArgs, ProxyCheckId,
     ProxyFlowState, ProxySessionState, TrustedPeer, UiClientHandle, UiSessionContext,
 };
-pub(crate) use types::{SessionRegistrations, evict_oldest};
+pub(crate) use types::{DecisionGeneration, SessionRegistrations, evict_oldest};
+pub(crate) use ui::run_withdrawal_pump;
 
 #[cfg(test)]
 pub(crate) const fn test_args(
@@ -100,10 +101,17 @@ impl PolicyStore {
     /// Create a new [`PolicyStore`] from the given daemon arguments.
     #[must_use]
     pub fn new(args: PolicydArgs) -> Self {
-        let sandbox_sessions = Arc::new(SessionRegistrations::default());
+        let decision_generation = Arc::new(DecisionGeneration::default());
+        let sandbox_sessions =
+            Arc::new(SessionRegistrations::new(Arc::clone(&decision_generation)));
 
         Self {
             args,
+            decision_generation,
+            policy_changes_seen: std::sync::atomic::AtomicU64::new(0),
+            merged_cache: context::MergedPolicyCache::default(),
+            connections: std::sync::Mutex::default(),
+            home_cache: context::HomeCache::default(),
             sandbox_sessions: Arc::clone(&sandbox_sessions),
             lifecycle: lifecycle::ScopeLifecycle::host(sandbox_sessions),
             restart: std::sync::Mutex::new(None),
@@ -113,7 +121,9 @@ impl PolicyStore {
             ),
             network_revocation: std::sync::Mutex::new(None),
             deny_inode_rebuild: tokio::sync::Mutex::new(()),
+            ui_registered: tokio::sync::watch::Sender::default(),
             ui_spawn_lock: tokio::sync::Mutex::new(()),
+            ui_spawn_last: Arc::default(),
             cgroup_freeze: lifecycle::CgroupFreezeManager::new_without_recovery(),
             warned_legacy_secrets_dbus_paths: std::sync::Mutex::new(
                 std::collections::HashSet::new(),
@@ -172,16 +182,21 @@ impl PolicyStore {
         Ok(())
     }
 
+    /// Revoke the kernel-side network grants. Whether or not that succeeds,
+    /// an earlier answer may no longer hold.
     pub(crate) fn revoke_network_grants(&self) -> std::io::Result<()> {
-        let current = self
+        let revoked = self
             .network_revocation
             .lock()
-            .map_err(|_| std::io::Error::other("network revocation lock poisoned"))?;
-        if let Some(revocation) = &*current {
-            revocation.revoke()?;
-        }
-        drop(current);
-        Ok(())
+            .map_err(|_| std::io::Error::other("network revocation lock poisoned"))
+            .and_then(|current| {
+                current
+                    .as_ref()
+                    .map_or(Ok(()), |revocation| revocation.revoke())
+            });
+
+        self.decision_generation.bump();
+        revoked
     }
 
     /// Return the daemon arguments the store was created with.

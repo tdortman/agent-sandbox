@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     path::Path,
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -12,6 +12,7 @@ use tokio::{io::AsyncWriteExt, net::unix::OwnedWriteHalf, sync::Mutex};
 use uuid::Uuid;
 
 use super::{
+    state::Withdrawal,
     types::{
         CLIENT_ID, ConnectionBucket, HANDED_OVER_UI_SESSION_TTL, Pending, PolicyStore, UiClient,
         UiClientHandle, UiSessionContext,
@@ -20,12 +21,42 @@ use super::{
 };
 
 const UI_SPAWN_WAIT: Duration = Duration::from_secs(3);
-const UI_SPAWN_POLL: Duration = Duration::from_millis(25);
 
 /// UI client to notify: the client id plus the shared writer for its socket.
 struct UiNotificationTarget {
     id: u64,
     writer: std::sync::Arc<Mutex<OwnedWriteHalf>>,
+
+    /// Whether the client understands `pending_withdrawn` pushes.
+    withdrawals: bool,
+}
+
+/// Tell the UI clients a pending was prompted on that it left the board,
+/// each time one leaves. Only clients that registered for it hear it.
+pub async fn run_withdrawal_pump(store: Arc<PolicyStore>) {
+    let departures = Arc::clone(&store.inner.lock().await.pending.departures);
+
+    loop {
+        departures.notified().await;
+        let departed = std::mem::take(&mut store.inner.lock().await.pending.departed);
+
+        for Withdrawal { id, route } in departed {
+            let payload = UiPush::PendingWithdrawn { id };
+
+            // One task per client, so one that stopped reading holds up
+            // nobody else.
+            for target in store.ui_notification_targets_for(&route).await {
+                if target.withdrawals {
+                    let store = Arc::clone(&store);
+                    let payload = payload.clone();
+
+                    tokio::spawn(async move {
+                        store.send_to_targets(&payload, &[target]).await;
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl PolicyStore {
@@ -48,7 +79,7 @@ impl PolicyStore {
         UiRoute::from_parts(cwd, project_root, sandbox_session_id)
     }
 
-    fn route_for_pending(pending: &Pending) -> UiRoute {
+    pub(super) fn route_for_pending(pending: &Pending) -> UiRoute {
         Self::route_for_pending_fields(
             pending.cwd(),
             pending.project_root(),
@@ -134,6 +165,7 @@ impl PolicyStore {
             .map(|(id, c)| UiNotificationTarget {
                 id: *id,
                 writer: c.writer.clone(),
+                withdrawals: inner.withdrawal_clients.contains(id),
             })
             .collect();
 
@@ -154,6 +186,7 @@ impl PolicyStore {
         peer: crate::server::peer::ClientPeer,
         context: UiSessionContext,
         resume: Option<&str>,
+        withdrawals: bool,
     ) -> String {
         let mut inner = self.inner.lock().await;
         let mut ctx = context;
@@ -187,7 +220,17 @@ impl PolicyStore {
             writer: handle.writer.clone(),
         });
 
+        if withdrawals {
+            inner.withdrawal_clients.insert(handle.id);
+        }
+
         inner.ui_context_by_session.insert(session_id.clone(), ctx);
+        drop(inner);
+
+        // Session decisions apply only through connected UI sessions, so a
+        // bound or resumed session can change an earlier answer.
+        self.decision_generation.bump();
+        self.ui_registered.send_replace(());
         session_id
     }
 
@@ -199,32 +242,38 @@ impl PolicyStore {
 
     /// Try to reserve a connection slot in `bucket`, returning `false` once
     /// its limit is reached.
-    pub async fn try_acquire_connection(&self, bucket: &ConnectionBucket) -> bool {
+    pub fn try_acquire_connection(&self, bucket: &ConnectionBucket) -> bool {
         if *bucket == ConnectionBucket::Exempt {
             return true;
         }
 
-        let mut inner = self.inner.lock().await;
-        let count = inner.connections.entry(bucket.clone()).or_insert(0);
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = connections.entry(bucket.clone()).or_insert(0);
 
         if *count >= bucket.limit() {
             return false;
         }
 
         *count += 1;
-        drop(inner);
+        drop(connections);
         true
     }
 
     /// Release a previously reserved connection slot in `bucket`.
-    pub async fn release_connection(&self, bucket: &ConnectionBucket) {
-        let mut inner = self.inner.lock().await;
+    pub fn release_connection(&self, bucket: &ConnectionBucket) {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Some(count) = inner.connections.get_mut(bucket) {
+        if let Some(count) = connections.get_mut(bucket) {
             *count = count.saturating_sub(1);
 
             if *count == 0 {
-                inner.connections.remove(bucket);
+                connections.remove(bucket);
             }
         }
     }
@@ -250,6 +299,8 @@ impl PolicyStore {
         inner: &mut super::types::PolicyDecisionState,
         client_id: u64,
     ) -> bool {
+        inner.withdrawal_clients.remove(&client_id);
+
         inner.ui_clients.remove(&client_id).is_some_and(|client| {
             inner.session.forget_session(&client.session_id);
             inner.ui_context_by_session.remove(&client.session_id);
@@ -263,6 +314,10 @@ impl PolicyStore {
             let mut inner = self.inner.lock().await;
             Self::remove_ui_client_locked(&mut inner, client_id)
         };
+
+        if removed {
+            self.decision_generation.bump();
+        }
 
         if removed && reroute_pending {
             self.reroute_orphaned_pending().await;
@@ -315,18 +370,21 @@ impl PolicyStore {
         pending: &Pending,
         deadline: tokio::time::Instant,
     ) -> bool {
+        // Subscribed before the first look, so a registration between a look
+        // and the wait for the next one still ends that wait.
+        let mut ui_registered = self.ui_registered.subscribe();
+
         loop {
             if self.has_ui_for_pending(pending).await {
                 return true;
             }
 
-            let now = tokio::time::Instant::now();
-
-            if now >= deadline {
+            if tokio::time::timeout_at(deadline, ui_registered.changed())
+                .await
+                .is_err()
+            {
                 return false;
             }
-
-            tokio::time::sleep(UI_SPAWN_POLL.min(deadline - now)).await;
         }
     }
 
@@ -500,37 +558,45 @@ mod tests {
     };
 
     use super::PolicyStore;
-    use crate::store::{
-        Pending, PendingFilesystem, PendingNetwork, UiSessionContext, test_store, types::UiClient,
+    use crate::{
+        server::peer::ClientPeer,
+        store::{
+            Pending, PendingFilesystem, PendingNetwork, UiSessionContext, test_store,
+            types::UiClientHandle,
+        },
     };
 
     async fn register_ui(
         store: &PolicyStore,
         client_id: u64,
-        session_id: &str,
         sandbox_session_id: &str,
     ) -> tokio::net::unix::OwnedReadHalf {
         let (a, b) = UnixStream::pair().expect("unix stream pair");
         let (_, write) = a.into_split();
         let (read, _) = b.into_split();
-        let mut inner = store.inner.lock().await;
 
-        inner.ui_clients.insert(client_id, UiClient {
-            session_id: session_id.into(),
+        let handle = UiClientHandle {
+            id: client_id,
             writer: Arc::new(Mutex::new(write)),
-        });
+        };
 
-        inner
-            .ui_context_by_session
-            .insert(session_id.into(), UiSessionContext {
-                cwd: Some("/repo".into()),
-                home: Some("/home/user".into()),
-                project_root: Some("/repo".into()),
-                sandbox_session_id: Some(sandbox_session_id.into()),
-                client_id,
-                ..Default::default()
-            });
+        let root = ClientPeer {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
 
+        let context = UiSessionContext {
+            cwd: Some("/repo".into()),
+            home: Some("/home/user".into()),
+            project_root: Some("/repo".into()),
+            sandbox_session_id: Some(sandbox_session_id.into()),
+            ..Default::default()
+        };
+
+        store
+            .start_ui_session(&handle, root, context, None, false)
+            .await;
         read
     }
 
@@ -595,7 +661,7 @@ mod tests {
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let read = register_ui(&registration_store, 1, "ui-spawned", "sandbox-a").await;
+            let read = register_ui(&registration_store, 1, "sandbox-a").await;
             registration_store.flush_pending_to_ui().await;
             read_tx
                 .send(read)
@@ -652,9 +718,9 @@ mod tests {
     #[tokio::test]
     async fn end_ui_session_reroutes_general_pending_to_matching_sandbox_ui() {
         let store = test_store();
-        let _dead_read = register_ui(&store, 1, "ui-dead", "sandbox-a").await;
-        let mut foreign_read = register_ui(&store, 2, "ui-foreign", "sandbox-b").await;
-        let mut live_read = register_ui(&store, 3, "ui-live", "sandbox-a").await;
+        let _dead_read = register_ui(&store, 1, "sandbox-a").await;
+        let mut foreign_read = register_ui(&store, 2, "sandbox-b").await;
+        let mut live_read = register_ui(&store, 3, "sandbox-a").await;
         let pending = pending_network("net:reroute");
 
         store
@@ -697,9 +763,9 @@ mod tests {
     #[tokio::test]
     async fn end_ui_session_reroutes_standalone_pending_to_matching_sandbox_ui() {
         let store = test_store();
-        let _dead_read = register_ui(&store, 1, "ui-dead", "sandbox-a").await;
-        let mut foreign_read = register_ui(&store, 2, "ui-foreign", "sandbox-b").await;
-        let mut live_read = register_ui(&store, 3, "ui-live", "sandbox-a").await;
+        let _dead_read = register_ui(&store, 1, "sandbox-a").await;
+        let mut foreign_read = register_ui(&store, 2, "sandbox-b").await;
+        let mut live_read = register_ui(&store, 3, "sandbox-a").await;
         let pending = pending_filesystem("fs:reroute");
 
         store
@@ -742,8 +808,8 @@ mod tests {
     #[tokio::test]
     async fn notify_pending_arbitrates_matching_ui_clients_deterministically() {
         let store = test_store();
-        let mut higher_id_read = register_ui(&store, 20, "ui-higher", "sandbox-a").await;
-        let mut lower_id_read = register_ui(&store, 10, "ui-lower", "sandbox-a").await;
+        let mut higher_id_read = register_ui(&store, 20, "sandbox-a").await;
+        let mut lower_id_read = register_ui(&store, 10, "sandbox-a").await;
         let pending = pending_network("net:arbitrate");
         store.notify_pending(&pending).await;
         let mut lower_buf = [0u8; 1024];
@@ -795,9 +861,9 @@ mod tests {
     #[tokio::test]
     async fn notify_pending_fails_over_when_lowest_id_ui_is_stale() {
         let store = test_store();
-        let dead_read = register_ui(&store, 10, "ui-dead", "sandbox-a").await;
+        let dead_read = register_ui(&store, 10, "sandbox-a").await;
         drop(dead_read);
-        let mut live_read = register_ui(&store, 20, "ui-live", "sandbox-a").await;
+        let mut live_read = register_ui(&store, 20, "sandbox-a").await;
         let pending = pending_network("net:failover");
         store.notify_pending(&pending).await;
         let mut live_buf = [0u8; 1024];
@@ -819,9 +885,9 @@ mod tests {
     #[tokio::test]
     async fn notify_pending_recovers_other_pending_routes_after_all_targets_die() {
         let store = test_store();
-        let dead_read = register_ui(&store, 10, "ui-dead", "sandbox-a").await;
+        let dead_read = register_ui(&store, 10, "sandbox-a").await;
         drop(dead_read);
-        let mut live_read = register_ui(&store, 20, "ui-live", "sandbox-b").await;
+        let mut live_read = register_ui(&store, 20, "sandbox-b").await;
         let dead_pending = pending_network("net:dead");
         let mut recovered_pending = pending_network("net:recovered");
 

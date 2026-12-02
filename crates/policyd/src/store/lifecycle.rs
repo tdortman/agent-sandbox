@@ -9,7 +9,7 @@
 //! the kill succeeds the registration is dropped as well.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::Write as _,
     fs::{self, OpenOptions},
     io::{self, Write as _},
@@ -21,6 +21,7 @@ use std::{
 use agent_sandbox_core::socket_owner::process_start_time_ticks;
 use tokio::{
     io::{Interest, unix::AsyncFd},
+    sync::watch,
     task::AbortHandle,
 };
 use tracing::{error, info, warn};
@@ -71,9 +72,27 @@ pub struct CgroupFreezeManager {
 
 /// `holds` tracks the live holds per scope. A count of 0 is a scope whose
 /// thaw failed: it stays registered until a later release thaws it.
+/// `frozen` carries the keys of `holds` as of the last `cgroup.freeze` write.
 struct FreezeState {
     holds: HashMap<PathBuf, ScopeHolds>,
     registry: PathBuf,
+    frozen: watch::Sender<BTreeSet<PathBuf>>,
+}
+
+impl FreezeState {
+    /// Publish the held scopes when they differ from the last publication.
+    fn publish_frozen(&self) {
+        self.frozen.send_if_modified(|frozen| {
+            let changed = frozen.len() != self.holds.len()
+                || !frozen.iter().all(|path| self.holds.contains_key(path));
+
+            if changed {
+                *frozen = self.holds.keys().cloned().collect();
+            }
+
+            changed
+        });
+    }
 }
 
 /// How many approvals keep a scope frozen, and where the frozen time that
@@ -108,13 +127,26 @@ impl CgroupFreezeManager {
             warn!(%error, "failed to recover stale cgroup freeze registry");
         }
 
+        Self::with_registry(registry)
+    }
+
+    /// A manager with no holds that records them in `registry`.
+    fn with_registry(registry: PathBuf) -> Self {
         Self {
             state: Arc::new(Mutex::new(FreezeState {
                 holds: HashMap::new(),
                 registry,
+                frozen: watch::Sender::default(),
             })),
             clock_pause: None,
         }
+    }
+
+    /// Watch the scopes held frozen: every scope with a hold, and every scope
+    /// whose failed thaw is retained. The value changes after the
+    /// `cgroup.freeze` write that freezes or thaws a scope.
+    pub(crate) fn watch_frozen(&self) -> watch::Receiver<BTreeSet<PathBuf>> {
+        self.locked().frozen.subscribe()
     }
 
     /// Rewind the sandbox clocks over every freeze, so they do not run ahead
@@ -148,7 +180,7 @@ impl CgroupFreezeManager {
     }
 
     /// Count one more hold on `path`, freezing it when it has none.
-    fn hold(&self, path: PathBuf) -> Result<CgroupFreezeHold, CgroupFreezeError> {
+    pub(crate) fn hold(&self, path: PathBuf) -> Result<CgroupFreezeHold, CgroupFreezeError> {
         let mut state = self
             .state
             .lock()
@@ -191,6 +223,7 @@ impl CgroupFreezeManager {
             scope.frozen_since = Some(FrozenSince::requested(&path));
         }
 
+        state.publish_frozen();
         drop(state);
 
         Ok(CgroupFreezeHold {
@@ -263,6 +296,7 @@ impl CgroupFreezeManager {
             }
         }
 
+        state.publish_frozen();
         persist_after_release(&state);
         drop(state);
     }
@@ -1007,6 +1041,13 @@ impl PolicyStore {
         self
     }
 
+    /// Record cgroup freezes in `registry` instead of the host's registry.
+    #[cfg(test)]
+    pub(crate) fn with_freeze_registry(mut self, registry: PathBuf) -> Self {
+        self.cgroup_freeze = CgroupFreezeManager::with_registry(registry);
+        self
+    }
+
     /// Drop the registrations of sandboxes whose scope was killed after their
     /// launcher exited, with their filesystem exports and static allows. A
     /// registration that a new launcher has re-bound since is kept.
@@ -1207,6 +1248,7 @@ mod tests {
                     frozen_since: None,
                 })]),
                 registry: registry.to_path_buf(),
+                frozen: watch::Sender::new(BTreeSet::from([path.to_path_buf()])),
             })),
             clock_pause: None,
         }
@@ -1317,6 +1359,45 @@ mod tests {
 
     fn freeze_file(cgroup: &Path) -> String {
         fs::read_to_string(cgroup.join("cgroup.freeze")).expect("freeze file")
+    }
+
+    #[test]
+    fn held_scopes_are_published_until_their_thaw_succeeds() {
+        let dir = tempdir().expect("temporary directory");
+        let cgroup = dir.path().join("sandbox");
+        let freeze = cgroup.join("cgroup.freeze");
+
+        fs::create_dir(&cgroup).expect("cgroup directory");
+        fs::write(&freeze, "0").expect("freeze file");
+        let manager = CgroupFreezeManager::with_registry(dir.path().join("state"));
+        let mut frozen = manager.watch_frozen();
+
+        let first = manager.hold(cgroup.clone()).expect("freeze the scope");
+
+        assert_eq!(
+            *frozen.borrow_and_update(),
+            BTreeSet::from([cgroup.clone()])
+        );
+
+        // A shared hold and its release leave the scope frozen.
+        drop(manager.hold(cgroup.clone()).expect("share the hold"));
+
+        assert!(!frozen.has_changed().expect("manager is alive"));
+
+        // A directory in place of `cgroup.freeze` makes the thaw fail, which
+        // retains the scope.
+        fs::remove_file(&freeze).expect("remove freeze file");
+        fs::create_dir(&freeze).expect("freeze directory");
+        drop(first);
+
+        assert!(!frozen.has_changed().expect("manager is alive"));
+
+        fs::remove_dir(&freeze).expect("remove freeze directory");
+        fs::write(&freeze, "1").expect("freeze file");
+        drop(manager.hold(cgroup).expect("hold the stuck scope"));
+
+        assert_eq!(*frozen.borrow_and_update(), BTreeSet::new());
+        assert_eq!(fs::read_to_string(&freeze).expect("freeze file"), "0");
     }
 
     #[test]

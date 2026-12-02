@@ -210,6 +210,10 @@ impl PolicyStore {
             }
         };
 
+        // Every arm changed what an earlier check answer rested on: a
+        // session or once decision, or a policy file.
+        self.decision_generation.bump();
+
         Ok(ScopeApplied {
             target,
             policy_path,

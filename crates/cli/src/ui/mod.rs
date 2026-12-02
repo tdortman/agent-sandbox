@@ -12,6 +12,7 @@ mod settle;
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
+    future::Future,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -22,10 +23,11 @@ use agent_sandbox_core::{
     RpcRequest, SandboxPaths, UiPush,
 };
 use clap::Parser;
-use dialog::{Dialogs, Graphical};
+use dialog::{Dialogs, Graphical, Withdrawn};
 pub use error::UiCliError;
 use nix::fcntl::{Flock, FlockArg, OFlag};
 use prompt::ClientContext;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 /// Return the D-Bus bus name string (`"session"` or `"system"`) for `bus`.
@@ -346,6 +348,7 @@ impl UiClient {
         conn.write_request(&RpcRequest::RegisterUi {
             ui_client: Some("standalone".into()),
             resume_session: state.resume_session().map(str::to_owned),
+            pending_withdrawals: true,
             ctx,
         })
         .await?;
@@ -368,21 +371,33 @@ impl UiClient {
         };
 
         let queued = state.complete_registration(session_id.clone());
+        let session_id = session_id.as_str();
 
-        for push in queued {
-            self.handle_prompt(&session_id, push).await;
-        }
+        // Prompts run one at a time off `pushes`, while this reader keeps
+        // taking pushes off the connection, so a withdrawal reaches the open
+        // dialog. The reader is never raced against anything: dropping a
+        // half-read line would lose it.
+        let (forward, pushes) = mpsc::unbounded_channel();
 
-        loop {
-            let msg = conn.read_message().await?;
-
-            if let RpcMessage::UiPush(push) = msg {
-                self.handle_prompt(&session_id, push).await;
+        let reading = async move {
+            loop {
+                if let RpcMessage::UiPush(push) = conn.read_message().await?
+                    && forward.send(push).is_err()
+                {
+                    return Ok::<(), UiCliError>(());
+                }
             }
-        }
+        };
+
+        let serving = serve_prompts(queued, pushes, |push, withdrawn| {
+            self.handle_prompt(session_id, push, withdrawn)
+        });
+
+        let (read, ()) = tokio::join!(reading, serving);
+        read
     }
 
-    async fn handle_prompt(&self, session_id: &str, push: UiPush) {
+    async fn handle_prompt(&self, session_id: &str, push: UiPush, withdrawn: Withdrawn) {
         let lock_path = match prompt_lock_path() {
             Ok(path) => path,
             Err(err) => {
@@ -391,12 +406,23 @@ impl UiClient {
             }
         };
 
-        let _prompt_lock = match acquire_prompt_lock(lock_path).await {
-            Ok(lock) => lock,
-            Err(err) => {
-                warn!(error = %err, "prompt lock error");
+        // The prompt may wait a long time for its turn at the dialogs of
+        // other UI processes; a withdrawal ends that wait.
+        let _prompt_lock = tokio::select! {
+            biased;
+
+            () = withdrawn.raised() => {
+                info!("dropped prompt policyd withdrew while it waited for its turn");
                 return;
             }
+
+            lock = acquire_prompt_lock(lock_path) => match lock {
+                Ok(lock) => lock,
+                Err(err) => {
+                    warn!(error = %err, "prompt lock error");
+                    return;
+                }
+            },
         };
 
         let client = ClientContext {
@@ -406,8 +432,78 @@ impl UiClient {
             sandbox_session_id: self.sandbox_session_id.as_deref(),
         };
 
-        if let Err(err) = settle::handle_push(&client, &Dialogs::new(Graphical), push).await {
+        let dialogs = Dialogs::new(Graphical);
+
+        if let Err(err) = settle::handle_push(&client, &dialogs, push, withdrawn).await {
             warn!(error = %err, "prompt error");
+        }
+    }
+}
+
+/// Add a pushed prompt to the line, or take the request a withdrawal names
+/// out of it. Returns the id a withdrawal names.
+fn admit(queue: &mut VecDeque<UiPush>, push: UiPush) -> Option<String> {
+    let UiPush::PendingWithdrawn { id } = push else {
+        queue.push_back(push);
+        return None;
+    };
+
+    queue.retain(|queued| queued.request_id().as_deref() != Some(id.as_str()));
+    Some(id)
+}
+
+/// Run `handle` for the pushed prompts one at a time, in the order they
+/// arrived. While one runs, pushes keep arriving: a withdrawal of the
+/// running prompt raises its [`Withdrawn`], and one of a queued prompt drops
+/// it. Returns once `pushes` is closed and the running prompt is done;
+/// prompts still queued then are dropped.
+async fn serve_prompts<Fut: Future<Output = ()>>(
+    early: VecDeque<UiPush>,
+    mut pushes: mpsc::UnboundedReceiver<UiPush>,
+    mut handle: impl FnMut(UiPush, Withdrawn) -> Fut,
+) {
+    let mut queue = VecDeque::new();
+
+    for push in early {
+        admit(&mut queue, push);
+    }
+
+    loop {
+        while let Ok(push) = pushes.try_recv() {
+            admit(&mut queue, push);
+        }
+
+        if pushes.is_closed() {
+            return;
+        }
+
+        let Some(push) = queue.pop_front() else {
+            let Some(push) = pushes.recv().await else {
+                return;
+            };
+
+            admit(&mut queue, push);
+            continue;
+        };
+
+        let id = push.request_id();
+        let withdrawn = Withdrawn::default();
+        let handling = handle(push, withdrawn.clone());
+        tokio::pin!(handling);
+
+        loop {
+            tokio::select! {
+                () = &mut handling => break,
+
+                received = pushes.recv(), if !pushes.is_closed() => {
+                    if let Some(push) = received
+                        && let Some(gone) = admit(&mut queue, push)
+                        && id.as_ref() == Some(&gone)
+                    {
+                        withdrawn.raise();
+                    }
+                }
+            }
         }
     }
 }
@@ -532,5 +628,57 @@ mod tests {
 
         assert_eq!(state.resume_session(), Some("session"));
         assert!(state.complete_registration("session".into()).is_empty());
+    }
+
+    fn withdrawal(id: &str) -> UiPush {
+        UiPush::PendingWithdrawn { id: id.into() }
+    }
+
+    /// A withdrawal reaches the prompt that is open while pushes keep
+    /// arriving, and takes a queued prompt out of the line without
+    /// reordering the rest.
+    #[tokio::test]
+    async fn withdrawal_closes_the_open_prompt_and_drops_a_queued_one() {
+        let (events, mut seen) = mpsc::unbounded_channel::<String>();
+        let (forward, pushes) = mpsc::unbounded_channel();
+
+        let serving = tokio::spawn(serve_prompts(
+            VecDeque::new(),
+            pushes,
+            move |push, withdrawn| {
+                let events = events.clone();
+                let id = push.request_id().expect("a prompt");
+
+                async move {
+                    events.send(format!("open {id}")).expect("test listens");
+
+                    // The first prompt is a dialog nobody answers.
+                    if id == "a" {
+                        withdrawn.raised().await;
+                        events.send(format!("closed {id}")).expect("test listens");
+                    }
+                }
+            },
+        ));
+
+        for id in ["a", "b", "c"] {
+            forward.send(network_push(id)).expect("serving");
+        }
+
+        assert_eq!(seen.recv().await.as_deref(), Some("open a"));
+
+        forward.send(withdrawal("b")).expect("serving");
+        forward.send(withdrawal("a")).expect("serving");
+
+        assert_eq!(seen.recv().await.as_deref(), Some("closed a"));
+        assert_eq!(seen.recv().await.as_deref(), Some("open c"));
+
+        drop(forward);
+        timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("serving ends once the connection is gone")
+            .expect("serving task");
+
+        assert!(seen.recv().await.is_none(), "the withdrawn prompt ran");
     }
 }

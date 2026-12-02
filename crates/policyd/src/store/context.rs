@@ -1,14 +1,18 @@
 //! Policy store: context.
 
 use std::{
+    collections::HashMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
+    time::Instant,
 };
 
 use agent_sandbox_core::{
     FileAccess, FilesystemRule, Policy, ProcessIds, ResolvedRequestContext, SandboxPaths,
-    home_from_uid, load_policy, merge_layers, resolve_policy_write_path,
-    trusted_project_policy_path,
+    home_from_uid, merge_layers,
+    merge_policy::{POLICY_CACHE_TTL, PolicyStamp, load_policy_stamped},
+    resolve_policy_write_path, trusted_project_policy_path,
 };
 
 use super::{
@@ -29,6 +33,99 @@ const STORE_POLICY_COPY_GLOBS: [&str; 3] = [
     "/nix/store/**/agent-sandbox/{policy.json,packages,packages/**}",
     "/nix/store/*/.git{,/**}",
 ];
+
+/// Distinct contexts whose merged policy is kept before the cache is cleared.
+const MERGED_CACHE_CAP: usize = 64;
+
+/// What selects the layer files of a merged policy.
+#[derive(PartialEq, Eq, Hash)]
+struct MergedKey {
+    home: Option<PathBuf>,
+    project_root: Option<PathBuf>,
+    package: Option<String>,
+}
+
+/// A layer file and the stamp of the load its merge used.
+struct LayerStamp {
+    path: PathBuf,
+    stamp: PolicyStamp,
+}
+
+/// A merged policy with the layer files it was built from.
+struct MergedEntry {
+    /// When the layer sources were resolved.
+    built: Instant,
+    layers: Vec<LayerStamp>,
+    merged: Arc<Policy>,
+}
+
+/// A merge and the stamps of its layers, `None` when a layer cannot be
+/// stamped, so no copy of the merge stays current.
+struct StampedMerge {
+    merged: Policy,
+    layers: Option<Vec<LayerStamp>>,
+}
+
+/// Merged policies by context. An entry is served only while it is exactly
+/// what a fresh merge would return: every layer file has the version its
+/// load saw and [`agent_sandbox_core::load_policy`] would still reuse that
+/// load, and the sources are no older than the load cache's own bound.
+#[derive(Default)]
+pub(super) struct MergedPolicyCache {
+    entries: Mutex<HashMap<MergedKey, Arc<MergedEntry>>>,
+}
+
+impl MergedPolicyCache {
+    fn current(&self, key: &MergedKey) -> Option<Arc<Policy>> {
+        let entry = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()?;
+
+        (entry.built.elapsed() < POLICY_CACHE_TTL
+            && entry
+                .layers
+                .iter()
+                .all(|layer| layer.stamp.is_current(&layer.path)))
+        .then(|| Arc::clone(&entry.merged))
+    }
+
+    /// Keep `entry` for `key`. Returns whether an earlier merge for `key`
+    /// may have differed: it did, or it was dropped with a full cache.
+    fn store(&self, key: MergedKey, entry: MergedEntry) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let cleared = entries.len() >= MERGED_CACHE_CAP;
+
+        if cleared {
+            entries.clear();
+        }
+
+        let merged = Arc::clone(&entry.merged);
+
+        cleared
+            || entries
+                .insert(key, Arc::new(entry))
+                .is_some_and(|previous| previous.merged != merged)
+    }
+}
+
+/// How long a user's passwd home is reused. The home selects the user's
+/// trusted policy file, so it is bounded like the policy files themselves.
+const HOME_CACHE_TTL: std::time::Duration = POLICY_CACHE_TTL;
+
+/// A passwd home and when it was read.
+struct HomeEntry {
+    read: Instant,
+    home: Option<PathBuf>,
+}
+
+/// Passwd homes by uid.
+#[derive(Default)]
+pub(super) struct HomeCache {
+    homes: Mutex<HashMap<u32, HomeEntry>>,
+}
 
 /// Sessions without a launcher that one agent scope may have registered
 /// through its own requests. A sandbox names its session id on the wire, so
@@ -112,6 +209,24 @@ impl PolicyStore {
     ) -> std::io::Result<()> {
         if peer.pid == 0 || peer.uid == 0 {
             return Ok(());
+        }
+
+        // A registered session changes only when a descendant of its
+        // launcher adopts it. Every other request of a registered session
+        // finds nothing to record, so it neither rewrites the registrations
+        // nor the state file.
+        if let Some(reg) = self.sandbox_sessions.snapshot().get(sandbox_session_id) {
+            let adoptable = matches!(
+                (reg.root, reg.launcher),
+                (
+                    crate::store::types::RootAdoption::Unadopted,
+                    crate::store::types::LauncherBinding::Bound { pid, .. },
+                ) if sandbox_top_process(pid, peer.pid).is_some()
+            );
+
+            if !adoptable {
+                return Ok(());
+            }
         }
 
         let cgroup = agent_scope_cgroup(peer.pid);
@@ -439,7 +554,7 @@ impl PolicyStore {
         let mut cwd = ctx.paths.cwd_path();
         let mut home = ctx.paths.home_path();
         let mut project_root = ctx.paths.project_root_path();
-        let passwd_home = uid.and_then(|u| home_from_uid(Some(u))).map(PathBuf::from);
+        let passwd_home = uid.and_then(|u| self.home_for_uid(u));
 
         if let Some(pid) = pid {
             // The paths of a context that names a process may have been read
@@ -501,7 +616,7 @@ impl PolicyStore {
         // Never trust wire home/cwd/project_root from sandbox peers: a
         // compromised agent can forge them on the sandbox socket. Use the
         // peer uid's passwd home and launcher env vars from /proc instead.
-        let home = home_from_uid(Some(peer.uid)).map(PathBuf::from);
+        let home = self.home_for_uid(peer.uid);
 
         ResolvedRequestContext {
             paths: SandboxPaths::from_wire(resolved.paths.cwd, home, resolved.paths.project_root),
@@ -509,6 +624,28 @@ impl PolicyStore {
             sandbox_session_id: resolved.attribution.session_id,
             package: resolved.attribution.package,
         }
+    }
+
+    /// The passwd home of `uid`, reread once [`HOME_CACHE_TTL`] has passed.
+    fn home_for_uid(&self, uid: u32) -> Option<PathBuf> {
+        let mut homes = self
+            .home_cache
+            .homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(entry) = homes.get(&uid)
+            && entry.read.elapsed() < HOME_CACHE_TTL
+        {
+            return entry.home.clone();
+        }
+
+        let home = home_from_uid(Some(uid)).map(PathBuf::from);
+        homes.insert(uid, HomeEntry {
+            read: Instant::now(),
+            home: home.clone(),
+        });
+        home
     }
 
     /// Merge every policy layer visible to this request.
@@ -526,30 +663,91 @@ impl PolicyStore {
     ///
     /// Layers are merged with deny-wins semantics: any non-empty `deny`
     /// rule shadows the corresponding `allow` rule across the merged set.
-    pub fn merged_for(&self, ctx: &ResolvedRequestContext) -> Policy {
-        agent_sandbox_core::with_canonical_memo(|| self.merge_file_layers(ctx))
+    ///
+    /// The result is reused for the same home, project root and package while
+    /// every layer file is the version [`agent_sandbox_core::load_policy`]
+    /// would return and [`POLICY_CACHE_TTL`] has not passed since the sources
+    /// were resolved.
+    pub fn merged_for(&self, ctx: &ResolvedRequestContext) -> Arc<Policy> {
+        let key = MergedKey {
+            home: ctx.paths.home_path(),
+            project_root: ctx.paths.project_root_path(),
+            package: ctx.package.clone(),
+        };
+
+        if let Some(merged) = self.merged_cache.current(&key) {
+            return merged;
+        }
+
+        let StampedMerge { merged, layers } =
+            agent_sandbox_core::with_canonical_memo(|| self.merge_file_layers(ctx));
+        let merged = Arc::new(merged);
+
+        // A context whose layers resolve to other files than before (a
+        // retargeted project policy link) merges differently without any
+        // file changing, so the merge itself is compared.
+        if let Some(layers) = layers
+            && self.merged_cache.store(key, MergedEntry {
+                built: Instant::now(),
+                layers,
+                merged: Arc::clone(&merged),
+            })
+        {
+            self.decision_generation.bump();
+        }
+
+        merged
     }
 
-    fn merge_file_layers(&self, ctx: &ResolvedRequestContext) -> Policy {
+    /// Move the decision generation when a policy file changed since the
+    /// last call: earlier answers rested on the old rules.
+    fn publish_policy_changes(&self) {
+        let changes = agent_sandbox_core::merge_policy::policy_changes();
+        if self.policy_changes_seen.swap(changes, Ordering::SeqCst) != changes {
+            self.decision_generation.bump();
+        }
+    }
+
+    /// Look at every loaded policy file and move the decision generation
+    /// when one changed, so an edit retires what subscribers cached even
+    /// when no request reads the file.
+    pub(crate) fn observe_policy_files(&self) {
+        agent_sandbox_core::merge_policy::observe_policy_files();
+        self.publish_policy_changes();
+    }
+
+    fn merge_file_layers(&self, ctx: &ResolvedRequestContext) -> StampedMerge {
         let home_path = ctx.paths.home();
         let project_root_path = ctx.paths.project_root();
 
         let sources = self.file_policy_sources(ctx);
+        let mut stamps = Some(Vec::new());
         let layers: Vec<_> = sources
             .iter()
             .enumerate()
             .filter_map(|(index, path)| {
                 path.as_ref().map(|path| {
-                    let policy = load_policy(
+                    let loaded = load_policy_stamped(
                         path,
                         home_path,
                         if index >= 4 { project_root_path } else { None },
                     );
-                    self.warn_legacy_secrets_dbus_rules(path, &policy);
-                    policy
+
+                    match (loaded.stamp, stamps.as_mut()) {
+                        (Some(stamp), Some(stamps)) => stamps.push(LayerStamp {
+                            path: path.clone(),
+                            stamp,
+                        }),
+                        _ => stamps = None,
+                    }
+
+                    self.warn_legacy_secrets_dbus_rules(path, &loaded.policy);
+                    loaded.policy
                 })
             })
             .collect();
+
+        self.publish_policy_changes();
 
         let mut merged = merge_layers(&layers);
 
@@ -599,7 +797,10 @@ impl PolicyStore {
             });
         }
 
-        merged
+        StampedMerge {
+            merged,
+            layers: stamps,
+        }
     }
 
     fn warn_legacy_secrets_dbus_rules(&self, path: &Path, policy: &Policy) {
@@ -780,7 +981,7 @@ impl PolicyStore {
 
     /// Load merged policy from async handlers without blocking the Tokio
     /// runtime.
-    pub(crate) fn merged_for_worker(&self, ctx: &ResolvedRequestContext) -> Policy {
+    pub(crate) fn merged_for_worker(&self, ctx: &ResolvedRequestContext) -> Arc<Policy> {
         Self::blocking(|| self.merged_for(ctx))
     }
 
@@ -815,7 +1016,7 @@ impl PolicyStore {
 
         atomic_write_text(
             &self.args.export_json,
-            &(serde_json::to_string_pretty(&merged)? + "\n"),
+            &(serde_json::to_string_pretty(&*merged)? + "\n"),
         )?;
 
         if let Some(nix_path) = &self.args.export_nix {
@@ -935,6 +1136,48 @@ mod tests {
         let peer = std::process::id();
         let launcher = read_proc_ppid(peer).expect("parent of the test process");
         LauncherPair { launcher, peer }
+    }
+
+    /// A repeated merge for one context is served from memory while no layer
+    /// file changed, and a rewritten layer is merged afresh at once.
+    #[test]
+    fn merged_policy_is_reused_until_a_layer_file_changes() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let declarative = tmp.path().join("policy.json");
+        let store = PolicyStore::new(crate::store::test_args(
+            tmp.path().join("host.sock"),
+            tmp.path().join("sandbox.sock"),
+            declarative.clone(),
+            tmp.path().join("export.json"),
+            Duration::from_secs(30),
+            true,
+        ));
+        let ctx = ResolvedRequestContext::new(SandboxPaths::default(), ProcessIds::default(), None);
+        let allows = |merged: &Policy, path: &str| {
+            merged
+                .filesystem
+                .allow
+                .iter()
+                .any(|rule| rule.path == Path::new(path))
+        };
+
+        std::fs::write(
+            &declarative,
+            r#"{"filesystem":{"allow":[{"path":"/srv/a","access":"read"}]}}"#,
+        )
+        .expect("write policy");
+        let first = store.merged_for(&ctx);
+        assert!(Arc::ptr_eq(&first, &store.merged_for(&ctx)));
+        assert!(allows(&first, "/srv/a"));
+
+        std::fs::write(
+            &declarative,
+            r#"{"filesystem":{"allow":[{"path":"/srv/b","access":"read"}]}}"#,
+        )
+        .expect("rewrite policy");
+        let second = store.merged_for(&ctx);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(allows(&second, "/srv/b") && !allows(&second, "/srv/a"));
     }
 
     #[test]

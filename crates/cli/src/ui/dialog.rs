@@ -3,15 +3,11 @@ use std::{
     io::{BufRead, Write},
     path::Path,
     process::{ChildStdout, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
 };
 
 use agent_sandbox_core::{graphical_session_env, tool_path};
+use tokio::sync::Notify;
 use tracing::info;
 
 use super::{
@@ -35,21 +31,63 @@ pub enum ApprovalReviewOutcome {
 }
 
 /// Raised to close a dialog whose prompt policyd no longer waits on.
+/// Raising wakes the dialog's blocked read and the wait for the prompt lock
+/// directly.
 #[derive(Clone, Debug, Default)]
-pub struct Withdrawn(Arc<AtomicBool>);
+pub struct Withdrawn(Arc<WithdrawnState>);
+
+#[derive(Debug, Default)]
+struct WithdrawnState {
+    link: Mutex<DialogLink>,
+    woken: Notify,
+}
+
+/// What a raise must reach: the review lines of the open dialog, if any.
+#[derive(Debug, Default)]
+struct DialogLink {
+    raised: bool,
+    lines: Option<mpsc::Sender<ReviewLine>>,
+}
 
 impl Withdrawn {
     pub fn raise(&self) {
-        self.0.store(true, Ordering::Release);
+        let mut link = self.link();
+        link.raised = true;
+
+        if let Some(lines) = &link.lines {
+            let _ = lines.send(ReviewLine::Withdrawn);
+        }
+
+        drop(link);
+        self.0.woken.notify_one();
     }
 
     pub fn is_raised(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.link().raised
+    }
+
+    /// Resolve once raised. One waiter at a time: a raise before the wait
+    /// starts is kept for it.
+    pub async fn raised(&self) {
+        self.0.woken.notified().await;
+    }
+
+    /// Deliver a raise, past or future, as a [`ReviewLine::Withdrawn`] on
+    /// `lines`.
+    fn attach(&self, lines: mpsc::Sender<ReviewLine>) {
+        let mut link = self.link();
+
+        if link.raised {
+            let _ = lines.send(ReviewLine::Withdrawn);
+        }
+
+        link.lines = Some(lines);
+    }
+
+    fn link(&self) -> MutexGuard<'_, DialogLink> {
+        self.0.link.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
-
-/// How often an open dialog checks whether it was withdrawn.
-const WITHDRAWN_POLL: Duration = Duration::from_millis(100);
 
 /// Serialises graphical prompts, one prompt UI at a time. Tokio's mutex wakes
 /// waiters in arrival order and is never poisoned. Callers run on plain
@@ -314,11 +352,10 @@ enum ReviewLine {
     Withdrawn,
 }
 
-/// Read the dialog's stdout on its own thread, so waiting for the next line
-/// can notice a withdrawn prompt. The thread ends with the dialog's stdout.
-fn read_review_lines(stdout: ChildStdout) -> mpsc::Receiver<ReviewLine> {
-    let (sender, lines) = mpsc::channel();
-
+/// Read the dialog's stdout on its own thread, so the dialog's lines arrive
+/// on the channel a withdrawn prompt is delivered through. The thread ends
+/// with the dialog's stdout.
+fn read_review_lines(stdout: ChildStdout, sender: mpsc::Sender<ReviewLine>) {
     std::thread::spawn(move || {
         let mut reader = std::io::BufReader::new(stdout);
 
@@ -338,22 +375,6 @@ fn read_review_lines(stdout: ChildStdout) -> mpsc::Receiver<ReviewLine> {
             }
         }
     });
-
-    lines
-}
-
-fn next_review_line(lines: &mpsc::Receiver<ReviewLine>, withdrawn: &Withdrawn) -> ReviewLine {
-    loop {
-        if withdrawn.is_raised() {
-            return ReviewLine::Withdrawn;
-        }
-
-        match lines.recv_timeout(WITHDRAWN_POLL) {
-            Ok(line) => return line,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return ReviewLine::ReadFailed,
-        }
-    }
 }
 
 fn qt_dialog_review(
@@ -403,10 +424,12 @@ fn qt_dialog_review(
     if stdin.write_all(&encoded).is_err() || stdin.flush().is_err() {
         return ApprovalReviewOutcome::Failed;
     }
-    let lines = read_review_lines(stdout);
+    let (sender, lines) = mpsc::channel();
+    withdrawn.attach(sender.clone());
+    read_review_lines(stdout, sender);
 
     loop {
-        let line = match next_review_line(&lines, withdrawn) {
+        let line = match lines.recv().unwrap_or(ReviewLine::ReadFailed) {
             ReviewLine::Line(line) => line,
 
             ReviewLine::Closed => {

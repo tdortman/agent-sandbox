@@ -1,6 +1,10 @@
 //! Trusted transparent-proxy session and flow registry.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use agent_sandbox_core::{
     AttributionToken, CheckReply, FlowProtocol, FlowRegistration, HttpCheckReply, HttpRequest,
@@ -12,11 +16,18 @@ use tokio::sync::oneshot;
 
 use super::{
     state::ProxyCheckId,
-    types::{MAX_PROXY_FLOWS, PolicyStore, ProxyCancellation, ProxyFlowState, ProxySessionState},
+    types::{
+        MAX_PROXY_FLOWS, PolicyDecisionState, PolicyStore, ProxyCancellation, ProxyFlowState,
+        ProxySessionState,
+    },
 };
 use crate::error::PolicydError;
 
 const UNCLAIMED_TTL: Duration = Duration::from_secs(30);
+
+/// Longest an expired unclaimed flow can stay in the registry unremoved. A
+/// flow that expired is never used: lookups of it check its age.
+const FLOW_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PROXY_CANCEL_TOMBSTONES: usize = 4096;
 
 fn proxy_error(message: impl Into<String>) -> PolicydError {
@@ -220,6 +231,38 @@ impl PolicyStore {
         })
     }
 
+    /// The cgroups held frozen, for the proxy that holds the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicydError`] when `token` is not the proxy session's.
+    pub async fn frozen_cgroups(
+        &self,
+        token: &ProxySessionToken,
+    ) -> Result<BTreeSet<PathBuf>, PolicydError> {
+        validate_session(&*self.inner.lock().await, token)?;
+
+        Ok(self.cgroup_freeze.watch_frozen().borrow().clone())
+    }
+
+    /// The decision generation, for the subscriber `token` names. A root
+    /// peer subscribes without a token, and dispatch admits no other peer
+    /// without one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicydError`] when `token` is not the proxy session's.
+    pub async fn decision_generation_for(
+        &self,
+        token: Option<&ProxySessionToken>,
+    ) -> Result<u64, PolicydError> {
+        if let Some(token) = token {
+            validate_session(&*self.inner.lock().await, token)?;
+        }
+
+        Ok(self.decision_generation.current())
+    }
+
     /// Register or refresh one owner-identified flow before proxy use.
     ///
     /// # Errors
@@ -237,7 +280,8 @@ impl PolicyStore {
 
         let key = registration.flow().clone();
         let mut inner = self.inner.lock().await;
-        prune_flows(&mut inner.proxy_flows, now);
+        forget_if_expired(&mut inner, &key, now);
+        prune_flows_amortized(&mut inner, now);
 
         if let Some(existing) = inner.proxy_flows.get_mut(&key) {
             if existing.registration != registration {
@@ -255,6 +299,10 @@ impl PolicyStore {
             existing.last_check = now;
             drop(inner);
             return Ok(());
+        }
+
+        if inner.proxy_flows.len() >= MAX_PROXY_FLOWS {
+            prune_flows(&mut inner, now);
         }
 
         if inner.proxy_flows.len() >= MAX_PROXY_FLOWS {
@@ -289,7 +337,7 @@ impl PolicyStore {
         connection_id: ProxyConnectionId,
     ) -> Result<agent_sandbox_core::FlowClaimReply, PolicydError> {
         let mut inner = self.inner.lock().await;
-        prune_flows(&mut inner.proxy_flows, Instant::now());
+        forget_if_expired(&mut inner, &flow, Instant::now());
         validate_session(&inner, &proxy_session)?;
 
         let state = inner
@@ -309,6 +357,9 @@ impl PolicyStore {
         state.last_check = now;
         let policy_host = state.registration.policy_host().clone();
         let owner_pid = state.owner.pid().get();
+        inner
+            .flow_by_token
+            .insert(attribution_token.clone(), flow.clone());
         drop(inner);
 
         Ok(agent_sandbox_core::FlowClaimReply {
@@ -338,7 +389,7 @@ impl PolicyStore {
 
         let (candidate, expected_registration) = {
             let mut inner = self.inner.lock().await;
-            prune_flows(&mut inner.proxy_flows, Instant::now());
+            prune_flows(&mut inner, Instant::now());
             validate_session(&inner, &proxy_session)?;
 
             let mut matches = inner
@@ -379,7 +430,7 @@ impl PolicyStore {
             .await?;
 
         let mut inner = self.inner.lock().await;
-        prune_flows(&mut inner.proxy_flows, Instant::now());
+        prune_flows(&mut inner, Instant::now());
         validate_session(&inner, &proxy_session)?;
 
         let state = inner
@@ -403,6 +454,9 @@ impl PolicyStore {
         state.last_check = now;
         let policy_host = state.registration.policy_host().clone();
         let owner_pid = state.owner.pid().get();
+        inner
+            .flow_by_token
+            .insert(attribution_token.clone(), candidate.clone());
         drop(inner);
 
         // QUIC clients are frozen with the rest of the sandbox, so the proxy
@@ -633,14 +687,13 @@ impl PolicyStore {
     ) -> Result<(), PolicydError> {
         let (old_key, registrations) = {
             let mut inner = self.inner.lock().await;
-            prune_flows(&mut inner.proxy_flows, Instant::now());
+            prune_flows(&mut inner, Instant::now());
             validate_session(&inner, &proxy_session)?;
 
-            let (old_key, state) = inner
-                .proxy_flows
-                .iter()
-                .find(|(_, state)| state.attribution_token.as_ref() == Some(&attribution_token))
+            let state = inner
+                .flow_for_token(&attribution_token)
                 .ok_or_else(|| proxy_error("flow attribution is invalid"))?;
+            let old_key = state.registration.flow();
 
             if state.connection_id != Some(connection_id) {
                 return Err(proxy_error("unknown connection identifier"));
@@ -737,6 +790,10 @@ impl PolicyStore {
             last_check: now,
         };
 
+        if let Some(token) = &rebind.attribution_token {
+            inner.flow_by_token.insert(token.clone(), flow.clone());
+        }
+
         inner.proxy_flows.insert(flow, rebind);
         drop(inner);
         Ok(())
@@ -759,11 +816,7 @@ impl PolicyStore {
         let mut inner = self.inner.lock().await;
         validate_session(&inner, &proxy_session)?;
 
-        if let Some(state) = inner
-            .proxy_flows
-            .values_mut()
-            .find(|state| state.attribution_token.as_ref() == Some(&attribution_token))
-        {
+        if let Some(state) = inner.flow_for_token_mut(&attribution_token) {
             if state.connection_id != Some(connection_id) {
                 return Err(proxy_error("unknown connection identifier"));
             }
@@ -777,6 +830,8 @@ impl PolicyStore {
                 state.claimed_at = None;
                 state.last_check = Instant::now();
             }
+
+            inner.flow_by_token.remove(&attribution_token);
         }
 
         drop(inner);
@@ -809,16 +864,13 @@ impl PolicyStore {
         attribution_token: &AttributionToken,
     ) -> Result<FlowCheck, PolicydError> {
         let snapshot = {
-            let mut inner = self.inner.lock().await;
-            prune_flows(&mut inner.proxy_flows, Instant::now());
+            let inner = self.inner.lock().await;
             validate_session(&inner, proxy_session)?;
-            let (flow, state) = inner
-                .proxy_flows
-                .iter()
-                .find(|(_, state)| state.attribution_token.as_ref() == Some(attribution_token))
+            let state = inner
+                .flow_for_token(attribution_token)
                 .ok_or_else(|| proxy_error("flow attribution is invalid"))?;
             let snapshot = FlowSnapshot {
-                flow: flow.clone(),
+                flow: state.registration.flow().clone(),
                 registration: state.registration.clone(),
                 expected_owner: state.owner,
                 owner_fd_hint: state.owner_fd_hint,
@@ -886,6 +938,7 @@ fn clear_proxy_session(
             let _ = sender.send(());
         }
     }
+    inner.flow_by_token.clear();
     for state in inner.proxy_flows.values_mut() {
         state.attribution_token = None;
         state.connection_id = None;
@@ -917,7 +970,7 @@ fn clear_proxy_session(
             }
         }
         if retained.is_empty() {
-            inner.pending.pending.remove(&pending_id.to_string());
+            inner.pending.take(&pending_id.to_string());
         } else {
             inner.pending.http_futures.insert(pending_id, retained);
         }
@@ -940,21 +993,61 @@ fn validate_session(
     }
 }
 
-fn prune_flows(
-    flows: &mut std::collections::HashMap<NetworkFlowKey, ProxyFlowState>,
-    now: Instant,
-) {
-    flows.retain(|_, state| {
-        // Claimed flows live until release or proxy-session close. Intercepted
-        // associations can stay idle for arbitrarily long periods, so an idle
-        // TTL would kill live claims; the registry is bounded by
-        // `MAX_PROXY_FLOWS` and session close clears every claim.
-        if state.attribution_token.is_some() {
-            return true;
-        }
+/// Whether `state` is an unclaimed flow past its time to live.
+///
+/// Claimed flows live until release or proxy-session close. Intercepted
+/// associations can stay idle for arbitrarily long periods, so an idle TTL
+/// would kill live claims; the registry is bounded by `MAX_PROXY_FLOWS` and
+/// session close clears every claim.
+fn flow_expired(state: &ProxyFlowState, now: Instant) -> bool {
+    state.attribution_token.is_none()
+        && now.saturating_duration_since(state.last_check) > UNCLAIMED_TTL
+}
 
-        now.saturating_duration_since(state.last_check) <= UNCLAIMED_TTL
-    });
+/// Drop every expired unclaimed flow.
+fn prune_flows(inner: &mut PolicyDecisionState, now: Instant) {
+    inner
+        .proxy_flows
+        .retain(|_, state| !flow_expired(state, now));
+    inner.flows_pruned = Some(now);
+}
+
+/// [`prune_flows`] at most once per [`FLOW_PRUNE_INTERVAL`], for callers that
+/// run per flow and only keep the registry small.
+fn prune_flows_amortized(inner: &mut PolicyDecisionState, now: Instant) {
+    if inner
+        .flows_pruned
+        .is_none_or(|pruned| now.saturating_duration_since(pruned) >= FLOW_PRUNE_INTERVAL)
+    {
+        prune_flows(inner, now);
+    }
+}
+
+/// Drop the flow at `key` if it expired, so a caller that finds it live is
+/// right without a full prune.
+fn forget_if_expired(inner: &mut PolicyDecisionState, key: &NetworkFlowKey, now: Instant) {
+    if inner
+        .proxy_flows
+        .get(key)
+        .is_some_and(|state| flow_expired(state, now))
+    {
+        inner.proxy_flows.remove(key);
+    }
+}
+
+impl PolicyDecisionState {
+    /// The claimed flow holding `token`.
+    pub(super) fn flow_for_token(&self, token: &AttributionToken) -> Option<&ProxyFlowState> {
+        self.proxy_flows
+            .get(self.flow_by_token.get(token)?)
+            .filter(|state| state.attribution_token.as_ref() == Some(token))
+    }
+
+    fn flow_for_token_mut(&mut self, token: &AttributionToken) -> Option<&mut ProxyFlowState> {
+        self.proxy_flows
+            .get_mut(self.flow_by_token.get(token)?)
+            .filter(|state| state.attribution_token.as_ref() == Some(token))
+    }
 }
 
 #[cfg(test)]
@@ -1680,6 +1773,94 @@ mod tests {
             .release_network_flow(session, token, connection_id)
             .await
             .expect("correct identifier must release the claim");
+    }
+
+    /// A registration nobody claimed within [`UNCLAIMED_TTL`] cannot be
+    /// claimed, though nothing has pruned it, and a released claim no longer
+    /// answers its token.
+    #[tokio::test]
+    async fn expired_registration_is_not_claimable_and_released_token_is_unknown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&dir);
+        let session = store
+            .open_proxy_session(1)
+            .await
+            .expect("open session")
+            .proxy_session;
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TCP socket");
+        let source = socket.local_addr().expect("source address");
+        let owner = match resolve_owner_snapshot(
+            SocketProtocol::Tcp,
+            SocketTuple::from_local(source.ip(), source.port()),
+        ) {
+            OwnerResolution::Unique(snapshot) => snapshot.identity(),
+            resolution => panic!("expected unique TCP socket owner: {resolution:?}"),
+        };
+        let flow = NetworkFlowKey::try_new(
+            FlowProtocol::Tcp,
+            source.ip(),
+            source.port(),
+            "1.1.1.1".parse().expect("destination"),
+            443,
+        )
+        .expect("flow");
+        let registration = FlowRegistration::new(
+            flow.clone(),
+            owner,
+            NormalizedPolicyHost::parse("example.com").expect("host"),
+            FlowContext::default(),
+        );
+        store
+            .register_network_flow(registration.clone(), None)
+            .await
+            .expect("register");
+        store
+            .inner
+            .lock()
+            .await
+            .proxy_flows
+            .get_mut(&flow)
+            .expect("registered flow")
+            .last_check = Instant::now()
+            .checked_sub(UNCLAIMED_TTL + Duration::from_secs(1))
+            .expect("the clock is older than the time to live");
+
+        let connection_id = ProxyConnectionId::new();
+        assert!(
+            store
+                .claim_network_flow(session.clone(), flow.clone(), connection_id)
+                .await
+                .is_err(),
+            "an expired registration must not be claimed"
+        );
+
+        store
+            .register_network_flow(registration, None)
+            .await
+            .expect("register again");
+        let claim = store
+            .claim_network_flow(session.clone(), flow, connection_id)
+            .await
+            .expect("claim");
+        store
+            .flow_for_check(&session, &claim.attribution_token)
+            .await
+            .expect("claimed token");
+        store
+            .release_network_flow(
+                session.clone(),
+                claim.attribution_token.clone(),
+                connection_id,
+            )
+            .await
+            .expect("release");
+        assert!(
+            store
+                .flow_for_check(&session, &claim.attribution_token)
+                .await
+                .is_err(),
+            "a released token must not name a flow"
+        );
     }
 
     #[tokio::test]

@@ -17,8 +17,9 @@ use agent_sandbox_core::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::unix::OwnedWriteHalf,
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
 };
+use uuid::Uuid;
 
 /// Hard cap on the number of pending approval requests held in memory.
 /// Beyond this cap new prompts are blocked instead of being added.
@@ -156,7 +157,7 @@ impl LauncherBinding {
 /// Registration of a sandbox session against the policy store.
 ///
 /// Serialized as the flat state-file record of [`RegistrationRecord`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RegistrationRecord", into = "RegistrationRecord")]
 pub struct SandboxSessionRegistration {
     /// Root process of the sandbox session, once adopted.
@@ -871,6 +872,44 @@ pub struct UiClient {
     pub writer: std::sync::Arc<Mutex<OwnedWriteHalf>>,
 }
 
+/// The decision generation: an opaque value that changes after anything that
+/// could make an earlier answer to a check come out differently. Subscribers
+/// compare it for equality only. It starts from a random value, so a
+/// restarted policyd never repeats one its predecessor published.
+///
+/// A change is bumped after it is applied: a check that runs between the
+/// change and the bump already sees the change, and a check that decided
+/// before it is followed by the bump's publication.
+pub struct DecisionGeneration {
+    sender: watch::Sender<u64>,
+}
+
+impl Default for DecisionGeneration {
+    fn default() -> Self {
+        Self {
+            sender: watch::Sender::new(Uuid::new_v4().as_u64_pair().0),
+        }
+    }
+}
+
+impl DecisionGeneration {
+    /// Move to a new generation and publish it to every subscriber.
+    pub(crate) fn bump(&self) {
+        self.sender
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// The current generation.
+    pub(crate) fn current(&self) -> u64 {
+        *self.sender.borrow()
+    }
+
+    /// A receiver that reports every change after the current generation.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.sender.subscribe()
+    }
+}
+
 /// Sandbox session registrations, read as an immutable snapshot.
 ///
 /// A reader clones an `Arc` under a mutex held only for that clone, so no
@@ -881,9 +920,22 @@ pub struct UiClient {
 pub struct SessionRegistrations {
     current: StdMutex<Arc<HashMap<String, SandboxSessionRegistration>>>,
     writes: StdMutex<()>,
+
+    /// Sent after every published update.
+    pub(super) changed: watch::Sender<()>,
+
+    /// Bumped when an update changes a registration.
+    generation: Arc<DecisionGeneration>,
 }
 
 impl SessionRegistrations {
+    pub(crate) fn new(generation: Arc<DecisionGeneration>) -> Self {
+        Self {
+            generation,
+            ..Self::default()
+        }
+    }
+
     /// The current registrations. The returned map never changes, so it can be
     /// walked without holding a lock.
     pub(crate) fn snapshot(&self) -> Arc<HashMap<String, SandboxSessionRegistration>> {
@@ -905,13 +957,21 @@ impl SessionRegistrations {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut next = (*self.snapshot()).clone();
+        let before = self.snapshot();
+        let mut next = (*before).clone();
         let result = change(&mut next);
+        let changed = next != *before;
 
         *self
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
+
+        self.changed.send_replace(());
+
+        if changed {
+            self.generation.bump();
+        }
 
         result
     }
@@ -935,7 +995,32 @@ pub struct PolicyStore {
     /// duplicate clients from the same throttle snapshot.
     pub(crate) ui_spawn_lock: Mutex<()>,
 
+    /// When each UI spawn key last launched a UI. A UI that exits at once
+    /// clears its key, from the task that saw it exit.
+    pub(crate) ui_spawn_last: crate::spawn::SpawnThrottle,
+
+    /// Sent whenever a policy UI client is bound to a session.
+    pub(super) ui_registered: watch::Sender<()>,
+
     pub(crate) sandbox_sessions: Arc<SessionRegistrations>,
+
+    /// Changes after anything that could make an earlier check answer come
+    /// out differently; see [`DecisionGeneration`].
+    pub(crate) decision_generation: Arc<DecisionGeneration>,
+
+    /// [`agent_sandbox_core::merge_policy::policy_changes`] as of the last
+    /// merged-policy load, to tell whether a load saw a policy file change.
+    pub(super) policy_changes_seen: AtomicU64,
+
+    /// Passwd homes by uid; see [`super::context::HomeCache`].
+    pub(super) home_cache: super::context::HomeCache,
+
+    /// Open connections per bucket, counted apart from the decision state so
+    /// accepting a connection never waits for a check.
+    pub(super) connections: StdMutex<HashMap<ConnectionBucket, usize>>,
+
+    /// Merged policies by context; see [`super::context::MergedPolicyCache`].
+    pub(super) merged_cache: super::context::MergedPolicyCache,
     pub(super) lifecycle: super::lifecycle::ScopeLifecycle,
     pub(super) restart: std::sync::Mutex<Option<super::restart::RestartState>>,
     pub(crate) cgroup_freeze: super::lifecycle::CgroupFreezeManager,
@@ -1038,9 +1123,15 @@ pub struct DenyCacheEntry {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, thread};
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+    };
 
-    use super::{LauncherBinding, RootAdoption, SandboxSessionRegistration, SessionRegistrations};
+    use super::{
+        DecisionGeneration, LauncherBinding, RootAdoption, SandboxSessionRegistration,
+        SessionRegistrations,
+    };
 
     fn registration() -> SandboxSessionRegistration {
         SandboxSessionRegistration {
@@ -1087,6 +1178,28 @@ mod tests {
         let after = registrations.snapshot();
         assert_eq!(after.len(), 2);
         assert!(after.contains_key("during"));
+    }
+
+    /// Every request of a sandbox peer runs an update, most of them changing
+    /// nothing: only a changed registration may move the generation, or no
+    /// cached answer would outlive the next request.
+    #[test]
+    fn an_update_moves_the_decision_generation_only_when_it_changes_a_registration() {
+        let generation = Arc::new(DecisionGeneration::default());
+        let registrations = SessionRegistrations::new(Arc::clone(&generation));
+        let start = generation.current();
+
+        registrations.update(|sessions| sessions.insert("one".into(), registration()));
+        let inserted = generation.current();
+        assert_ne!(inserted, start);
+
+        registrations.update(|sessions| {
+            sessions.insert("one".into(), registration());
+        });
+        assert_eq!(generation.current(), inserted);
+
+        registrations.update(|sessions| sessions.remove("one"));
+        assert_ne!(generation.current(), inserted);
     }
 
     /// Two registrations racing must not lose each other: writers are

@@ -157,6 +157,7 @@ impl PolicyServer {
         }
 
         tokio::spawn(crate::store::run_session_export_ticker(self.store.clone()));
+        tokio::spawn(crate::store::run_withdrawal_pump(self.store.clone()));
         tokio::spawn(crate::stall::watch_state_lock(self.store.clone()));
 
         let proxy_path = self.store.args().proxy_socket.clone();
@@ -297,6 +298,7 @@ mod tests {
         let reply = send_and_recv(&args.host_socket, RpcRequest::RegisterUi {
             ui_client: Some("standalone".into()),
             resume_session: None,
+            pending_withdrawals: false,
             ctx: RequestContext::default(),
         })
         .await
@@ -315,6 +317,7 @@ mod tests {
         let reply = send_and_recv(&args.sandbox_socket, RpcRequest::RegisterUi {
             ui_client: Some("standalone".into()),
             resume_session: None,
+            pending_withdrawals: false,
             ctx: RequestContext::default(),
         })
         .await
@@ -429,6 +432,7 @@ mod tests {
             .request(RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: RequestContext {
                     sandbox_session_id: Some("s1".into()),
                     ..Default::default()
@@ -499,6 +503,7 @@ mod tests {
             .request(RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: RequestContext {
                     cwd: Some("/workspace".into()),
                     home: Some("/home/user".into()),
@@ -616,6 +621,7 @@ mod tests {
             .request(RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: RequestContext {
                     cwd: Some("/workspace".into()),
                     home: Some("/home/user".into()),
@@ -700,6 +706,7 @@ mod tests {
             .request(RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: RequestContext {
                     cwd: Some("/workspace".into()),
                     home: Some("/home/user".into()),
@@ -795,6 +802,7 @@ mod tests {
             .request(RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: RequestContext {
                     cwd: Some("/workspace".into()),
                     home: Some("/home/user".into()),
@@ -894,6 +902,7 @@ mod tests {
             .request(RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: ui_ctx.clone(),
             })
             .await
@@ -1017,6 +1026,7 @@ mod tests {
             .request(RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session,
+                pending_withdrawals: false,
                 ctx: ctx.clone(),
             })
             .await
@@ -1138,6 +1148,7 @@ mod tests {
         let reply = send_and_recv(socket, RpcRequest::RegisterUi {
             ui_client: Some("standalone".into()),
             resume_session: None,
+            pending_withdrawals: false,
             ctx: RequestContext::default(),
         })
         .await

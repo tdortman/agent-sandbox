@@ -43,6 +43,9 @@ pub const fn is_sandbox_request(req: &RpcRequest) -> bool {
             | RpcRequest::StartFilesystemMonitor { .. }
             | RpcRequest::FilesystemSnapshot { .. }
             | RpcRequest::RegisterNetworkFlow { .. }
+            | RpcRequest::SubscribeDecisionGeneration {
+                proxy_session: None
+            }
     )
 }
 
@@ -60,6 +63,10 @@ pub const fn is_proxy_request(req: &RpcRequest) -> bool {
             | RpcRequest::CheckNetworkFlow { .. }
             | RpcRequest::CancelCheck { .. }
             | RpcRequest::ReleaseNetworkFlow { .. }
+            | RpcRequest::SubscribeFrozenCgroups { .. }
+            | RpcRequest::SubscribeDecisionGeneration {
+                proxy_session: Some(_),
+            }
     )
 }
 
@@ -176,6 +183,7 @@ mod tests {
         let req = RpcRequest::RegisterUi {
             ui_client: Some("standalone".into()),
             resume_session: None,
+            pending_withdrawals: false,
             ctx: RequestContext::default(),
         };
 
@@ -266,6 +274,7 @@ mod tests {
             RpcRequest::RegisterUi {
                 ui_client: Some("standalone".into()),
                 resume_session: None,
+                pending_withdrawals: false,
                 ctx: RequestContext::default(),
             },
             RpcRequest::UnregisterUi,
@@ -397,6 +406,7 @@ mod tests {
         let req = RpcRequest::RegisterUi {
             ui_client: Some("standalone".into()),
             resume_session: None,
+            pending_withdrawals: false,
             ctx: RequestContext::default(),
         };
 
