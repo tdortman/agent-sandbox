@@ -35,11 +35,27 @@ pub fn target_from_notification(
     resolver: &Resolver,
     notif: &SeccompNotif,
 ) -> io::Result<Option<SyscallTarget>> {
+    target_from_notification_with(resolver, notif, true)
+}
+
+/// [`target_from_notification`] with control over INET URL schemes.
+///
+/// With `resolve_scheme` off the socket type is not inspected and the scheme
+/// is the syscall's default (`tcp` for connect, `udp` for the send family);
+/// callers pass `false` only when no decision reads it.
+///
+/// # Errors
+/// Returns tracee memory, descriptor, and path-resolution errors.
+pub fn target_from_notification_with(
+    resolver: &Resolver,
+    notif: &SeccompNotif,
+    resolve_scheme: bool,
+) -> io::Result<Option<SyscallTarget>> {
     match i64::from(notif.data.nr) {
-        nr::SENDTO => socket::target_from_sendto(resolver, notif),
-        nr::CONNECT => socket::target_from_connect(resolver, notif),
-        nr::SENDMSG => socket::target_from_sendmsg(resolver, notif),
-        nr::SENDMMSG => socket::target_from_sendmmsg(resolver, notif),
+        nr::SENDTO => socket::target_from_sendto(resolver, notif, resolve_scheme),
+        nr::CONNECT => socket::target_from_connect(resolver, notif, resolve_scheme),
+        nr::SENDMSG => socket::target_from_sendmsg(resolver, notif, resolve_scheme),
+        nr::SENDMMSG => socket::target_from_sendmmsg(resolver, notif, resolve_scheme),
         nr::OPEN | nr::OPENAT | nr::OPENAT2 | nr::CREAT => {
             Ok(open::target_from_open(resolver, notif))
         }

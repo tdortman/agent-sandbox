@@ -20,6 +20,21 @@ use crate::{
     pinning::{DirBase, PinScope, RESOLVE_IN_ROOT, Resolver},
 };
 
+/// The ungated devices the jail bind-mounts into its `/dev` tmpfs. A mount
+/// point cannot be unlinked, renamed or replaced from inside the jail, so the
+/// name always reaches the same ungated node. `/dev/ptmx` is left out: the jail
+/// does not mount it, so a tracee can create that name itself and point it at
+/// a gated device.
+const MOUNTED_UNGATED_DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/urandom",
+    "/dev/random",
+    "/dev/full",
+    "/dev/tty",
+    "/dev/pts/ptmx",
+];
+
 fn is_device_bypass(path: &Path) -> bool {
     agent_sandbox_syscall::floor::UNGATED_DEVICES
         .iter()
@@ -71,10 +86,22 @@ pub fn classify_open(
     pid: u32,
     capture: &OpenCapture,
 ) -> Option<SyscallTarget> {
-    // A non-UTF-8 name cannot be policy-keyed; fanotify gates it.
-    let name = Path::new(std::str::from_utf8(&capture.path).ok()?);
     let how = capture.how;
     let in_root = how.resolve & RESOLVE_IN_ROOT != 0;
+
+    // Such a name continues whatever the flags, as every outcome of the
+    // lookup below does for it. `RESOLVE_IN_ROOT` re-roots an absolute name
+    // under `dirfd`, where the name is not the mounted node.
+    if !in_root
+        && MOUNTED_UNGATED_DEVICES
+            .iter()
+            .any(|entry| capture.path == entry.as_bytes())
+    {
+        return None;
+    }
+
+    // A non-UTF-8 name cannot be policy-keyed; fanotify gates it.
+    let name = Path::new(std::str::from_utf8(&capture.path).ok()?);
 
     // The kernel ignores `dirfd` for an absolute name, so a bogus one only
     // matters when the name is relative or scoped under it.
@@ -278,7 +305,7 @@ mod tests {
 
     use agent_sandbox_core::{DeviceAccess, ResourceAccess};
 
-    use super::{classify_open, device_file_type, is_device_bypass};
+    use super::{MOUNTED_UNGATED_DEVICES, classify_open, device_file_type, is_device_bypass};
     use crate::{
         ResourceCapture, SeccompData, SeccompNotif, SyscallTarget,
         capture::{OpenArgs, OpenCapture, OpenHow, at_fdcwd_arg},
@@ -432,6 +459,19 @@ mod tests {
             no_symlinks.is_none(),
             "RESOLVE_NO_SYMLINKS on a symlink must not reach the device"
         );
+    }
+
+    #[test]
+    fn mounted_device_names_are_every_ungated_device_but_ptmx() {
+        use agent_sandbox_syscall::floor::UNGATED_DEVICES;
+
+        let mut mounted = MOUNTED_UNGATED_DEVICES.to_vec();
+        mounted.push("/dev/ptmx");
+        mounted.sort_unstable();
+        let mut ungated = UNGATED_DEVICES.to_vec();
+        ungated.sort_unstable();
+
+        assert_eq!(mounted, ungated);
     }
 
     #[test]

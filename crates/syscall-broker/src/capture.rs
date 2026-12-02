@@ -331,11 +331,15 @@ pub enum Batch {
 /// Returns the tracee read error, or `EFAULT` for a header cut short.
 pub fn capture_sendmmsg(pid: u32, msgvec: u64, vlen: usize) -> io::Result<Batch> {
     let mut first: Option<Destination> = None;
+    let count = vlen.min(BATCH_LIMIT);
 
-    for index in 0..vlen.min(BATCH_LIMIT) {
-        let offset = msgvec.saturating_add(u64::try_from(index * MMSGHDR_LEN).unwrap_or(u64::MAX));
-        let entry = read_tracee_bytes(pid, offset, MMSGHDR_LEN)?;
-        let Some(destination) = read_destination(pid, Msghdr::parse(&entry)?)? else {
+    // One read for every header; a vector cut short by unmapped memory leaves
+    // the missing headers empty, which `Msghdr::parse` rejects with `EFAULT`.
+    let headers = read_tracee_bytes(pid, msgvec, count * MMSGHDR_LEN)?;
+
+    for index in 0..count {
+        let entry = headers.chunks(MMSGHDR_LEN).nth(index).unwrap_or_default();
+        let Some(destination) = read_destination(pid, Msghdr::parse(entry)?)? else {
             continue;
         };
 

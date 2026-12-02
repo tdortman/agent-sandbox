@@ -31,9 +31,10 @@ const _SOCK_FILTER_LAYOUTS_MATCH: () = assert!(
 /// listed in `syscalls` on both `x86_64` and aarch64, except that
 /// `open`/`openat` with flags proving no device node is reachable are
 /// allowed in-kernel with no notification round trip (see
-/// [`open_notify_rules`]). Any other syscall is allowed. The filter also
-/// validates `struct seccomp_data.arch` against the target architecture,
-/// killing the process on a mismatch.
+/// [`open_notify_rules`]), and `sendto` without a destination address is
+/// allowed likewise (see [`sendto_notify_rules`]). Any other syscall is
+/// allowed. The filter also validates `struct seccomp_data.arch` against the
+/// target architecture, killing the process on a mismatch.
 /// # Panics
 /// Panics if seccomp filter construction fails or the compiled BPF program
 /// exceeds [`seccompiler::BPF_MAX_LEN`].
@@ -46,6 +47,8 @@ pub fn build_filter(syscalls: &std::collections::BTreeSet<i64>) -> BpfProgram {
             open_notify_rules(1)
         } else if nr == crate::policy::nr::OPENAT {
             open_notify_rules(2)
+        } else if nr == crate::policy::nr::SENDTO {
+            sendto_notify_rules()
         } else {
             // An empty rule vector means "match this syscall regardless of
             // its arguments", which is what the agent's pass-through
@@ -108,6 +111,16 @@ fn open_notify_rules(flags_arg: u8) -> Vec<SeccompRule> {
         SeccompRule::new(vec![dir_clear(), excl_clear])
             .expect("an open notify rule always carries conditions"),
     ]
+}
+
+/// Notify rule for `sendto`: trap only when `dest_addr` (`args[4]`) is
+/// non-null. A null destination sends on a connected socket, which names no
+/// address for policy to check, so the broker's answer is always `CONTINUE`;
+/// the register cannot change after the filter decides.
+fn sendto_notify_rules() -> Vec<SeccompRule> {
+    let dest_set = SeccompCondition::new(4, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)
+        .expect("sendto destination condition uses a valid arg index");
+    vec![SeccompRule::new(vec![dest_set]).expect("a sendto notify rule always carries conditions")]
 }
 
 const fn target_arch() -> TargetArch {

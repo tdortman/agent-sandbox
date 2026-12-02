@@ -59,6 +59,15 @@ fn held_terminal_plan(
     })
 }
 
+/// Who decided a notification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Answered {
+    /// The broker, without a policyd round trip.
+    Locally,
+    /// Policyd.
+    ByPolicyd,
+}
+
 pub async fn dispatch_notification_with_mode(
     policy_socket: &Path,
     resolver: &Resolver,
@@ -68,7 +77,7 @@ pub async fn dispatch_notification_with_mode(
     received: Received,
     timeout: Duration,
     network_policy: NetworkPolicyBypass,
-) {
+) -> Answered {
     let Received { notif, pending } = received;
 
     if !notification_arch_valid(&notif) {
@@ -79,10 +88,13 @@ pub async fn dispatch_notification_with_mode(
         );
 
         respond_denied(pending);
-        return;
+        return Answered::Locally;
     }
 
-    let facts = normalize_or_failure(resolver, &notif);
+    // Proxy mode bypasses every INET target whatever its scheme (see
+    // `NetworkOwnership::syscall_gate_skips`), so the socket type lookup
+    // would only feed a discarded value.
+    let facts = normalize_or_failure(resolver, &notif, !network_policy.ownership.proxy_mode);
 
     if let NormalizedNotification::ClassificationFailure { error, transient } = &facts {
         if *transient {
@@ -117,6 +129,7 @@ pub async fn dispatch_notification_with_mode(
         } if super::is_policy_socket_bypass(resolver, target, policy_socket)
     );
 
+    let mut answered = Answered::Locally;
     let plan = if policy_socket_bypass {
         // The broker must be able to service the policy RPC that authorizes
         // every other notification; routing this infrastructure connection
@@ -129,9 +142,9 @@ pub async fn dispatch_notification_with_mode(
     } else {
         match facts {
             // The local copy of policyd's filesystem policy covers the
-            // target, so its emulation needs no policyd round trip. Live
-            // verdicts (denies, session buckets, approvals) still round-trip:
-            // anything the copy does not allow is decided by `decide`.
+            // target, so its emulation needs no policyd round trip.
+            // Anything the copy does not allow (denies, once approvals,
+            // prompts) is decided by `decide`.
             NormalizedNotification::Target {
                 target: SyscallTarget::Filesystem(target),
             } if local_filesystem.allows_all(&target.checks) => {
@@ -142,6 +155,14 @@ pub async fn dispatch_notification_with_mode(
                 if let Some(plan) = held_terminal_plan(resolver, &facts, notif.pid) {
                     plan
                 } else {
+                    // `decide` asks policyd about every target but an errno.
+                    if matches!(
+                        &facts,
+                        NormalizedNotification::Target { target } if !matches!(target, SyscallTarget::Errno(_))
+                    ) {
+                        answered = Answered::ByPolicyd;
+                    }
+
                     decide(client, sandbox_session_id, notif.pid, timeout, facts).await
                 }
             }
@@ -149,6 +170,7 @@ pub async fn dispatch_notification_with_mode(
     };
 
     execute_response_plan(plan, resolver, pending, &notif);
+    answered
 }
 
 /// Reply to the tracee with `EACCES` and log the notification response.

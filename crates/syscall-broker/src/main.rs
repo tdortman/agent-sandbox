@@ -15,14 +15,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
 
 use agent_sandbox_core::{
     FilesystemReplica, InodeIdentity, NetworkOwnership, REFRESH_INTERVAL, ResourceKind,
-    SessionExport, session_export_path,
+    SessionExport,
+    log_pace::{LogPace, STATS_LOG_INTERVAL},
+    session_export_path,
 };
 use agent_sandbox_syscall::policy::nr;
 use agent_sandbox_syscall_broker::{
@@ -121,6 +123,67 @@ struct Cli {
 /// keeping policy requests concurrent.
 const WORKER_LIMIT: usize = 2;
 
+/// Log target of the notification counters, so they can be enabled alone:
+/// `RUST_LOG=agent_sandbox_syscall_broker::stats=debug`.
+const STATS_TARGET: &str = "agent_sandbox_syscall_broker::stats";
+
+/// Notification counters. Relaxed atomics: the workers bump them for every
+/// notification and log them from that same path.
+struct Stats {
+    notifications: AtomicU64,
+    opens: AtomicU64,
+    sockets: AtomicU64,
+    policyd_calls: AtomicU64,
+    pace: LogPace,
+}
+
+static STATS: Stats = Stats {
+    notifications: AtomicU64::new(0),
+    opens: AtomicU64::new(0),
+    sockets: AtomicU64::new(0),
+    policyd_calls: AtomicU64::new(0),
+    pace: LogPace::every(STATS_LOG_INTERVAL),
+};
+
+impl Stats {
+    /// Count one answered notification of syscall `nr`.
+    fn count(&self, nr: i32, answered: dispatch::Answered) {
+        self.notifications.fetch_add(1, Ordering::Relaxed);
+
+        if is_open_family_syscall(nr) {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+        } else if matches!(
+            i64::from(nr),
+            nr::CONNECT | nr::SENDTO | nr::SENDMSG | nr::SENDMMSG
+        ) {
+            self.sockets.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if answered == dispatch::Answered::ByPolicyd {
+            self.policyd_calls.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if self.pace.due() {
+            self.log("interval");
+        }
+    }
+
+    /// Log the counters as one structured line. Stderr is the sandboxed
+    /// program's, so the line is off unless the log filter enables debug for
+    /// [`STATS_TARGET`].
+    fn log(&self, reason: &str) {
+        debug!(
+            target: STATS_TARGET,
+            notifications = self.notifications.load(Ordering::Relaxed),
+            opens = self.opens.load(Ordering::Relaxed),
+            sockets = self.sockets.load(Ordering::Relaxed),
+            policyd_calls = self.policyd_calls.load(Ordering::Relaxed),
+            reason,
+            "broker notifications",
+        );
+    }
+}
+
 /// State every broker worker shares.
 struct Shared {
     policy_socket: PathBuf,
@@ -141,6 +204,10 @@ fn main() -> std::io::Result<()> {
                 .unwrap_or_else(|_| "agent_sandbox_syscall_broker=info".into()),
         )
         .with_writer(std::io::stderr)
+        // Stderr is the sandboxed program's and may be a closed pipe. The
+        // default reports a failed write with `eprintln!`, which panics the
+        // logging thread: a worker, or the one that ends the process.
+        .log_internal_errors(false)
         .with_target(false)
         .without_time()
         .init();
@@ -292,7 +359,8 @@ fn serve(shared: &Shared) -> std::io::Result<()> {
             },
         };
 
-        runtime.block_on(dispatch::dispatch_notification_with_mode(
+        let nr = received.notif.data.nr;
+        let answered = runtime.block_on(dispatch::dispatch_notification_with_mode(
             &shared.policy_socket,
             &shared.resolver,
             &mut policy_client,
@@ -302,6 +370,7 @@ fn serve(shared: &Shared) -> std::io::Result<()> {
             shared.timeout,
             shared.network_policy.clone(),
         ));
+        STATS.count(nr, answered);
     }
 }
 
@@ -347,6 +416,7 @@ fn supervise_child(pid: i32) -> ! {
         }
     };
     kill_descendants();
+    STATS.log("shutdown");
     std::process::exit(code);
 }
 

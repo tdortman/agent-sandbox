@@ -103,15 +103,23 @@ const fn scheme_for_socket_type(sock_type: i32) -> &'static str {
 
 /// Resolve the URL scheme for a tracee fd. Tries `get_socket_type` first;
 /// on any failure, returns the per-syscall default. `sockfd` comes from
-/// `notif.data.args[0]` for sendto/sendmsg/sendmmsg/connect.
-fn scheme_for_fd(notif: &SeccompNotif, sockfd: u64, default: &str) -> String {
+/// `notif.data.args[0]` for sendto/sendmsg/sendmmsg/connect. With
+/// `resolve_scheme` off the socket is not inspected and the default stands.
+fn scheme_for_fd(
+    notif: &SeccompNotif,
+    sockfd: u64,
+    default: &'static str,
+    resolve_scheme: bool,
+) -> &'static str {
+    if !resolve_scheme {
+        return default;
+    }
+
     let Some(sockfd_i32) = i32::try_from(sockfd).ok() else {
-        return default.to_owned();
+        return default;
     };
 
-    get_socket_type(notif.pid, sockfd_i32)
-        .map_or(default, |sock_type| scheme_for_socket_type(sock_type))
-        .to_owned()
+    get_socket_type(notif.pid, sockfd_i32).map_or(default, scheme_for_socket_type)
 }
 
 /// Parse a raw sockaddr buffer into a `SockaddrTarget`.
@@ -205,16 +213,16 @@ fn parse_sockaddr(bytes: &[u8], addrlen: usize) -> Option<SockaddrTarget> {
 pub fn target_from_connect(
     resolver: &Resolver,
     notif: &SeccompNotif,
+    resolve_scheme: bool,
 ) -> io::Result<Option<SyscallTarget>> {
     let args = &notif.data.args;
-    let scheme = scheme_for_fd(notif, args[0], "tcp");
     let sockaddr = read_sockaddr(notif.pid, args[1], args[2])?;
 
     Ok(classify(
         resolver,
         notif.pid,
         sockaddr,
-        &scheme,
+        || scheme_for_fd(notif, args[0], "tcp", resolve_scheme),
         ResourceAccess::Socket(SocketAccess::Connect),
         None,
     ))
@@ -235,16 +243,23 @@ pub fn target_from_connect(
 pub fn target_from_sendto(
     resolver: &Resolver,
     notif: &SeccompNotif,
+    resolve_scheme: bool,
 ) -> io::Result<Option<SyscallTarget>> {
     let args = &notif.data.args;
-    let scheme = scheme_for_fd(notif, args[0], "udp");
+
+    // The seccomp filter already lets a null destination through; this keeps
+    // the broker's answer identical for a notification that arrives anyway.
+    if args[4] == 0 {
+        return Ok(None);
+    }
+
     let sockaddr = read_sockaddr(notif.pid, args[4], args[5])?;
 
     Ok(classify(
         resolver,
         notif.pid,
         sockaddr,
-        &scheme,
+        || scheme_for_fd(notif, args[0], "udp", resolve_scheme),
         ResourceAccess::Socket(SocketAccess::Send),
         None,
     ))
@@ -265,18 +280,17 @@ pub fn target_from_sendto(
 pub fn target_from_sendmsg(
     resolver: &Resolver,
     notif: &SeccompNotif,
+    resolve_scheme: bool,
 ) -> io::Result<Option<SyscallTarget>> {
     let Some(destination) = capture_sendmsg(notif.pid, notif.data.args[1])? else {
         return Ok(None);
     };
 
-    let scheme = scheme_for_fd(notif, notif.data.args[0], "udp");
-
     Ok(classify(
         resolver,
         notif.pid,
         Some(destination.sockaddr),
-        &scheme,
+        || scheme_for_fd(notif, notif.data.args[0], "udp", resolve_scheme),
         ResourceAccess::Socket(SocketAccess::Send),
         Some(destination.msghdr),
     ))
@@ -296,6 +310,7 @@ pub fn target_from_sendmsg(
 pub fn target_from_sendmmsg(
     resolver: &Resolver,
     notif: &SeccompNotif,
+    resolve_scheme: bool,
 ) -> io::Result<Option<SyscallTarget>> {
     let msgvec = notif.data.args[1];
     let vlen = usize::try_from(notif.data.args[2]).unwrap_or(0);
@@ -310,13 +325,11 @@ pub fn target_from_sendmmsg(
         Batch::Single(destination) => destination,
     };
 
-    let scheme = scheme_for_fd(notif, notif.data.args[0], "udp");
-
     Ok(classify(
         resolver,
         notif.pid,
         Some(destination.sockaddr),
-        &scheme,
+        || scheme_for_fd(notif, notif.data.args[0], "udp", resolve_scheme),
         ResourceAccess::Socket(SocketAccess::Send),
         None,
     ))
@@ -330,7 +343,7 @@ fn classify(
     resolver: &Resolver,
     pid: u32,
     sockaddr: Option<Sockaddr>,
-    scheme: &str,
+    scheme: impl FnOnce() -> &'static str,
     access: ResourceAccess,
     msghdr: Option<Msghdr>,
 ) -> Option<SyscallTarget> {
@@ -346,7 +359,7 @@ fn classify(
         SockaddrTarget::Inet { ip, port } => SyscallTarget::Network(NetworkTarget {
             host: ip.to_string(),
             port,
-            scheme: scheme.to_string(),
+            scheme: scheme().to_owned(),
         }),
 
         SockaddrTarget::Unix {

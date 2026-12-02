@@ -3,7 +3,7 @@ use std::{io, path::Path, time::Duration};
 use agent_sandbox_core::{FileAccess, FilesystemCheckReply, ResourceCheckReply, VerdictSource};
 use agent_sandbox_syscall_broker::{
     FilesystemTarget, PersistentPolicyClient, Resolver, ResourceTarget, SeccompNotif,
-    SyscallTarget, target_from_notification,
+    SyscallTarget, target_from_notification_with,
 };
 
 /// Facts extracted from a raw seccomp notification before policy evaluation.
@@ -30,8 +30,9 @@ impl NormalizedNotification {
 pub fn normalize(
     resolver: &Resolver,
     notif: &SeccompNotif,
+    resolve_scheme: bool,
 ) -> Result<NormalizedNotification, io::Error> {
-    target_from_notification(resolver, notif).map(|target| {
+    target_from_notification_with(resolver, notif, resolve_scheme).map(|target| {
         target.map_or(NormalizedNotification::Continue, |target| {
             NormalizedNotification::Target { target }
         })
@@ -232,8 +233,12 @@ impl ResponsePlan {
     }
 }
 
-pub fn normalize_or_failure(resolver: &Resolver, notif: &SeccompNotif) -> NormalizedNotification {
-    match normalize(resolver, notif) {
+pub fn normalize_or_failure(
+    resolver: &Resolver,
+    notif: &SeccompNotif,
+    resolve_scheme: bool,
+) -> NormalizedNotification {
+    match normalize(resolver, notif, resolve_scheme) {
         Ok(facts) => facts,
 
         Err(error) => NormalizedNotification::classification_failure(error),
