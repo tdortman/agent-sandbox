@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         mpsc::{self, SyncSender, TrySendError},
@@ -18,18 +18,22 @@ use agent_sandbox_core::{
     FlowContext, FlowOwner, FlowRegistration, NetworkFlowKey, NetworkOwnership,
     NormalizedPolicyHost, OwnerResolution, OwnerSnapshot, SandboxPaths, SocketIdentity,
     VerdictSource, is_quic_initial, lookup_dns_names, mappings_from_response,
-    network_revocation::NetworkPolicyRevocation, replayable_destination_verdict,
-    socket_owner::KernelOwnerResolver, verdict_map::DestKey,
+    network_revocation::NetworkPolicyRevocation,
+    replayable_destination_verdict,
+    socket_owner::KernelOwnerResolver,
+    verdict_map::{DestKey, VERDICT_ALLOW},
 };
 use nfq_updated::{Message, Verdict};
 use tracing::{debug, info, warn};
 
 use crate::{
     args::Cli,
-    attribution, owner, packet, policy,
+    attribution,
+    decision_generation::DecisionGeneration,
+    owner, packet, policy,
     policy::TransportCheck,
     verdict_cache::{
-        MapVerdictCache, VerdictCache, VerdictCacheHandle, open_verdict_cache, owner_cgroup_id,
+        MapVerdictCache, VerdictCache, VerdictCacheHandle, cgroup_dir_id, open_verdict_cache,
         owner_cgroup_path,
     },
 };
@@ -95,10 +99,23 @@ enum BindingsPersistence {
     Sync,
 }
 
+/// The cache and policyd generations in force when a decision started.
+#[derive(Clone, Copy)]
+pub struct DecisionEpoch {
+    cache_generation: u32,
+    decision_generation: Option<u64>,
+}
+
 pub struct NfqState<V: VerdictCache = MapVerdictCache> {
     pub(crate) dns_cache: Arc<std::sync::Mutex<DnsCache>>,
     pub(crate) network_revocation: Option<Arc<NetworkPolicyRevocation>>,
     pub(crate) verdict_cache: VerdictCacheHandle<V>,
+    /// Policyd's decision generation, which gates every cached allow.
+    pub(crate) decision_generation: DecisionGeneration,
+    /// When the first cached allow decided for a DNS name outlives that
+    /// name's mapping. Expiry of a mapping retires nothing by itself, so the
+    /// cache is retired once this passes.
+    named_allow_deadline: Mutex<Option<Instant>>,
     attribution: Arc<Mutex<attribution::SessionAttribution>>,
     pub(crate) approved_bindings: Arc<std::sync::Mutex<ApprovedBindings>>,
     approved_bindings_persistence: BindingsPersistence,
@@ -151,6 +168,8 @@ impl NfqState {
 
         let mut state = Self {
             verdict_cache,
+            decision_generation: DecisionGeneration::default(),
+            named_allow_deadline: Mutex::default(),
             dns_cache: Arc::new(std::sync::Mutex::new(dns_cache)),
             approved_bindings: Arc::new(std::sync::Mutex::new(approved_bindings)),
             network_revocation: None,
@@ -209,6 +228,8 @@ impl<V: VerdictCache> NfqState<V> {
             dns_cache: Arc::clone(&self.dns_cache),
             network_revocation: self.network_revocation.clone(),
             verdict_cache,
+            decision_generation: std::mem::take(&mut self.decision_generation),
+            named_allow_deadline: std::mem::take(&mut self.named_allow_deadline),
             attribution: Arc::clone(&self.attribution),
             approved_bindings: Arc::clone(&self.approved_bindings),
             approved_bindings_persistence: persistence,
@@ -277,10 +298,18 @@ impl<V: VerdictCache> NfqState<V> {
     }
 
     /// Record one policyd answer in the verdict cache when it is replayable
-    /// and `generation` (from [`VerdictCache::generation`], captured before
-    /// the decision started) is still current. A fresh approval the cache
+    /// and the cache generation in `epoch` (captured before the decision
+    /// started) is still current. A fresh approval the cache
     /// refuses to publish still clears that destination, so a stale deny
     /// cannot shadow the approval.
+    ///
+    /// An allow is published only while policyd's decision generation is
+    /// known and still equals the one in `epoch`, captured before the check
+    /// was sent: a change since then may have retracted the grant the answer
+    /// rests on. Policyd's generation changes whenever an answer could come
+    /// out differently, and a change retires the whole cache
+    /// ([`Self::adopt_decision_generation`]), which is what retracts a
+    /// published allow. A denial keeps the cache-generation rule alone.
     ///
     /// `key` is scoped to the deciding sandbox's cgroup, so the entry never
     /// answers another sandbox. It is still not scoped to a name: an answer
@@ -294,7 +323,7 @@ impl<V: VerdictCache> NfqState<V> {
         source: Option<&VerdictSource>,
         hostname: &str,
         dst_ip: &str,
-        generation: u32,
+        epoch: DecisionEpoch,
     ) {
         let VerdictCacheHandle::Enabled { cache, .. } = &self.verdict_cache else {
             return;
@@ -305,10 +334,127 @@ impl<V: VerdictCache> NfqState<V> {
             return;
         }
 
-        match replayable_destination_verdict(allowed, source, hostname, dst_ip) {
-            Some(verdict) => cache.publish_verdict(key, verdict, generation),
+        let verdict = replayable_destination_verdict(allowed, source).filter(|verdict| {
+            *verdict != VERDICT_ALLOW
+                || self.allow_publishable(epoch.decision_generation, hostname, dst_ip)
+        });
+
+        match verdict {
+            Some(verdict) => cache.publish_verdict(key, verdict, epoch.cache_generation),
             None if allowed && source.is_some() => cache.clear_verdict(key),
             None => {}
+        }
+    }
+
+    /// The generations a decision about to start must still find unchanged
+    /// when its answer arrives.
+    pub(crate) fn decision_epoch(&self) -> DecisionEpoch {
+        DecisionEpoch {
+            cache_generation: match &self.verdict_cache {
+                VerdictCacheHandle::Enabled { cache, .. } => cache.generation(),
+                _ => 0,
+            },
+            decision_generation: self.decision_generation.known(),
+        }
+    }
+
+    /// Whether an allow decided for `hostname` may be published, given the
+    /// generation `known` when its check was sent. Registers when a published
+    /// allow for a DNS name stops being valid.
+    fn allow_publishable(&self, known: Option<u64>, hostname: &str, dst_ip: &str) -> bool {
+        if known.is_none() || self.decision_generation.known() != known {
+            return false;
+        }
+
+        if hostname == dst_ip {
+            return true;
+        }
+
+        // A name that is not live in the DNS cache cannot be bounded.
+        let Some(remaining) = self.dns_cache.lock().ok().and_then(|cache| {
+            cache
+                .names(dst_ip)
+                .into_iter()
+                .find(|name| name.host == hostname)
+                .map(|name| name.remaining_ttl)
+        }) else {
+            return false;
+        };
+
+        // The reported lifetime is rounded up to a second; one second less
+        // stays within the mapping.
+        let until = Instant::now() + Duration::from_secs(u64::from(remaining.saturating_sub(1)));
+        let mut deadline = self
+            .named_allow_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *deadline = Some(deadline.map_or(until, |current| current.min(until)));
+        true
+    }
+
+    /// Whether a cached allow may be used now: policyd's generation is known
+    /// and no cached allow for a DNS name has outlived its mapping. Retires
+    /// the cache when one has.
+    pub(crate) fn cached_allow_usable(&self) -> bool {
+        if self.decision_generation.known().is_none() {
+            return false;
+        }
+
+        // The lock spans the retirement, so an allow registered meanwhile
+        // keeps its deadline.
+        let mut deadline = self
+            .named_allow_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if deadline.is_some_and(|until| until <= Instant::now()) {
+            match self.invalidate_verdict_cache() {
+                Ok(()) => *deadline = None,
+                Err(error) => {
+                    warn!(%error, "cannot retire cached allows for an expired DNS mapping");
+                }
+            }
+
+            return false;
+        }
+
+        drop(deadline);
+        true
+    }
+
+    /// Adopt a decision generation policyd published. A value other than the
+    /// known one retires every cached verdict.
+    ///
+    /// The value is known before the cache is retired, so an allow decided
+    /// under the previous value that is published meanwhile is retired with
+    /// the rest.
+    ///
+    /// # Errors
+    /// Returns an error when the cache could not be retired; the generation
+    /// is then unknown, and no allow is published or replayed.
+    pub(crate) fn adopt_decision_generation(&self, generation: u64) -> std::io::Result<()> {
+        if self.decision_generation.replace(Some(generation)) == Some(generation) {
+            return Ok(());
+        }
+
+        self.invalidate_verdict_cache().inspect_err(|_| {
+            self.decision_generation.replace(None);
+        })?;
+
+        info!("decision generation changed; cached verdicts retired");
+        Ok(())
+    }
+
+    /// The subscription to policyd's decision generation ended: nothing
+    /// retracts a published allow any more, so the generation is unknown and
+    /// the cache is retired. A failed retirement is repeated by the next
+    /// [`Self::adopt_decision_generation`], which always follows an unknown
+    /// generation.
+    pub(crate) fn lose_decision_generation(&self) {
+        self.decision_generation.replace(None);
+
+        if let Err(error) = self.invalidate_verdict_cache() {
+            warn!(%error, "cannot retire cached verdicts after losing the decision generation");
         }
     }
 
@@ -374,11 +520,9 @@ impl<V: VerdictCache> NfqState<V> {
     }
 
     fn remember_attribution(&self, session_id: &str, ip: &str, hostname: &str, ttl: u32) {
-        let Ok(mut attribution) = self.attribution.lock() else {
-            return;
-        };
-
-        if let Err(error) = attribution.remember(session_id, ip, hostname, ttl) {
+        if let Err(error) =
+            attribution::remember_shared(&self.attribution, session_id, ip, hostname, ttl)
+        {
             warn!(
                 session_id,
                 ip,
@@ -713,7 +857,7 @@ fn register_proxy_flow(
         // not be accepted unrouted.
         Ok(true) => match remember_approved_flow(state, flow, owner.identity()) {
             Remembered::Stored => {
-                info!(
+                debug!(
                     protocol = meta.protocol.as_str(),
                     src = %meta.src_ip,
                     src_port = meta.src_port,
@@ -843,7 +987,7 @@ pub fn handle_packet_payload_with_registration<V: VerdictCache>(
         };
     }
 
-    info!(
+    debug!(
         protocol = meta.protocol.as_str(),
         src = %meta.src_ip,
         src_port = meta.src_port,
@@ -917,8 +1061,10 @@ pub fn handle_packet_payload_with_registration<V: VerdictCache>(
     }
 
     let owner_identity = source_owner.map(OwnerSnapshot::identity);
-    let scope = owner_identity.and_then(owner_scope);
-    let cgroup_id = owner_identity.and_then(owner_cgroup_id);
+    // One cgroup read per packet; the scope string is only borrowed from it.
+    let cgroup_path = owner_identity.and_then(owner_cgroup_path);
+    let cgroup_id = cgroup_path.as_deref().and_then(cgroup_dir_id);
+    let scope = cgroup_path.as_deref().map(Path::to_string_lossy);
     let allowed =
         match policy::transport_check(state, meta, src_pid, scope.as_deref(), cgroup_id, check) {
             TransportCheck::Rejected(verdict) => {
@@ -930,7 +1076,7 @@ pub fn handle_packet_payload_with_registration<V: VerdictCache>(
             TransportCheck::Allowed(destination) => destination,
         };
 
-    info!(
+    debug!(
         protocol = meta.protocol.as_str(),
         host = %allowed.hostname,
         dst = %allowed.dst_ip,
@@ -1036,6 +1182,8 @@ pub mod tests {
             ))),
             network_revocation: None,
             verdict_cache: VerdictCacheHandle::Disabled,
+            decision_generation: DecisionGeneration::default(),
+            named_allow_deadline: Mutex::default(),
             approved_bindings_persistence: BindingsPersistence::Sync,
             approved_flows: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cache_path: PathBuf::from(DEFAULT_CACHE_PATH),

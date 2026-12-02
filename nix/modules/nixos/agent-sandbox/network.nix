@@ -399,6 +399,9 @@ let
           # conntrack rule above.
           fib daddr type local meta l4proto tcp accept
           meta mark ${proxyMark} meta l4proto tcp accept
+          # A QUIC flow nfq already registered carries the proxy mark after
+          # the interception table's queue; it is not queued a second time.
+          meta mark ${proxyMark} meta l4proto udp accept
           ip protocol udp ct state new,untracked queue num ${toString runtime.queueNumber}
           meta nfproto ipv6 meta l4proto udp ct state new,untracked queue num ${toString runtime.queueNumber}
         ''}

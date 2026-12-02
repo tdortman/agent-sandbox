@@ -2,7 +2,9 @@
 
 use std::{
     collections::HashMap,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -244,7 +246,16 @@ impl DnsCache {
         })
     }
 
-    fn persist(&self) -> std::io::Result<()> {
+    /// Write every live entry to the cache file, merged with the unexpired
+    /// entries already on disk. A cache without a path writes nothing.
+    ///
+    /// Callers that insert several mappings with
+    /// [`remember_ephemeral`](Self::remember_ephemeral) call this once
+    /// afterwards instead of paying one write per mapping.
+    ///
+    /// # Errors
+    /// Returns the I/O error from reading-merging or writing the file.
+    pub fn persist(&self) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -342,9 +353,44 @@ impl DnsCache {
     }
 }
 
+/// What identifies one version of the cache file: the writer replaces it
+/// atomically, so a new write changes the inode, and the kernel's
+/// fine-grained timestamps separate writes that follow a stat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    inode: u64,
+    modified: SystemTime,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+
+        Some(Self {
+            inode: metadata.ino(),
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+}
+
+struct LoadedFile {
+    stamp: FileStamp,
+    cache: DnsCache,
+}
+
+/// Parsed cache files by path, so a lookup parses the file only after it
+/// changed. shortcut: one entry per distinct path is never dropped; production
+/// uses a single path.
+static LOADED_FILES: LazyLock<Mutex<HashMap<PathBuf, LoadedFile>>> = LazyLock::new(Mutex::default);
+
 /// One-shot lookup: load the DNS cache (from `cache_path`, the
 /// `AGENT_SANDBOX_DNS_CACHE` environment variable, or the default path) and
 /// return every live hostname for `ip`, most recently remembered first.
+///
+/// The file is parsed again only when it changed since the previous lookup of
+/// the same path; a missing file reads as empty.
 pub fn lookup_dns_names(ip: &str, cache_path: Option<&Path>) -> Vec<CachedName> {
     let path = cache_path
         .map(std::path::Path::to_path_buf)
@@ -353,11 +399,28 @@ pub fn lookup_dns_names(ip: &str, cache_path: Option<&Path>) -> Vec<CachedName> 
                 .ok()
                 .map(PathBuf::from)
         })
-        .or_else(|| Some(PathBuf::from(DEFAULT_CACHE_PATH)));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_PATH));
 
-    let mut cache = DnsCache::new(path, DEFAULT_MAX_TTL);
+    let mut files = LOADED_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // The stamp is read before the file, so a write in between leaves an
+    // older stamp on newer content and the next lookup reloads.
+    let Some(stamp) = FileStamp::of(&path) else {
+        files.remove(&path);
+        return Vec::new();
+    };
+
+    if let Some(loaded) = files.get(&path)
+        && loaded.stamp == stamp
+    {
+        return loaded.cache.names(ip);
+    }
+
+    let mut cache = DnsCache::new(Some(&path), DEFAULT_MAX_TTL);
     cache.reload();
-    cache.names(ip)
+    let names = cache.names(ip);
+    files.insert(path, LoadedFile { stamp, cache });
+    names
 }
 
 #[cfg(test)]
@@ -366,7 +429,7 @@ mod tests {
 
     use super::{
         CacheEntry, CacheFile, DnsCache, MAX_NAMES_PER_IP, MAX_PERSISTED_NAMES, bound_snapshot,
-        unix_now,
+        lookup_dns_names, unix_now,
     };
 
     #[test]
@@ -595,6 +658,37 @@ mod tests {
             reader.lookup("203.0.113.7"),
             Some("new.example".to_string())
         );
+    }
+
+    #[test]
+    fn lookup_reparses_the_file_only_after_it_changed() {
+        let dir = tempfile::tempdir().expect("create temp dir for dns cache test");
+        let path = dir.path().join("dns-cache.json");
+        let mut writer = DnsCache::new(Some(&path), 300);
+        writer.remember("10.0.0.1", "first.example", 60);
+
+        let names = |ip| lookup_dns_names(ip, Some(&path));
+        assert_eq!(names("10.0.0.1")[0].host, "first.example");
+
+        // Same inode, length and mtime: nothing marks this file as changed.
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("cache file mtime");
+        let raw = std::fs::read_to_string(&path).expect("read cache file");
+        std::fs::write(&path, raw.replace("first.example", "other.example"))
+            .expect("rewrite cache file in place");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(modified))
+            .expect("restore mtime");
+        assert_eq!(names("10.0.0.1")[0].host, "first.example");
+
+        // An atomic rewrite changes the file's identity and is read again.
+        writer.remember("10.0.0.2", "second.example", 60);
+        assert_eq!(names("10.0.0.2")[0].host, "second.example");
+        std::fs::remove_file(&path).expect("remove cache file");
+        assert_eq!(names("10.0.0.2"), Vec::new());
     }
 
     #[test]

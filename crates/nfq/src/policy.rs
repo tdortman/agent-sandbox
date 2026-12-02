@@ -3,12 +3,16 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use agent_sandbox_core::{
     FlowRegistration, PersistentRpcClient, RequestContext, RpcReply, RpcRequest, VerdictSource,
-    attach_check_aliases, daemon_context, hosts::sanitize_aliases, verdict_map::VERDICT_DENY,
+    attach_check_aliases, daemon_context,
+    hosts::sanitize_aliases,
+    log_pace::{LogPace, STATS_LOG_INTERVAL},
+    verdict_map::VERDICT_DENY,
 };
 use nfq_updated::Verdict;
 use tracing::{info, warn};
@@ -213,6 +217,42 @@ pub enum TransportCheck {
     Allowed(AllowedDestination),
 }
 
+/// Destination check counters. Relaxed atomics: every destination check
+/// bumps them and logs them from that same path.
+struct Stats {
+    checks: AtomicU64,
+    cached_allows: AtomicU64,
+    cached_denies: AtomicU64,
+    policyd_checks: AtomicU64,
+    pace: LogPace,
+}
+
+static STATS: Stats = Stats {
+    checks: AtomicU64::new(0),
+    cached_allows: AtomicU64::new(0),
+    cached_denies: AtomicU64::new(0),
+    policyd_checks: AtomicU64::new(0),
+    pace: LogPace::every(STATS_LOG_INTERVAL),
+};
+
+impl Stats {
+    /// Count one destination check answered from `answer`.
+    fn count(&self, answer: &AtomicU64) {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        answer.fetch_add(1, Ordering::Relaxed);
+
+        if self.pace.due() {
+            info!(
+                checks = self.checks.load(Ordering::Relaxed),
+                cached_allows = self.cached_allows.load(Ordering::Relaxed),
+                cached_denies = self.cached_denies.load(Ordering::Relaxed),
+                policyd_checks = self.policyd_checks.load(Ordering::Relaxed),
+                "destination checks",
+            );
+        }
+    }
+}
+
 /// Run the destination policy check for one packet and apply its side
 /// effects.
 ///
@@ -230,10 +270,7 @@ pub fn transport_check<V: VerdictCache>(
     cgroup_id: Option<u64>,
     check: &mut impl FnMut(CheckDestinationArgs<'_>) -> DestinationVerdict,
 ) -> TransportCheck {
-    let generation = match &state.verdict_cache {
-        VerdictCacheHandle::Enabled { cache, .. } => cache.generation(),
-        _ => 0,
-    };
+    let epoch = state.decision_epoch();
     let dst_ip = policy_destination(meta.dst_ip).to_string();
     // A flow whose owner cgroup is unknown has no key: a verdict not tied to
     // one sandbox could answer another.
@@ -244,11 +281,17 @@ pub fn transport_check<V: VerdictCache>(
         _ => None,
     };
 
-    if let Some(cached) = key.as_ref().and_then(|key| match &state.verdict_cache {
+    let cached = key.as_ref().and_then(|key| match &state.verdict_cache {
         VerdictCacheHandle::Enabled { cache, .. } => cache.cached_verdict(key),
         _ => None,
-    }) {
+    });
+
+    // An allow is replayed only while policyd's generation is known.
+    if let Some(cached) =
+        cached.filter(|cached| *cached == VERDICT_DENY || state.cached_allow_usable())
+    {
         if cached == VERDICT_DENY {
+            STATS.count(&STATS.cached_denies);
             info!(
                 protocol = meta.protocol.as_str(),
                 dst = %dst_ip,
@@ -260,6 +303,7 @@ pub fn transport_check<V: VerdictCache>(
             return TransportCheck::Rejected(REJECT_VERDICT);
         }
 
+        STATS.count(&STATS.cached_allows);
         info!(
             protocol = meta.protocol.as_str(),
             dst = %dst_ip,
@@ -289,6 +333,7 @@ pub fn transport_check<V: VerdictCache>(
     // Only plain hostnames, at most a handful: the prompt shows these.
     let aliases = sanitize_aliases(aliases);
 
+    STATS.count(&STATS.policyd_checks);
     let result = check(CheckDestinationArgs {
         hostname: &hostname,
         dst_ip: &dst_ip,
@@ -302,14 +347,7 @@ pub fn transport_check<V: VerdictCache>(
     let (allowed, source) = (result.allowed, result.source);
 
     if let Some(key) = &key {
-        state.publish_transport_verdict(
-            key,
-            allowed,
-            source.as_ref(),
-            &hostname,
-            &dst_ip,
-            generation,
-        );
+        state.publish_transport_verdict(key, allowed, source.as_ref(), &hostname, &dst_ip, epoch);
     }
 
     if !allowed {
@@ -344,12 +382,13 @@ mod tests {
     };
 
     use agent_sandbox_core::{
-        ApprovalScope, VerdictSource,
+        ApprovalScope, RpcReply, VerdictSource,
         verdict_map::{DestKey, VERDICT_ALLOW, VERDICT_DENY},
     };
 
     use super::*;
     use crate::{
+        decision_generation::fake_policyd::FakePolicyd,
         flow::{
             PacketOutcome, handle_packet_payload_with_registration,
             tests::{DNS_IP, build_udp_data_packet, policy_allow, policy_deny, state_for_tests},
@@ -494,6 +533,8 @@ mod tests {
             .lock()
             .expect("lock dns cache")
             .remember_ephemeral("93.184.216.34", "93.184.216.34", 300);
+        // Policyd's decision generation is known unless a test says otherwise.
+        state.decision_generation.replace(Some(1));
         state
     }
 
@@ -778,6 +819,341 @@ mod tests {
             1,
             "an unknown owner never publishes: only the seeded entry remains"
         );
+    }
+
+    /// What the packet path answered for one flow, and how often policyd was
+    /// asked.
+    struct Flows<'a> {
+        state: &'a NfqState<FakeVerdictCache>,
+        asked: Cell<u32>,
+    }
+
+    impl<'a> Flows<'a> {
+        const fn new(state: &'a NfqState<FakeVerdictCache>) -> Self {
+            Self {
+                state,
+                asked: Cell::new(0),
+            }
+        }
+
+        /// One flow to the test destination that policyd answers with `answer`.
+        fn flow(&self, answer: fn() -> DestinationVerdict) -> bool {
+            let mut check = |_: CheckDestinationArgs<'_>| {
+                self.asked.set(self.asked.get() + 1);
+                answer()
+            };
+
+            matches!(
+                transport_check(
+                    self.state,
+                    example_meta(),
+                    None,
+                    None,
+                    Some(TEST_CGROUP),
+                    &mut check
+                ),
+                TransportCheck::Allowed(_)
+            )
+        }
+    }
+
+    fn name_the_destination(state: &NfqState<FakeVerdictCache>, ttl: u32) {
+        state
+            .dns_cache
+            .lock()
+            .expect("lock dns cache")
+            .remember_ephemeral("93.184.216.34", "api.example", ttl);
+    }
+
+    async fn until(condition: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!("condition not reached");
+    }
+
+    /// A state that follows a fake policyd, with its verdict cache.
+    struct Following {
+        state: Arc<NfqState<FakeVerdictCache>>,
+        cache: Arc<FakeVerdictCache>,
+        policyd: FakePolicyd,
+    }
+
+    /// A state for the named destination that follows a fake policyd, whose
+    /// generation is unknown until the test publishes one.
+    fn following_state(name: &str) -> Following {
+        let cache = Arc::new(FakeVerdictCache::with_generation(1));
+        let state = state_with_cache(Arc::clone(&cache));
+        state.decision_generation.replace(None);
+        name_the_destination(&state, 300);
+        let policyd = FakePolicyd::start(name);
+        let state = Arc::new(state);
+        let followed = Arc::clone(&state);
+        let socket = policyd.path().to_path_buf();
+        tokio::spawn(async move { crate::decision_generation::follow(followed, socket).await });
+        Following {
+            state,
+            cache,
+            policyd,
+        }
+    }
+
+    /// The verdict a flow would be served from the cache.
+    fn published(cache: &FakeVerdictCache) -> Option<u8> {
+        cache.cached_verdict(&dest_key(TEST_NETNS, TEST_CGROUP, example_meta()))
+    }
+
+    #[tokio::test]
+    async fn named_policy_allow_is_checked_once_and_replayed() {
+        let Following {
+            state,
+            cache,
+            policyd,
+        } = following_state("replay");
+        policyd.publish(1);
+        until(|| state.decision_generation.known() == Some(1)).await;
+
+        let flows = Flows::new(&state);
+        assert!(flows.flow(policy_allow));
+        assert!(flows.flow(policy_allow));
+        assert_eq!(flows.asked.get(), 1, "the second flow is replayed");
+        assert_eq!(published(&cache), Some(VERDICT_ALLOW));
+    }
+
+    #[tokio::test]
+    async fn generation_push_makes_the_next_flow_ask_again_and_a_deny_holds() {
+        let Following {
+            state,
+            cache,
+            policyd,
+        } = following_state("push");
+        policyd.publish(1);
+        until(|| state.decision_generation.known() == Some(1)).await;
+
+        let flows = Flows::new(&state);
+        assert!(flows.flow(policy_allow));
+
+        // The policy lost the allow.
+        policyd.publish(2);
+        until(|| state.decision_generation.known() == Some(2)).await;
+        assert_eq!(published(&cache), None, "the push retired the allow");
+
+        assert!(!flows.flow(policy_deny));
+        assert!(!flows.flow(policy_allow), "the denial replays");
+        assert_eq!(flows.asked.get(), 2);
+        assert_eq!(published(&cache), Some(VERDICT_DENY));
+    }
+
+    #[tokio::test]
+    async fn republishing_the_known_generation_keeps_the_cache() {
+        let Following {
+            state,
+            cache,
+            policyd,
+        } = following_state("same");
+        policyd.publish(1);
+        until(|| state.decision_generation.known() == Some(1)).await;
+
+        let flows = Flows::new(&state);
+        assert!(flows.flow(policy_allow));
+        let generation = cache.generation();
+
+        policyd.publish(1);
+        policyd.publish(3);
+        until(|| state.decision_generation.known() == Some(3)).await;
+        assert_eq!(
+            cache.generation(),
+            generation + 1,
+            "only the differing value retires the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_subscription_stops_allow_replay_until_it_is_back() {
+        let Following {
+            state,
+            cache,
+            policyd,
+        } = following_state("drop");
+        policyd.publish(1);
+        until(|| state.decision_generation.known() == Some(1)).await;
+
+        let flows = Flows::new(&state);
+        assert!(flows.flow(policy_allow));
+        assert_eq!(flows.asked.get(), 1);
+
+        policyd.hang_up();
+        until(|| state.decision_generation.known().is_none()).await;
+        assert_eq!(published(&cache), None, "the loss retired the allow");
+
+        assert!(flows.flow(policy_allow));
+        assert!(flows.flow(policy_allow));
+        assert_eq!(flows.asked.get(), 3, "nothing replays while it is down");
+        assert_eq!(published(&cache), None);
+
+        // The same value again: the subscription was lost, so it is new.
+        until(|| policyd.subscriptions() == 2).await;
+        policyd.publish(1);
+        until(|| state.decision_generation.known() == Some(1)).await;
+
+        assert!(flows.flow(policy_allow));
+        assert!(flows.flow(policy_allow));
+        assert_eq!(flows.asked.get(), 4);
+    }
+
+    #[tokio::test]
+    async fn policyd_that_publishes_no_generation_never_replays_an_allow() {
+        let Following {
+            state,
+            cache,
+            policyd,
+        } = following_state("old");
+        policyd.reply(RpcReply::Error(agent_sandbox_core::ErrorReply::new(
+            "policyd publishes no decision generation",
+        )));
+        until(|| policyd.subscriptions() == 2).await;
+
+        let flows = Flows::new(&state);
+        assert!(flows.flow(policy_allow));
+        assert!(flows.flow(policy_allow));
+        assert_eq!(flows.asked.get(), 2);
+        assert_eq!(state.decision_generation.known(), None);
+        assert_eq!(published(&cache), None);
+    }
+
+    #[test]
+    fn session_scope_allow_is_never_replayed() {
+        let cache = Arc::new(FakeVerdictCache::with_generation(1));
+        let state = state_with_cache(Arc::clone(&cache));
+        name_the_destination(&state, 300);
+        let flows = Flows::new(&state);
+
+        let answers: [fn() -> DestinationVerdict; 2] = [
+            || DestinationVerdict::allowed(VerdictSource::Scope(ApprovalScope::Once)),
+            || DestinationVerdict::allowed(VerdictSource::Scope(ApprovalScope::Session)),
+        ];
+
+        for answer in answers {
+            assert!(flows.flow(answer));
+            assert!(flows.flow(answer));
+        }
+
+        assert_eq!(flows.asked.get(), 4);
+        assert_eq!(published(&cache), None);
+    }
+
+    #[test]
+    fn answer_arriving_after_a_push_is_not_stored() {
+        let cache = Arc::new(FakeVerdictCache::with_generation(1));
+        let state = state_with_cache(Arc::clone(&cache));
+        name_the_destination(&state, 300);
+
+        // The push lands while policyd decides: the answer may rest on the
+        // grant it retracted.
+        let mut check = |_: CheckDestinationArgs<'_>| {
+            state.adopt_decision_generation(2).expect("adopt");
+            policy_allow()
+        };
+
+        let outcome = transport_check(
+            &state,
+            example_meta(),
+            None,
+            None,
+            Some(TEST_CGROUP),
+            &mut check,
+        );
+        assert!(matches!(outcome, TransportCheck::Allowed(_)));
+        assert_eq!(published(&cache), None);
+    }
+
+    #[test]
+    fn allow_is_not_stored_when_the_known_generation_changed_since_the_check_was_sent() {
+        // The cache generation alone would accept this answer: the change is
+        // recorded but the cache is not yet retired.
+        let cache = Arc::new(FakeVerdictCache::with_generation(1));
+        let state = state_with_cache(Arc::clone(&cache));
+        name_the_destination(&state, 300);
+
+        let mut check = |_: CheckDestinationArgs<'_>| {
+            state.decision_generation.replace(Some(2));
+            policy_allow()
+        };
+
+        transport_check(
+            &state,
+            example_meta(),
+            None,
+            None,
+            Some(TEST_CGROUP),
+            &mut check,
+        );
+        assert_eq!(published(&cache), None);
+    }
+
+    #[test]
+    fn unknown_generation_publishes_no_allow_and_replays_none() {
+        let cache = Arc::new(FakeVerdictCache::with_generation(1));
+        let state = state_with_cache(Arc::clone(&cache));
+        state.decision_generation.replace(None);
+        let flows = Flows::new(&state);
+
+        assert!(flows.flow(policy_allow));
+        assert_eq!(published(&cache), None);
+
+        // An allow already in the cache is not used either.
+        cache.insert(
+            &dest_key(TEST_NETNS, TEST_CGROUP, example_meta()),
+            VERDICT_ALLOW,
+            1,
+        );
+        assert!(flows.flow(policy_allow));
+        assert_eq!(flows.asked.get(), 2);
+
+        // A denial keeps its rule: it is published and replayed.
+        assert!(!flows.flow(policy_deny));
+        assert!(!flows.flow(policy_allow));
+        assert_eq!(flows.asked.get(), 3);
+        assert_eq!(published(&cache), Some(VERDICT_DENY));
+    }
+
+    #[test]
+    fn named_allow_does_not_outlive_its_dns_mapping() {
+        let cache = Arc::new(FakeVerdictCache::with_generation(1));
+        let state = state_with_cache(Arc::clone(&cache));
+        name_the_destination(&state, 2);
+        let flows = Flows::new(&state);
+
+        assert!(flows.flow(policy_allow));
+        assert_eq!(published(&cache), Some(VERDICT_ALLOW));
+
+        // The record expires; nothing pushes. A client that now dials the
+        // bare address is judged as the address, not as the expired name.
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(!flows.flow(policy_deny));
+        assert_eq!(flows.asked.get(), 2, "the expired name's allow is gone");
+    }
+
+    #[test]
+    fn allow_for_a_name_missing_from_the_dns_cache_is_not_stored() {
+        let cache = Arc::new(FakeVerdictCache::with_generation(1));
+        let state = state_with_cache(Arc::clone(&cache));
+        let key = dest_key(TEST_NETNS, TEST_CGROUP, example_meta());
+
+        state.publish_transport_verdict(
+            &key,
+            true,
+            Some(&VerdictSource::policy()),
+            "gone.example",
+            "93.184.216.34",
+            state.decision_epoch(),
+        );
+        assert_eq!(cache.get(&key), None);
     }
 
     #[test]

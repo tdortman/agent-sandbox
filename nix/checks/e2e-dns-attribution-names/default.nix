@@ -10,5 +10,6 @@
   "shared"
   "hostile"
   "many"
+  "multi"
   "rawtcp"
 ]

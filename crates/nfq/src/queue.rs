@@ -292,6 +292,9 @@ pub async fn run_queue(
     #[allow(unsafe_code, reason = "AsyncFd registration is unsafe")]
     let queue = unsafe { AsyncFd::register(queue) }?;
     let state = Arc::new(state);
+    let followed = Arc::clone(&state);
+    let socket = PathBuf::from(&policy_socket);
+    tokio::spawn(async move { crate::decision_generation::follow(followed, socket).await });
 
     let clients: Vec<_> = (0..HANDLERS)
         .map(|_| PersistentRpcClient::new(policy_socket.clone()))

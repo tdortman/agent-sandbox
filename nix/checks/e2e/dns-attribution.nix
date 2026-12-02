@@ -486,6 +486,23 @@ let
       udp_denied("many", "many-59.test", 9402)
     '';
 
+    multi = ''
+      # One answer with several records. All its addresses are attributed to the
+      # queried name, so a raw flow to the last one is asked about by that name.
+      start_observer("dns-multi")
+      multi_script = "dns-udp-query multi.test; " + raw_udp(9601, "198.51.100.103")
+      start_sandbox("multi", "dns-a-bash", "dns-multi", multi_script)
+      prompt_id, destination = wait_pending(9601)
+      assert destination == "multi.test:9601", destination
+      cached = attribution.succeed(
+          "${pkgs.jq}/bin/jq -r '.entries | keys[]' /run/agent-sandbox/dns-cache.json"
+      )
+      for address in ("198.51.100.101", "198.51.100.102", "198.51.100.103"):
+          assert address in cached.split(), f"{address} missing from the cache file: {cached}"
+      deny(prompt_id)
+      udp_denied("multi", "multi.test", 9601)
+    '';
+
     rawtcp = ''
       # Raw TCP in proxy mode goes through the proxy, not the NFQUEUE transport
       # check. Its prompt still names the host the DNS cache gave the address
@@ -632,6 +649,7 @@ let
         "benign-h.test": "198.51.100.90",
         "x-a.test": "198.51.100.95",
         "x-b.test": "198.51.100.95",
+        "multi.test": ["198.51.100.101", "198.51.100.102", "198.51.100.103"],
     }
 
 
@@ -660,11 +678,14 @@ let
         return query_id, ".".join(labels), qtype, data[12 : index + 5]
 
 
-    def reply(query_id, question, address):
-        answer = b""
-        if address:
-            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + socket.inet_aton(address)
-        header = struct.pack("!HHHHHH", query_id, 0x8180, 1, 1 if address else 0, 0, 0)
+    def reply(query_id, question, addresses):
+        if isinstance(addresses, str):
+            addresses = [addresses]
+        answer = b"".join(
+            b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + socket.inet_aton(address)
+            for address in addresses or []
+        )
+        header = struct.pack("!HHHHHH", query_id, 0x8180, 1, len(addresses or []), 0, 0)
         return header + question + answer
 
 

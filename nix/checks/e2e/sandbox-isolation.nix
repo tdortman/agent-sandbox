@@ -38,7 +38,7 @@ let
     done
     # The verdict cache only serves flows the proxy does not take over, so
     # its scenario dials UDP.
-    for port in ${toString allowedPort} ${toString gatePort}; do
+    for port in ${toString allowedPort} ${toString gatePort} ${toString namedPort}; do
       ${pkgs.python3}/bin/python3 ${udpEcho} $port &
     done
     wait
@@ -48,6 +48,7 @@ let
   };
   expiringPort = 18202;
   gatePort = 18205;
+  namedPort = 18209;
   # Every scenario runs against the same node: the daemon, the backends and
   # the helpers below. A check boots it once and runs its parts' scenarios in order.
   # Direct network transport: every flow without a rule is judged by an
@@ -85,7 +86,14 @@ let
 
     systemd.services = {
       agent-sandbox-policy.environment.AGENT_SANDBOX_QT_DIALOG = "${dialogStub}";
-      agent-sandbox-vm-dns = dnsService;
+
+      # The named scenario's destination resolves with a lifetime long enough
+      # for its allow to be replayed.
+      agent-sandbox-vm-dns = dnsService // {
+        serviceConfig = dnsService.serviceConfig // {
+          ExecStart = "${dnsService.serviceConfig.ExecStart} --address=/named.test/169.254.100.1 --local-ttl=300";
+        };
+      };
 
       agent-sandbox-vm-isolation-backends = {
         wantedBy = [ "multi-user.target" ];
@@ -108,6 +116,7 @@ let
     EXPIRING_PORT = ${toString expiringPort}
     PROJECT_PORT = ${toString projectPort}
     GATE_PORT = ${toString gatePort}
+    NAMED_PORT = ${toString namedPort}
     REPLAY_PORT = ${toString replayPort}
     REPLAY_DENY_PORT = ${toString replayDenyPort}
     SESSION_PORT = ${toString sessionPort}
@@ -301,6 +310,29 @@ let
       isolation.fail(f"grep -q {ALLOWED_PORT}-ok /tmp/gate-b2.out")
       isolation.fail(f"{PENDING} | grep -F -q 169.254.100.1:{ALLOWED_PORT}")
       assert cache_hits(ALLOWED_PORT) == served, "the project deny was bypassed by another sandbox's cached allow"
+
+      # A send() on a connected socket names no destination, so the seccomp
+      # filter lets it through and the connect before it is the checked step.
+      # A sendto() that names the denied destination is still refused.
+      def udp_script(port, call):
+          return shlex.quote(
+              "import socket\n"
+              "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+              "s.settimeout(5)\n"
+              f"{call.format(port=port)}\n"
+              "print(s.recv(64).decode())\n"
+          )
+
+      connected = udp_script(GATE_PORT, "s.connect(('169.254.100.1', {port}))\ns.send(b'connected-ok')")
+      project_bg("proj-g", "vm-session-g4", f"python3 -c {connected}", "/tmp/gate-a4.out")
+      isolation.wait_until_succeeds("grep -q '^exit=0' /tmp/gate-a4.out", timeout=30)
+      isolation.succeed("grep -q connected-ok /tmp/gate-a4.out")
+
+      named = udp_script(ALLOWED_PORT, "s.sendto(b'named-ok', ('169.254.100.1', {port}))")
+      project_bg("proj-h", "vm-session-h3", f"python3 -c {named}", "/tmp/gate-b3.out")
+      wait_exit("/tmp/gate-b3.out")
+      isolation.fail("grep -q '^exit=0' /tmp/gate-b3.out")
+      isolation.fail("grep -q named-ok /tmp/gate-b3.out")
     '';
 
     cap = ''
@@ -361,6 +393,60 @@ let
 
       # Leave no backlog for the scenario that follows on this VM.
       stop_rogue()
+    '';
+
+    named = ''
+      # 9. An allow for a DNS name is replayed from the verdict cache: two
+      # flows to a destination the project policy allows by name cost one
+      # policyd check. When the policy file loses the allow, policyd's
+      # decision generation changes, nfq retires the cached allow, and the
+      # next flow is asked about and denied.
+      def named_flow():
+          return f"printf '{NAMED_PORT}-ok\\n' | timeout 10 socat -T 3 - UDP4:named.test:{NAMED_PORT} | grep -x {NAMED_PORT}-ok"
+
+      def write_named_policy(section):
+          policy = json.dumps({"network": {"direct": section}})
+          isolation.succeed(
+              command(
+                  "runuser", "-u", "sandbox", "--", "sh", "-c",
+                  f"mkdir -p /home/user/proj-n/.agent-sandbox && printf %s {shlex.quote(policy)}"
+                  " > /home/user/proj-n/.agent-sandbox/policy.json",
+              )
+          )
+
+      def policyd_checks():
+          return int(isolation.succeed(
+              "journalctl --no-pager -b -u agent-sandbox-policy.service | grep -F 'check allow' "
+              f"| grep -F 'policy_host=named.test' | grep -c -F 'port={NAMED_PORT}' || true"
+          ).strip())
+
+      def generation_changes():
+          return int(isolation.succeed(
+              "journalctl --no-pager -b -u agent-sandbox-nfq.service "
+              "| grep -c -F 'decision generation changed' || true"
+          ).strip())
+
+      write_named_policy({"allow": [{"host": "named.test", "port": NAMED_PORT}]})
+      checks = policyd_checks()
+      project_bg("proj-n", "vm-session-n", f"{named_flow()} && {named_flow()}", "/tmp/named-a.out")
+      isolation.wait_until_succeeds("grep -q '^exit=0' /tmp/named-a.out", timeout=30)
+      isolation.succeed(f"test \"$(grep -cx {NAMED_PORT}-ok /tmp/named-a.out)\" = 2")
+      assert policyd_checks() - checks == 1, "the second flow to the named destination asked policyd again"
+
+      changes = generation_changes()
+      write_named_policy({})
+      isolation.wait_until_succeeds(f"test \"$(journalctl --no-pager -b -u agent-sandbox-nfq.service | grep -c -F 'decision generation changed')\" -gt {changes}", timeout=30)
+      project_bg("proj-n", "vm-session-n2", named_flow(), "/tmp/named-b.out")
+      wait_pending(f"named.test:{NAMED_PORT}")
+      isolation.succeed(
+          command(
+              "runuser", "-u", "sandbox", "--", "agent-sandbox-approve", "deny",
+              pending_id(f"named.test:{NAMED_PORT}"),
+          )
+      )
+      isolation.wait_until_succeeds("grep -q '^exit=' /tmp/named-b.out", timeout=30)
+      isolation.fail("grep -q '^exit=0' /tmp/named-b.out")
+      isolation.fail(f"grep -q {NAMED_PORT}-ok /tmp/named-b.out")
     '';
 
     project = ''

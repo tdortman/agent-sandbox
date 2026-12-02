@@ -31,14 +31,19 @@ use std::{
 };
 
 use crate::{
-    FilesystemSection, InodeIdentity, PersistentRpcClient, Policy, RequestContext, RpcReply,
-    RpcRequest, StaticPolicyAllow, VerdictSource,
+    FilesystemRule, FilesystemSection, InodeIdentity, PersistentRpcClient, Policy, RequestContext,
+    RpcReply, RpcRequest, StaticPolicyAllow, VerdictSource,
     policy::FilesystemCheck,
     verdict_map::{VERDICT_ALLOW, VERDICT_DENY},
 };
 
 /// Interval between fetches of the current filesystem rules.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Delay before the first refetch of a follower, so a gate that started before
+/// its snapshot source was ready does not stay without local grants for a
+/// whole [`REFRESH_INTERVAL`].
+const FIRST_REFRESH_DELAY: Duration = Duration::from_millis(100);
 
 /// Timeout for one snapshot request.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -82,10 +87,12 @@ pub fn session_export_path(shared_dir: &Path, session_id: &str) -> Option<PathBu
 ///
 /// Denials of any source replay: they fail fast and are healed by the
 /// cache's generation bump when grants change. Allows replay only when
-/// [`VerdictSource::replayable_allow`] holds and the destination is an IP
-/// literal (`hostname == dst_ip`), so no DNS mapping can change under the
-/// entry. An answer without a source is a local fail-closed deny, a
-/// transient error rather than a decision, and never replays.
+/// [`VerdictSource::replayable_allow`] holds. An allow rests on policy state
+/// and on the name the destination was judged under, so the cache must retire
+/// it when either changes: on a change of policyd's decision generation and on
+/// a change of the DNS mapping. An answer without a source is a local
+/// fail-closed deny, a transient error rather than a decision, and never
+/// replays.
 ///
 /// Replay is within one sandbox only: the cache keys entries by the deciding
 /// sandbox's cgroup, because sandboxes merge different policy layers and one
@@ -93,18 +100,13 @@ pub fn session_export_path(shared_dir: &Path, session_id: &str) -> Option<PathBu
 ///
 /// Returns the verdict byte to publish.
 #[must_use]
-pub fn replayable_destination_verdict(
-    allowed: bool,
-    source: Option<&VerdictSource>,
-    hostname: &str,
-    dst_ip: &str,
-) -> Option<u8> {
+pub fn replayable_destination_verdict(allowed: bool, source: Option<&VerdictSource>) -> Option<u8> {
     let source = source?;
     if !allowed {
         return Some(VERDICT_DENY);
     }
 
-    (source.replayable_allow() && hostname == dst_ip).then_some(VERDICT_ALLOW)
+    source.replayable_allow().then_some(VERDICT_ALLOW)
 }
 
 /// Policy state a gate answers filesystem requests from without asking
@@ -349,6 +351,45 @@ fn links_settled_before(requested: SystemTime) -> LinkTrust {
         .map_or(LinkTrust::Untrusted, LinkTrust::SettledBefore)
 }
 
+/// Whether `next` may take away a grant `prev` made: a deny rule added or
+/// widened, an allow rule removed or narrowed, a denied inode added, or hard
+/// links no longer trusted as far back as before. Kernel grants derived from
+/// `prev` (ignore marks) stay valid when this is false, because the new rules
+/// then allow everything the old ones did and deny nothing more.
+///
+/// Rules are compared by the path's exact bytes and access; comments and order
+/// do not matter. A rule counts as kept only when the other generation holds
+/// one for the same path whose access covers every access the rule's does, so
+/// any other difference (a path spelled differently, an access split in two)
+/// counts as a change.
+fn grants_may_shrink(prev: &LocalFilesystem, next: &LocalFilesystem) -> bool {
+    let covered = |rule: &FilesystemRule, by: &[FilesystemRule]| {
+        by.iter().any(|other| {
+            other.path.as_os_str() == rule.path.as_os_str()
+                && other.access.access_superset(rule.access)
+        })
+    };
+    let (before, after) = (&prev.snapshot, &next.snapshot);
+    let links_less_trusted = match (prev.link_trust, next.link_trust) {
+        (LinkTrust::Untrusted, _) => false,
+        (LinkTrust::SettledBefore(_), LinkTrust::Untrusted) => true,
+        (LinkTrust::SettledBefore(old), LinkTrust::SettledBefore(new)) => new < old,
+    };
+
+    after
+        .filesystem
+        .deny
+        .iter()
+        .any(|rule| !covered(rule, &before.filesystem.deny))
+        || before
+            .filesystem
+            .allow
+            .iter()
+            .any(|rule| !covered(rule, &after.filesystem.allow))
+        || !after.denied_inodes.is_subset(&before.denied_inodes)
+        || links_less_trusted
+}
+
 /// The local copy of one sandbox's filesystem policy.
 ///
 /// Readers take [`read`](Self::read) for each answer. Replacement takes the
@@ -412,8 +453,9 @@ impl FilesystemReplica {
     ///
     /// The generation is rebuilt even when the rules are unchanged, because
     /// deny rule symlink aliases are resolved once per build. `revoke` runs
-    /// only when the rules or denied inodes changed, under the write lock and
-    /// before the old generation is replaced.
+    /// only when the new generation can take away something the old one
+    /// granted (see [`grants_may_shrink`]), under the write lock and before
+    /// the old generation is replaced.
     pub fn replace(
         &self,
         snapshot: Option<FilesystemSnapshot>,
@@ -421,9 +463,8 @@ impl FilesystemReplica {
         revoke: impl FnOnce(),
     ) {
         let next = LocalFilesystem::build(snapshot, requested, self.project_root.clone());
-        let changed = self.read().snapshot != next.snapshot;
         let mut local = self.lock_exclusive();
-        if changed {
+        if grants_may_shrink(&local, &next) {
             revoke();
         }
         *local = next;
@@ -439,8 +480,10 @@ impl FilesystemReplica {
         stop: impl Fn() -> bool,
         mut revoke: impl FnMut(),
     ) {
+        let mut delay = interval.min(FIRST_REFRESH_DELAY);
         while !stop() {
-            std::thread::sleep(interval);
+            std::thread::sleep(delay);
+            delay = interval;
             let requested = SystemTime::now();
             self.replace(source.fetch(), requested, &mut revoke);
         }
@@ -604,6 +647,164 @@ mod tests {
             revocations.load(Ordering::Relaxed),
             2,
             "revoke runs once per rule change, not once per refetch"
+        );
+    }
+
+    /// How a replacement's snapshots are written: one rule per entry.
+    #[derive(Clone, Copy)]
+    struct RuleSpec {
+        path: &'static str,
+        access: FileAccess,
+        comment: &'static str,
+    }
+
+    const fn spec(path: &'static str, access: FileAccess, comment: &'static str) -> RuleSpec {
+        RuleSpec {
+            path,
+            access,
+            comment,
+        }
+    }
+
+    fn snapshot(
+        allow: &[RuleSpec],
+        deny: &[RuleSpec],
+        denied_inodes: &[InodeIdentity],
+    ) -> FilesystemSnapshot {
+        let rules = |specs: &[RuleSpec]| {
+            specs
+                .iter()
+                .map(|rule| FilesystemRule::new(rule.path, rule.access, rule.comment))
+                .collect()
+        };
+
+        FilesystemSnapshot {
+            filesystem: FilesystemSection {
+                allow: rules(allow),
+                deny: rules(deny),
+            },
+            denied_inodes: denied_inodes.iter().copied().collect(),
+        }
+    }
+
+    /// Whether replacing `before` by `after` runs the revoke hook.
+    fn revokes(before: FilesystemSnapshot, after: Option<FilesystemSnapshot>) -> bool {
+        let requested = SystemTime::now();
+        let replica = FilesystemReplica::new(Some(before), requested, None);
+        let mut revoked = false;
+        replica.replace(after, requested, || revoked = true);
+
+        revoked
+    }
+
+    /// A replacement snapshot and what to call it in a failure message.
+    struct Change {
+        name: &'static str,
+        after: FilesystemSnapshot,
+    }
+
+    #[test]
+    fn replace_revokes_only_when_a_grant_can_be_taken_away() {
+        use FileAccess::{All, Read, ReadWrite};
+
+        let inode = |inode| InodeIdentity { inode, device: 1 };
+        let a = spec("/srv/a", All, "a");
+        let b = spec("/srv/b", ReadWrite, "b");
+        let secret = spec("/srv/a/secret", ReadWrite, "d");
+        let base = || snapshot(&[a, b], &[secret], &[inode(1)]);
+        let change = |name, after| Change { name, after };
+
+        let keeps = [
+            change("identical", base()),
+            change(
+                "allow added",
+                snapshot(&[a, b, spec("/srv/c", Read, "c")], &[secret], &[inode(1)]),
+            ),
+            change(
+                "allow widened",
+                snapshot(&[a, spec("/srv/b", All, "b")], &[secret], &[inode(1)]),
+            ),
+            change("deny removed", snapshot(&[a, b], &[], &[inode(1)])),
+            change(
+                "deny narrowed",
+                snapshot(&[a, b], &[spec("/srv/a/secret", Read, "d")], &[inode(1)]),
+            ),
+            change("denied inode removed", snapshot(&[a, b], &[secret], &[])),
+            change(
+                "comments changed and allows reordered",
+                snapshot(
+                    &[spec("/srv/b", ReadWrite, "other"), spec("/srv/a", All, "x")],
+                    &[spec("/srv/a/secret", ReadWrite, "y")],
+                    &[inode(1)],
+                ),
+            ),
+        ];
+        for Change { name, after } in keeps {
+            assert!(!revokes(base(), Some(after)), "{name} keeps marks");
+        }
+
+        let flushes = [
+            change(
+                "deny added",
+                snapshot(&[a, b], &[secret, spec("/srv/b/x", Read, "n")], &[inode(1)]),
+            ),
+            change(
+                "deny widened",
+                snapshot(&[a, b], &[spec("/srv/a/secret", All, "d")], &[inode(1)]),
+            ),
+            change("allow removed", snapshot(&[a], &[secret], &[inode(1)])),
+            change(
+                "allow narrowed",
+                snapshot(&[a, spec("/srv/b", Read, "b")], &[secret], &[inode(1)]),
+            ),
+            change(
+                "allow path respelled",
+                snapshot(&[a, spec("/srv/b/", ReadWrite, "b")], &[secret], &[inode(
+                    1,
+                )]),
+            ),
+            change(
+                "denied inode added",
+                snapshot(&[a, b], &[secret], &[inode(1), inode(2)]),
+            ),
+        ];
+        for Change { name, after } in flushes {
+            assert!(revokes(base(), Some(after)), "{name} flushes marks");
+        }
+
+        assert!(revokes(base(), None), "a failed fetch flushes marks");
+        let requested = SystemTime::now();
+        let blind = FilesystemReplica::new(None, requested, None);
+        let mut revoked = false;
+        blind.replace(None, requested, || revoked = true);
+        assert!(
+            !revoked,
+            "a failed fetch after a failed fetch has no grants to lose"
+        );
+    }
+
+    #[test]
+    fn follower_refetches_soon_after_start_when_the_source_was_not_ready() {
+        let dir = tempfile::tempdir().expect("export directory");
+        let export = dir.path().join("filesystem.json");
+        let mut source = SessionExport::new(export.clone());
+        let replica = FilesystemReplica::fetch(&mut source, None);
+        assert!(!allows(&replica, "/srv/project/file"));
+
+        write_export(&export, &rules(&["/srv/project"], &[]));
+        let refetches = AtomicUsize::new(0);
+        let started = Instant::now();
+        replica.follow(
+            &mut source,
+            BOUND,
+            || refetches.fetch_add(1, Ordering::Relaxed) >= 1,
+            || {},
+        );
+
+        assert!(allows(&replica, "/srv/project/file"));
+        assert!(
+            started.elapsed() < BOUND,
+            "the first refetch must not wait a whole interval"
         );
     }
 
@@ -785,44 +986,33 @@ mod tests {
             VerdictSource::Blocked,
             VerdictSource::PortZero,
         ]);
-        let ip = "192.0.2.7";
-
         for source in denials {
-            for hostname in [ip, "example.test"] {
-                assert_eq!(
-                    replayable_destination_verdict(false, Some(&source), hostname, ip),
-                    Some(VERDICT_DENY),
-                    "denial from {source}"
-                );
-            }
+            assert_eq!(
+                replayable_destination_verdict(false, Some(&source)),
+                Some(VERDICT_DENY),
+                "denial from {source}"
+            );
         }
 
         for source in &static_layers {
             assert_eq!(
-                replayable_destination_verdict(true, Some(source), ip, ip),
+                replayable_destination_verdict(true, Some(source)),
                 Some(VERDICT_ALLOW),
-                "IP-literal allow from {source}"
-            );
-            assert_eq!(
-                replayable_destination_verdict(true, Some(source), "example.test", ip),
-                None,
-                "hostname allow from {source} can follow DNS"
+                "allow from {source}"
             );
         }
 
         for scope in scopes {
             let source = VerdictSource::Scope(scope);
-            for hostname in [ip, "example.test"] {
-                assert_eq!(
-                    replayable_destination_verdict(true, Some(&source), hostname, ip),
-                    None,
-                    "{source} approvals are not replayed"
-                );
-            }
+            assert_eq!(
+                replayable_destination_verdict(true, Some(&source)),
+                None,
+                "{source} approvals are not replayed"
+            );
         }
 
         for allowed in [true, false] {
-            assert_eq!(replayable_destination_verdict(allowed, None, ip, ip), None);
+            assert_eq!(replayable_destination_verdict(allowed, None), None);
         }
     }
 }

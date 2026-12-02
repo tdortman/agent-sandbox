@@ -106,6 +106,9 @@ const TCP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_MAX_REQUESTS: usize = 128;
 
+/// Largest push datagram, in bytes. nfq's receive buffer is larger.
+const PUSH_FRAME_LIMIT: usize = 4096;
+
 /// The query a forwarded reply must answer: same transaction ID and
 /// question section.
 struct ExpectedReply {
@@ -532,6 +535,15 @@ impl DnsForwarder {
         );
     }
 
+    fn send_push_frame(&self, frame: &str) {
+        if let Err(error) = self
+            .push_socket
+            .send_to(frame.as_bytes(), &self.push_socket_path)
+        {
+            self.warn_push_failure(&error);
+        }
+    }
+
     fn record_mappings_from_response(&self, response: &[u8], peer: SocketAddr) {
         if let Some(expected) = self.cache_client_ip
             && peer.ip() != expected
@@ -552,34 +564,41 @@ impl DnsForwarder {
         }
 
         {
+            // One file write per answer, finished before the reply is sent:
+            // nfq's disk fallback reads the mapping once the client connects.
             let mut cache = self.cache.lock().expect("dns cache lock");
             for mapping in &mappings {
-                cache.remember(
+                cache.remember_ephemeral(
                     &mapping.ip,
                     &mapping.hostname,
                     mapping.ttl.min(self.max_ttl),
                 );
             }
+            let _ = cache.persist();
         }
 
-        for mapping in &mappings {
-            let ttl = mapping.ttl.min(self.max_ttl);
+        // One datagram of JSON lines per answer; a very large answer splits
+        // into several so each stays below nfq's receive buffer.
+        let mut frame = String::new();
 
+        for mapping in &mappings {
             let payload = serde_json::json!({
                 "ip": &mapping.ip,
                 "host": &mapping.hostname,
-                "ttl": ttl,
+                "ttl": mapping.ttl.min(self.max_ttl),
             });
 
             let line = format!("{payload}\n");
 
-            if let Err(error) = self
-                .push_socket
-                .send_to(line.as_bytes(), &self.push_socket_path)
-            {
-                self.warn_push_failure(&error);
+            if !frame.is_empty() && frame.len() + line.len() > PUSH_FRAME_LIMIT {
+                self.send_push_frame(&frame);
+                frame.clear();
             }
+
+            frame.push_str(&line);
         }
+
+        self.send_push_frame(&frame);
 
         let addrs = mappings
             .iter()
@@ -944,6 +963,61 @@ mod tests {
 
         assert_eq!(mappings[0].ip, "93.184.216.34");
         assert_eq!(mappings[1].ip, "93.184.216.35");
+    }
+
+    #[test]
+    fn answer_with_several_records_is_one_push_frame_and_one_cache_file() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-sandbox-dns-push-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let cache_path = dir.join("dns-cache.json");
+        let socket_path = dir.join("push.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixDatagram::bind(&socket_path).expect("bind push listener");
+        listener
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("read timeout");
+
+        let name = Name::from_ascii("example.com.").expect("valid name");
+        let mut message = Message::new(0x4321, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(name.clone(), RecordType::A));
+
+        for last in [20, 21, 22] {
+            message.add_answer(Record::from_rdata(
+                name.clone(),
+                300,
+                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(192, 0, 2, last))),
+            ));
+        }
+
+        let mut forwarder = test_forwarder(SocketAddr::from(([127, 0, 0, 1], 1)));
+        forwarder.cache = Arc::new(std::sync::Mutex::new(DnsCache::new(
+            Some(&cache_path),
+            DEFAULT_MAX_TTL,
+        )));
+        forwarder.push_socket_path = socket_path;
+        forwarder.record_mappings_from_response(
+            &message.to_vec().expect("encode response"),
+            SocketAddr::from(([192, 0, 2, 10], 5353)),
+        );
+
+        let mut buf = [0_u8; PUSH_FRAME_LIMIT];
+        let len = listener.recv(&mut buf).expect("one push frame");
+        let frame = std::str::from_utf8(&buf[..len]).expect("utf8 frame");
+        assert_eq!(frame.lines().count(), 3, "{frame}");
+        assert!(listener.recv(&mut buf).is_err(), "exactly one frame");
+
+        let mut reader = DnsCache::new(Some(&cache_path), DEFAULT_MAX_TTL);
+        reader.reload();
+
+        for last in [20, 21, 22] {
+            assert_eq!(
+                reader.lookup(&format!("192.0.2.{last}")),
+                Some("example.com".to_owned())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

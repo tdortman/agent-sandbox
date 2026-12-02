@@ -1,8 +1,9 @@
 //! DNS-forwarder push-socket listener.
 //!
-//! Receives `{"ip","host","ttl"}` frames from the DNS forwarder and inserts
-//! them into the in-memory cache. The socket is optional: if it does not
-//! exist or cannot be bound, the daemon falls back to the on-disk cache.
+//! Receives frames of `{"ip","host","ttl"}` JSON lines (one frame per DNS
+//! answer) from the DNS forwarder and inserts them into the in-memory cache.
+//! The socket is optional: if it does not exist or cannot be bound, the daemon
+//! falls back to the on-disk cache.
 
 use std::{
     net::IpAddr,
@@ -20,9 +21,9 @@ use tracing::{info, warn};
 
 use crate::{flow::NfqState, verdict_cache::VerdictCache};
 
-/// Background thread that consumes `{"ip","host","ttl"}` lines from the DNS
-/// forwarder's push socket and inserts them into the in-memory cache. The
-/// socket is optional: if `push_socket` does not exist or cannot be bound,
+/// Background thread that consumes frames of `{"ip","host","ttl"}` lines from
+/// the DNS forwarder's push socket and inserts them into the in-memory cache.
+/// The socket is optional: if `push_socket` does not exist or cannot be bound,
 /// the daemon falls back to the on-disk cache only.
 pub fn spawn_push_socket_listener(push_socket: &Path, trusted_uid: u32, state: &NfqState) {
     if !push_socket.exists()
@@ -61,7 +62,8 @@ pub fn spawn_push_socket_listener(push_socket: &Path, trusted_uid: u32, state: &
     std::thread::Builder::new()
         .name("dns-push-listener".to_string())
         .spawn(move || {
-            let mut buf = [0u8; 512];
+            // Larger than the forwarder's frame limit.
+            let mut buf = [0u8; 8192];
 
             let mut warnings = WarnLimiter::default();
 
@@ -89,7 +91,7 @@ pub fn spawn_push_socket_listener(push_socket: &Path, trusted_uid: u32, state: &
                     continue;
                 }
 
-                let line = match std::str::from_utf8(&buf[..n]) {
+                let frame = match std::str::from_utf8(&buf[..n]) {
                     Ok(s) => s,
                     Err(error) => {
                         if warnings.ready() {
@@ -100,22 +102,27 @@ pub fn spawn_push_socket_listener(push_socket: &Path, trusted_uid: u32, state: &
                     }
                 };
 
-                let line = line.trim_end_matches(['\n', '\r', '\0']);
-                let parsed: Result<PushMapping, _> = serde_json::from_str(line);
+                let mut entries = Vec::new();
 
-                let Ok(entry) = parsed else {
-                    if warnings.ready() {
-                        warn!(line, "push socket malformed JSON");
-                    }
-
-                    continue;
-                };
-
-                if let Err(error) =
-                    apply_push_mapping(&cache, revocation.as_deref(), verdicts.as_deref(), &entry)
-                    && warnings.ready()
+                for line in frame
+                    .split(['\n', '\r', '\0'])
+                    .filter(|line| !line.is_empty())
                 {
-                    warn!(%error, host = %entry.host, "DNS push mapping not applied");
+                    match serde_json::from_str::<PushMapping>(line) {
+                        Ok(entry) => entries.push(entry),
+                        Err(_) if warnings.ready() => warn!(line, "push socket malformed JSON"),
+                        Err(_) => {}
+                    }
+                }
+
+                if let Err(error) = apply_push_mappings(
+                    &cache,
+                    revocation.as_deref(),
+                    verdicts.as_deref(),
+                    &entries,
+                ) && warnings.ready()
+                {
+                    warn!(%error, "DNS push mappings not applied");
                 }
             }
         })
@@ -214,34 +221,50 @@ fn recv_datagram_with_creds(
     })
 }
 
-/// Apply a validated push mapping to the in-memory DNS cache.
-fn apply_push_mapping<V: VerdictCache>(
+/// Apply the validated mappings of one frame to the in-memory DNS cache.
+fn apply_push_mappings<V: VerdictCache>(
     cache: &Arc<std::sync::Mutex<DnsCache>>,
     revocation: Option<&NetworkPolicyRevocation>,
     verdicts: Option<&V>,
-    entry: &PushMapping,
+    entries: &[PushMapping],
 ) -> std::io::Result<()> {
     // Reject a malformed mapping before it retires verdicts: only a real
     // address and a plain hostname can change what a flow is judged as.
-    if entry.ip.parse::<IpAddr>().is_err() || !is_displayable_hostname(&normalize_host(&entry.host))
-    {
-        return Ok(());
-    }
+    let valid = || {
+        entries.iter().filter(|entry| {
+            entry.ip.parse::<IpAddr>().is_ok()
+                && is_displayable_hostname(&normalize_host(&entry.host))
+        })
+    };
 
     let mut cache = cache
         .lock()
         .map_err(|_| std::io::Error::other("DNS cache lock poisoned"))?;
-    if let Some(guard) = revocation {
-        guard.revoke()?;
+
+    // A mapping whose name is already the newest live one for its address
+    // moves no approval and leaves the chosen name alone: it only refreshes
+    // the expiry, so the cached verdicts stay.
+    let changes_names = valid().any(|entry| {
+        cache.lookup(&entry.ip).as_deref() != Some(normalize_host(&entry.host).as_str())
+    });
+
+    if changes_names {
+        if let Some(guard) = revocation {
+            guard.revoke()?;
+        }
+        // A pushed mapping can move an approval to another address, so cached
+        // destination verdicts retire with the grants. A verdict that cannot
+        // be retired would outlive the mapping it was decided for, so the
+        // mappings are not applied.
+        if let Some(verdicts) = verdicts {
+            verdicts.invalidate()?;
+        }
     }
-    // A pushed mapping can move an approval to another address, so cached
-    // destination verdicts retire with the grants. A verdict that cannot be
-    // retired would outlive the mapping it was decided for, so the mapping is
-    // not applied.
-    if let Some(verdicts) = verdicts {
-        verdicts.invalidate()?;
+
+    for entry in valid() {
+        cache.remember_ephemeral(&entry.ip, &entry.host, entry.ttl.min(DEFAULT_MAX_TTL));
     }
-    cache.remember_ephemeral(&entry.ip, &entry.host, entry.ttl.min(DEFAULT_MAX_TTL));
+
     drop(cache);
     Ok(())
 }
@@ -257,8 +280,80 @@ struct PushMapping {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agent_sandbox_core::verdict_map::DestKey;
+
     use super::*;
     use crate::flow::tests::state_for_tests;
+
+    #[derive(Default)]
+    struct CountingVerdictCache {
+        invalidations: AtomicUsize,
+    }
+
+    impl VerdictCache for CountingVerdictCache {
+        fn cached_verdict(&self, _key: &DestKey) -> Option<u8> {
+            None
+        }
+
+        fn generation(&self) -> u32 {
+            1
+        }
+
+        fn publish_verdict(&self, _key: &DestKey, _verdict: u8, _generation: u32) {}
+
+        fn clear_verdict(&self, _key: &DestKey) {}
+
+        fn invalidate(&self) -> std::io::Result<()> {
+            self.invalidations.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn mapping(ip: &str, host: &str) -> PushMapping {
+        PushMapping {
+            ip: ip.into(),
+            host: host.into(),
+            ttl: 300,
+        }
+    }
+
+    #[test]
+    fn only_mappings_that_change_a_name_retire_cached_verdicts() {
+        let state = state_for_tests();
+        let verdicts = CountingVerdictCache::default();
+        let apply = |entries: &[PushMapping]| {
+            apply_push_mappings(&state.dns_cache, None, Some(&verdicts), entries)
+                .expect("apply mappings");
+            verdicts.invalidations.load(Ordering::SeqCst)
+        };
+
+        // A whole answer retires the cache once, not once per record.
+        let answer = [
+            mapping("192.0.2.1", "a.example"),
+            mapping("192.0.2.2", "a.example"),
+            mapping("2001:db8::1", "a.example"),
+        ];
+
+        assert_eq!(apply(&answer), 1);
+        // The same answer again changes nothing.
+        assert_eq!(apply(&answer), 1);
+        assert_eq!(apply(&[mapping("192.0.2.1", "A.example.")]), 1);
+
+        // A second name on a shared address becomes the chosen one.
+        assert_eq!(apply(&[mapping("192.0.2.1", "b.example")]), 2);
+        // The first name is no longer the newest, so repeating it reorders.
+        assert_eq!(apply(&[mapping("192.0.2.1", "a.example")]), 3);
+        assert_eq!(apply(&[mapping("192.0.2.1", "a.example")]), 3);
+
+        let names = state
+            .dns_cache
+            .lock()
+            .expect("lock dns cache")
+            .names("192.0.2.1");
+        assert_eq!(names[0].host, "a.example");
+    }
 
     #[test]
     fn push_mapping_applies_to_cache() {
@@ -270,11 +365,11 @@ mod tests {
             ttl: 300,
         };
 
-        apply_push_mapping(
+        apply_push_mappings(
             &state.dns_cache,
             None,
             None::<&crate::verdict_cache::MapVerdictCache>,
-            &entry,
+            &[entry],
         )
         .expect("apply mapping");
 
@@ -287,6 +382,39 @@ mod tests {
                 .as_deref(),
             Some("example.com")
         );
+    }
+
+    #[test]
+    fn listener_applies_every_line_of_one_frame() {
+        use std::os::unix::fs::MetadataExt;
+
+        let socket_path = std::env::temp_dir().join(format!(
+            "agent-sandbox-nfq-push-frame-{}.sock",
+            std::process::id()
+        ));
+
+        let state = state_for_tests();
+        let uid = std::fs::metadata("/proc/self").expect("own uid").uid();
+        spawn_push_socket_listener(&socket_path, uid, &state);
+
+        std::os::unix::net::UnixDatagram::unbound()
+            .expect("unbound sender")
+            .send_to(
+                b"{\"ip\":\"192.0.2.1\",\"host\":\"a.example\",\"ttl\":60}\nnot json\n{\"ip\":\"192.0.2.2\",\"host\":\"b.example\",\"ttl\":60}\n",
+                &socket_path,
+            )
+            .expect("send frame");
+
+        let lookup = |ip: &str| state.dns_cache.lock().expect("lock dns cache").lookup(ip);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while lookup("192.0.2.2").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(lookup("192.0.2.1").as_deref(), Some("a.example"));
+        assert_eq!(lookup("192.0.2.2").as_deref(), Some("b.example"));
+        let _ = std::fs::remove_file(socket_path);
     }
 
     #[test]
@@ -317,11 +445,11 @@ mod tests {
         ];
 
         for entry in &hostile {
-            apply_push_mapping(
+            apply_push_mappings(
                 &state.dns_cache,
                 None,
                 None::<&crate::verdict_cache::MapVerdictCache>,
-                entry,
+                std::slice::from_ref(entry),
             )
             .expect("apply mapping");
         }
@@ -376,11 +504,11 @@ mod tests {
 
             let line = std::str::from_utf8(&buf[..n]).expect("utf8");
             let entry: PushMapping = serde_json::from_str(line.trim()).expect("json");
-            apply_push_mapping(
+            apply_push_mappings(
                 &cache,
                 None,
                 None::<&crate::verdict_cache::MapVerdictCache>,
-                &entry,
+                &[entry],
             )
             .expect("apply mapping");
             true

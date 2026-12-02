@@ -78,20 +78,34 @@ pub struct MapVerdictCache {
     netns: u64,
 }
 
+/// State a reopened cache publishes for its namespace.
+///
+/// The pinned maps outlive the daemon, so entries published before a restart
+/// are still in them, stamped with generations up to the one the map last
+/// held. The new generation is the next one: none of those entries matches it,
+/// so a restarted daemon starts with no usable entry.
+fn reopened_state(previous: Option<NamespaceState>, proxy_uid: u32) -> NamespaceState {
+    let generation = previous.map_or(1, |state| state.generation.wrapping_add(1).max(1));
+
+    NamespaceState {
+        generation,
+        blocked: 0,
+        proxy_uid,
+        reserved: 0,
+    }
+}
+
 impl MapVerdictCache {
-    /// Open the pinned maps and publish the initial namespace state.
+    /// Open the pinned maps and publish the initial namespace state, under a
+    /// generation no earlier entry carries.
     ///
     /// # Errors
     /// Returns an error when the pins are missing or unreadable, or when the
     /// initial state cannot be published.
     pub fn open(directory: &Path, netns: u64, proxy_uid: u32) -> io::Result<Self> {
         let mut map = VerdictMap::open(directory)?;
-        map.set_state(netns, NamespaceState {
-            generation: 1,
-            blocked: 0,
-            proxy_uid,
-            reserved: 0,
-        })?;
+        let state = reopened_state(map.state(netns)?, proxy_uid);
+        map.set_state(netns, state)?;
         Ok(Self {
             map: Mutex::new(map),
             netns,
@@ -213,14 +227,13 @@ pub fn owner_cgroup_path(owner: SocketIdentity) -> Option<PathBuf> {
     (process_start_time_ticks(pid) == Some(owner.process_start_time_ticks().get())).then_some(path)
 }
 
-/// Cgroup id of the sandbox that owns a flow: the inode number of its cgroup
-/// v2 directory, which is what `bpf_get_current_cgroup_id` reports in the
-/// kernel gate. The kernel reports the cgroup, so a sandboxed process cannot
-/// choose another sandbox's id. `None` when the owner has no readable cgroup
-/// or is no longer the process the snapshot saw.
+/// Cgroup id of the sandbox whose cgroup directory is `path` (from
+/// [`owner_cgroup_path`]): the directory's inode number, which is what
+/// `bpf_get_current_cgroup_id` reports in the kernel gate. The kernel reports
+/// the cgroup, so a sandboxed process cannot choose another sandbox's id.
+/// `None` when the directory cannot be read.
 #[must_use]
-pub fn owner_cgroup_id(owner: SocketIdentity) -> Option<u64> {
-    let path = owner_cgroup_path(owner)?;
+pub fn cgroup_dir_id(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|metadata| metadata.ino())
 }
 
@@ -315,6 +328,27 @@ mod tests {
     }
 
     #[test]
+    fn reopened_cache_starts_a_generation_no_earlier_entry_carries() {
+        let previous = NamespaceState {
+            generation: 7,
+            blocked: 1,
+            proxy_uid: 5,
+            reserved: 0,
+        };
+
+        let reopened = reopened_state(Some(previous), 9);
+        assert_eq!(reopened.generation, 8);
+        assert_eq!(reopened.blocked, 0, "a reopened namespace accepts flows");
+        assert_eq!(reopened.proxy_uid, 9);
+        assert_eq!(reopened_state(None, 9).generation, 1);
+        assert_eq!(
+            reopened_state(Some(NamespaceState::open(u32::MAX, 0)), 9).generation,
+            1,
+            "the counter wraps past zero, which marks an unset state"
+        );
+    }
+
+    #[test]
     fn owner_cgroup_is_only_read_for_the_process_the_snapshot_saw() {
         let start = process_start_time_ticks(std::process::id()).expect("own start time");
 
@@ -328,6 +362,5 @@ mod tests {
             "a pid whose start time differs from the snapshot has been reused and must not key a \
              verdict"
         );
-        assert_eq!(owner_cgroup_id(own_identity(start + 1)), None);
     }
 }

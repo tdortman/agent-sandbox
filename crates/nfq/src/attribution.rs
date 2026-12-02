@@ -7,6 +7,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -86,6 +87,27 @@ pub struct SessionAttribution {
     path: Option<PathBuf>,
     entries: HashMap<SessionIpKey, AttributedHost>,
     sync: SyncState,
+    /// Orders file writes made outside the map's own lock, so an older
+    /// snapshot never replaces a newer one.
+    writer: Arc<Mutex<()>>,
+}
+
+/// A serialized snapshot waiting to be written to `path`.
+struct PendingWrite {
+    path: PathBuf,
+    data: Vec<u8>,
+}
+
+impl PendingWrite {
+    fn write(self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, self.data)?;
+        std::fs::rename(tmp, self.path)
+    }
 }
 
 impl SessionAttribution {
@@ -96,6 +118,7 @@ impl SessionAttribution {
             path: None,
             entries: HashMap::new(),
             sync: SyncState::Clean,
+            writer: Arc::default(),
         }
     }
 
@@ -148,14 +171,17 @@ impl SessionAttribution {
             path: Some(path),
             entries,
             sync: SyncState::Clean,
+            writer: Arc::default(),
         }
     }
 
-    /// Remember a mapping for `ttl` seconds and persist changed state when
-    /// this map is path-backed.
+    /// Remember a mapping for `ttl` seconds and persist changed state while
+    /// the caller holds the map. Production code uses [`remember_shared`],
+    /// which writes the file outside the lock.
     ///
     /// A failed persistence leaves the map dirty. A later remember retries the
     /// complete snapshot, while clean unchanged mappings perform no write.
+    #[cfg(test)]
     pub fn remember(
         &mut self,
         session_id: &str,
@@ -166,6 +192,7 @@ impl SessionAttribution {
         self.remember_at(unix_now(), session_id, ip, hostname, ttl)
     }
 
+    #[cfg(test)]
     fn remember_at(
         &mut self,
         now: f64,
@@ -174,8 +201,14 @@ impl SessionAttribution {
         hostname: &str,
         ttl: u32,
     ) -> std::io::Result<()> {
+        self.update(now, session_id, ip, hostname, ttl);
+        self.persist()
+    }
+
+    /// Record the mapping in memory, marking the map dirty when it changed.
+    fn update(&mut self, now: f64, session_id: &str, ip: &str, hostname: &str, ttl: u32) {
         if session_id.len() > MAX_SESSION_ID_LEN || !is_displayable_hostname(hostname) {
-            return Ok(());
+            return;
         }
 
         let key = SessionIpKey::new(session_id, ip);
@@ -202,7 +235,7 @@ impl SessionAttribution {
                     .count();
 
                 if self.entries.len() >= MAX_ENTRIES || session_entries >= MAX_ENTRIES_PER_SESSION {
-                    return Ok(());
+                    return;
                 }
 
                 self.entries.insert(key, AttributedHost {
@@ -211,11 +244,6 @@ impl SessionAttribution {
                 });
                 self.sync = SyncState::Dirty;
             }
-        }
-
-        match self.sync {
-            SyncState::Clean => Ok(()),
-            SyncState::Dirty => self.persist(),
         }
     }
 
@@ -236,10 +264,28 @@ impl SessionAttribution {
             .map(|host| host.hostname.as_str())
     }
 
+    /// Write the map to its file now, if it has unwritten changes.
+    #[cfg(test)]
     fn persist(&mut self) -> std::io::Result<()> {
-        let Some(path) = self.path.as_deref() else {
+        match self.take_snapshot()? {
+            Some(pending) => pending
+                .write()
+                .inspect_err(|_| self.sync = SyncState::Dirty),
+            None => Ok(()),
+        }
+    }
+
+    /// Serialize the map when it has unwritten changes, marking it clean: the
+    /// caller must write the result, and mark the map dirty again if that
+    /// fails.
+    fn take_snapshot(&mut self) -> std::io::Result<Option<PendingWrite>> {
+        if self.sync == SyncState::Clean {
+            return Ok(None);
+        }
+
+        let Some(path) = self.path.clone() else {
             self.sync = SyncState::Clean;
-            return Ok(());
+            return Ok(None);
         };
 
         let mut entries: Vec<AttributionEntry> = self
@@ -265,24 +311,68 @@ impl SessionAttribution {
         };
 
         let data = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
+        self.sync = SyncState::Clean;
+        Ok(Some(PendingWrite { path, data }))
+    }
+}
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+/// Remember a mapping in `attribution` and persist a changed map without
+/// holding the map's lock during the file write, so lookups of unrelated
+/// flows are not stalled behind it.
+///
+/// Writers queue on one lock of their own and each takes its snapshot only
+/// once it holds it, so the file always receives the newest state and a
+/// concurrent writer finds nothing left to write.
+///
+/// # Errors
+/// Returns the write error; the map stays dirty and the next remember retries.
+pub fn remember_shared(
+    attribution: &Mutex<SessionAttribution>,
+    session_id: &str,
+    ip: &str,
+    hostname: &str,
+    ttl: u32,
+) -> std::io::Result<()> {
+    let poisoned = || std::io::Error::other("hostname attribution lock poisoned");
+
+    let writer = {
+        let mut map = attribution.lock().map_err(|_| poisoned())?;
+        map.update(unix_now(), session_id, ip, hostname, ttl);
+
+        if map.sync == SyncState::Clean {
+            return Ok(());
         }
 
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, path)?;
-        self.sync = SyncState::Clean;
-        Ok(())
-    }
+        Arc::clone(&map.writer)
+    };
+
+    let _ordered = writer
+        .lock()
+        .map_err(|_| std::io::Error::other("attribution writer lock poisoned"))?;
+    let pending = attribution
+        .lock()
+        .map_err(|_| poisoned())?
+        .take_snapshot()?;
+
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+
+    pending.write().inspect_err(|_| {
+        if let Ok(mut map) = attribution.lock() {
+            map.sync = SyncState::Dirty;
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
 
-    use super::{MAX_ENTRIES, MAX_ENTRIES_PER_SESSION, SessionAttribution};
+    use super::{MAX_ENTRIES, MAX_ENTRIES_PER_SESSION, SessionAttribution, remember_shared};
 
     fn test_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -436,6 +526,47 @@ mod tests {
             !path.exists(),
             "unchanged clean state must not rewrite the persistence file"
         );
+    }
+
+    #[test]
+    fn concurrent_shared_remembers_all_reach_the_file() {
+        let path = test_path("shared");
+        let attribution = Arc::new(Mutex::new(SessionAttribution::load(&path)));
+
+        let threads: Vec<_> = (0..8)
+            .map(|thread| {
+                let attribution = Arc::clone(&attribution);
+
+                std::thread::spawn(move || {
+                    for index in 0..8 {
+                        remember_shared(
+                            &attribution,
+                            "session-a",
+                            &format!("192.0.2.{}", thread * 8 + index),
+                            "example.test",
+                            300,
+                        )
+                        .expect("remember attribution");
+                    }
+                })
+            })
+            .collect();
+
+        for thread in threads {
+            thread.join().expect("remember thread");
+        }
+
+        let persisted = SessionAttribution::load(&path);
+
+        for ip in 0..64 {
+            assert_eq!(
+                persisted.lookup("session-a", &format!("192.0.2.{ip}")),
+                Some("example.test"),
+                "192.0.2.{ip} missing from the persisted file"
+            );
+        }
+
+        std::fs::remove_file(&path).expect("remove persisted state");
     }
 
     #[test]
