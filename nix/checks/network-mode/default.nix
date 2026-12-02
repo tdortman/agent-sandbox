@@ -729,11 +729,9 @@ pkgs.runCommand "network-mode-wrapper-regression" { } ''
   # the inner directly when they already match, keeping the privileged enter
   # path only for a genuinely different namespace.
   netns_launcher=$(readlink -f ${networkWrapper}/bin/hello)
-  grep -F -q -- 'stat -c %i /run/netns/agent-sandbox' "$netns_launcher" \
-    || fail "netns launcher must read the target netns inode"
-  grep -F -q -- 'readlink /proc/self/ns/net' "$netns_launcher" \
-    || fail "netns launcher must read the current netns"
-  grep -F -q -- '== "net:[$_asbx_target]"' "$netns_launcher" \
+  grep -F -q -- '_asbx_netns=/run/netns/agent-sandbox' "$netns_launcher" \
+    || fail "netns launcher must name the target netns"
+  grep -F -q -- '"$_asbx_netns" -ef /proc/self/ns/net' "$netns_launcher" \
     || fail "netns launcher must compare current and target namespace identity"
   grep -E -q -- 'exec /nix/store/.*-sandboxed-hello/bin/sandboxed-hello "\$@"' "$netns_launcher" \
     || fail "netns launcher must bypass the wrapper and exec the inner directly when already in the namespace"

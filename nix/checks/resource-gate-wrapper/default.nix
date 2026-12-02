@@ -153,6 +153,7 @@ pkgs.runCommand "resource-gate-wrapper-regression" { } ''
   listener = socket.socket(socket.AF_UNIX)
   listener.bind(args['--listen'])
   listener.listen()
+  os.write(int(args['--ready-fd']), os.linesep.encode())
   signal.pause()
   """)
       mock.chmod(0o755)

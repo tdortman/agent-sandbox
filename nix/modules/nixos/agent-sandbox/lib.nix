@@ -387,7 +387,14 @@ let
         abs = lib.filter isHostMountPath paths;
         home = map homeMountRel (lib.filter isHomeMountPath paths);
       };
-
+  # Skips a loop iteration unless `_asbx_name` is set and exported, and so in
+  # the environment of a child.
+  unlessExported = ''[[ -v "$_asbx_name" && "''${!_asbx_name@a}" == *x* ]] || continue'';
+  # Every shell variable name, by first character. The launch scripts run in
+  # a bash built without `compgen`, so prefix expansion lists the names.
+  variableNames = lib.concatMapStringsSep " " (first: "\"\${!${first}@}\"") (
+    lib.stringToCharacters "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+  );
   wrapBinary =
     pkgs:
     {
@@ -463,6 +470,7 @@ let
           exit 1
         }
         _asbx_dbus_pids=()
+        _asbx_dbus_fds=()
         trap '${dbusCleanupScript}' EXIT
         trap 'exit 143' INT TERM
         for _asbx_dbus_bus in session system; do
@@ -472,28 +480,37 @@ let
           fi
           # SIGKILL skips the EXIT trap; the relays must still go, or they keep
           # the caller's stdio and inherited fds open, hanging `$(…)` readers.
-          AGENT_SANDBOX_CWD="$_agent_sandbox_cwd" \
-            AGENT_SANDBOX_PROJECT_ROOT="$_agent_sandbox_project_root" \
-            ${pkgs.util-linux}/bin/setpriv --pdeathsig TERM \
-            ${dbusProxyPkg}/bin/agent-sandbox-dbus-proxy \
-            --listen "$_asbx_dbus_socket" \
-            --upstream-address "$_asbx_dbus_upstream" \
-            --policy-socket ${lib.escapeShellArg policySocket} \
-            --bus "$_asbx_dbus_bus" \
-            --cwd "$_agent_sandbox_cwd" \
-            --home "$_agent_sandbox_home" \
-            --project-root "$_agent_sandbox_project_root" \
-            --uid "$UID" \
-            --sandbox-session-id "$_agent_sandbox_session_id" &
+          # The relay writes a line to fd 3, the read end of which this shell
+          # holds, once its socket accepts connections.
+          exec {_asbx_dbus_fd}< <(
+            AGENT_SANDBOX_CWD="$_agent_sandbox_cwd" \
+              AGENT_SANDBOX_PROJECT_ROOT="$_agent_sandbox_project_root" \
+              exec ${pkgs.util-linux}/bin/setpriv --pdeathsig TERM \
+              ${dbusProxyPkg}/bin/agent-sandbox-dbus-proxy \
+              --listen "$_asbx_dbus_socket" \
+              --upstream-address "$_asbx_dbus_upstream" \
+              --policy-socket ${lib.escapeShellArg policySocket} \
+              --bus "$_asbx_dbus_bus" \
+              --cwd "$_agent_sandbox_cwd" \
+              --home "$_agent_sandbox_home" \
+              --project-root "$_agent_sandbox_project_root" \
+              --uid "$UID" \
+              --sandbox-session-id "$_agent_sandbox_session_id" \
+              --ready-fd 3 3>&1 >/dev/null
+          )
           _asbx_dbus_pid=$!
           _asbx_dbus_pids+=("$_asbx_dbus_pid")
-          while [[ ! -S "$_asbx_dbus_socket" ]]; do
-            if ! kill -0 "$_asbx_dbus_pid" 2>/dev/null; then
-              echo "agent-sandbox D-Bus: $_asbx_dbus_bus relay failed to start" >&2
-              exit 1
-            fi
-            sleep 0.01
-          done
+          _asbx_dbus_fds+=("$_asbx_dbus_fd")
+        done
+        _asbx_dbus_buses=(session system)
+        for _asbx_dbus_i in "''${!_asbx_dbus_fds[@]}"; do
+          _asbx_dbus_fd="''${_asbx_dbus_fds[_asbx_dbus_i]}"
+          # EOF without the line means the relay exited before it listened.
+          if ! IFS= read -r -u "$_asbx_dbus_fd"; then
+            echo "agent-sandbox D-Bus: ''${_asbx_dbus_buses[_asbx_dbus_i]} relay failed to start" >&2
+            exit 1
+          fi
+          exec {_asbx_dbus_fd}<&-
         done
         RUNTIME_ARGS+=(--ro-bind "$_asbx_dbus_dir" "$_asbx_dbus_dir")
         RUNTIME_ARGS+=(--setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$_asbx_dbus_dir/session.sock")
@@ -519,15 +536,13 @@ let
           fi
         fi
         if [[ -f /etc/agent-sandbox/resolv.conf ]]; then
-          # The resolved symlink target may be inside /run (tmpfs in bwrap).
-          # Write a temp file and bind-mount to the resolved path, creating
-          # the parent directory first so the mount point exists.
-          _asbx_resolv_tmp=$(mktemp)
-          cp /etc/agent-sandbox/resolv.conf "$_asbx_resolv_tmp"
+          # The resolved symlink target may be inside /run (tmpfs in bwrap):
+          # bind-mount over the resolved path, creating the parent directory
+          # first so the mount point exists.
           _real_resolv=$(readlink -f /etc/resolv.conf 2>/dev/null) || _real_resolv=""
           if [[ -n "$_real_resolv" ]]; then
             mkdir -p "$(dirname "$_real_resolv")"
-            RUNTIME_ARGS+=(--ro-bind "$_asbx_resolv_tmp" "$_real_resolv")
+            RUNTIME_ARGS+=(--ro-bind /etc/agent-sandbox/resolv.conf "$_real_resolv")
           fi
         fi
         if [[ -d /run/nscd ]]; then
@@ -565,19 +580,16 @@ let
             echo "$(id -gn):x:$(id -g):" >> ~/.local/share/jail.nix/group
           fi
 
-          while IFS= read -r -d $'\0' _asbx_line; do
-            case "$_asbx_line" in
-              *=*) ;;
-              *) continue ;;
-            esac
-            _asbx_name="''${_asbx_line%%=*}"
-            _asbx_val="''${_asbx_line#*=}"
+          for _asbx_name in ${variableNames}; do
+            ${unlessExported}
             case "$_asbx_name" in
-              *[!A-Za-z0-9_]*|"") continue ;;
               TMPDIR|TEMP|TMP|PATH) continue ;;
             esac
+            _asbx_val="''${!_asbx_name}"
+            # The shell level an exec'd child sees is one below this shell's.
+            if [[ "$_asbx_name" == SHLVL ]]; then _asbx_val=$((_asbx_val - 1)); fi
             RUNTIME_ARGS+=(--setenv "$_asbx_name" "$_asbx_val")
-          done < <(env -0)
+          done
 
           ${policyScript}
           ${registerSandboxScript}
@@ -799,8 +811,15 @@ let
       netnsEnterPrefix = inner: ''
         set -euo pipefail
 
-        _asbx_target="$(stat -c %i ${lib.escapeShellArg "/run/netns/${network.netnsName}"} 2>/dev/null || true)"
-        _asbx_current="$(readlink /proc/self/ns/net 2>/dev/null || true)"
+        _asbx_netns=${lib.escapeShellArg "/run/netns/${network.netnsName}"}
+        _asbx_netns_exists=false
+        _asbx_in_netns=false
+        if [[ -e "$_asbx_netns" ]]; then
+          _asbx_netns_exists=true
+          if [[ "$_asbx_netns" -ef /proc/self/ns/net ]]; then
+            _asbx_in_netns=true
+          fi
+        fi
 
         # Bypass the enter wrapper only when the caller is already inside the
         # target namespace AND holds no effective/ambient capabilities. The
@@ -810,10 +829,18 @@ let
         # nothing to drop. A privileged caller already in the namespace must
         # NOT bypass: enter clears its elevated ambient+effective caps so
         # bubblewrap runs unprivileged.
-        _asbx_eff="$(awk '/^CapEff:/{print $2}' /proc/self/status 2>/dev/null || true)"
-        _asbx_amb="$(awk '/^CapAmb:/{print $2}' /proc/self/status 2>/dev/null || true)"
+        _asbx_eff=""
+        _asbx_amb=""
+        _asbx_nnp=""
+        while read -r _asbx_key _asbx_val _; do
+          case "$_asbx_key" in
+            CapEff:) _asbx_eff="$_asbx_val" ;;
+            CapAmb:) _asbx_amb="$_asbx_val" ;;
+            NoNewPrivs:) _asbx_nnp="$_asbx_val" ;;
+          esac
+        done 2>/dev/null < /proc/self/status || true
 
-        if [[ -n "$_asbx_target" && "$_asbx_current" == "net:[$_asbx_target]" && "$_asbx_eff" == "0000000000000000" && "$_asbx_amb" == "0000000000000000" ]]; then
+        if [[ "$_asbx_in_netns" == true && "$_asbx_eff" == "0000000000000000" && "$_asbx_amb" == "0000000000000000" ]]; then
           exec ${inner} "$@"
         fi
 
@@ -827,22 +854,19 @@ let
         # file capabilities apply again and the host-to-sandbox setns works.
         # A service does not inherit the caller's environment or working
         # directory, so forward them explicitly.
-        _asbx_nnp="$(awk '/^NoNewPrivs:/{print $2}' /proc/self/status 2>/dev/null || true)"
-
-        if [[ "$_asbx_nnp" == "1" && -n "$_asbx_target" && "$_asbx_current" != "net:[$_asbx_target]" ]]; then
+        if [[ "$_asbx_nnp" == "1" && "$_asbx_netns_exists" == true && "$_asbx_in_netns" == false ]]; then
           echo "agent-sandbox: NoNewPrivileges detected; joining namespace via systemd user service" >&2
           _asbx_sd_args=(--user --quiet --collect --pipe --wait --service-type=exec --expand-environment=no)
-          while IFS= read -r -d $'\0' _asbx_line; do
-            case "$_asbx_line" in
-              *=*) ;;
-              *) continue ;;
-            esac
-            _asbx_name="''${_asbx_line%%=*}"
+          for _asbx_name in ${variableNames}; do
+            ${unlessExported}
             case "$_asbx_name" in
-              *[!A-Za-z0-9_]*|""|TMPDIR|TEMP|TMP) continue ;;
+              TMPDIR|TEMP|TMP) continue ;;
             esac
-            _asbx_sd_args+=(--setenv "$_asbx_line")
-          done < <(env -0)
+            _asbx_val="''${!_asbx_name}"
+            # The shell level an exec'd child sees is one below this shell's.
+            if [[ "$_asbx_name" == SHLVL ]]; then _asbx_val=$((_asbx_val - 1)); fi
+            _asbx_sd_args+=(--setenv "$_asbx_name=$_asbx_val")
+          done
           _asbx_sd_args+=(--setenv "PATH=$PATH")
           _asbx_sd_args+=(--working-directory "$PWD")
           _asbx_sd_status=0

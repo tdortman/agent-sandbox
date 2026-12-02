@@ -72,9 +72,14 @@ struct RelayArgs {
     /// Request context sandbox session identifier.
     #[arg(long)]
     sandbox_session_id: Option<String>,
+
+    /// Inherited file descriptor that receives a newline once the relay
+    /// accepts connections.
+    #[arg(long)]
+    ready_fd: Option<u32>,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args = Args::parse();
     if let Some(Command::Open { foreground, uri }) = args.command {
@@ -97,6 +102,9 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let mut config = RelayConfig::new(args.listen, args.upstream_address, args.policy_socket);
     config.context = context;
+    config.ready = args
+        .ready_fd
+        .map(|fd| PathBuf::from(format!("/proc/self/fd/{fd}")));
 
     config.bus = if args.bus == "system" {
         DbusBus::System

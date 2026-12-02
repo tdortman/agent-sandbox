@@ -62,6 +62,10 @@ pub struct RelayConfig {
 
     /// Request context attributed to the relay's own policy checks.
     pub context: RequestContext,
+
+    /// File that receives a newline once the listener accepts connections,
+    /// so a launcher can wait on it instead of polling for the socket.
+    pub ready: Option<PathBuf>,
 }
 
 impl RelayConfig {
@@ -81,6 +85,7 @@ impl RelayConfig {
             policy_socket: policy_socket.into(),
             bus: DbusBus::Session,
             context: RequestContext::default(),
+            ready: None,
         }
     }
 }
@@ -151,6 +156,9 @@ async fn run_inner(
 
     let listener = UnixListener::bind(&config.listen)?;
     info!(path = %config.listen.display(), "D-Bus relay listening");
+    if let Some(ready) = &config.ready {
+        fs::write(ready, b"\n")?;
+    }
 
     loop {
         let (stream, _) = listener.accept().await?;
@@ -1028,6 +1036,28 @@ mod tests {
         let _ = peer.kill();
         peer.wait().expect("reap relay peer");
         attribution
+    }
+
+    #[tokio::test]
+    async fn relay_signals_ready_once_it_accepts_connections() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let listen = dir.path().join("relay.sock");
+        let ready = dir.path().join("ready");
+        let mut config = RelayConfig::new(&listen, "unix:path=/nonexistent", dir.path().join("p"));
+        config.ready = Some(ready.clone());
+        let relay = tokio::spawn(super::run_for_test(config));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while fs::read(&ready).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("relay signals readiness");
+        tokio::net::UnixStream::connect(&listen)
+            .await
+            .expect("connect after the ready signal");
+        relay.abort();
     }
 
     #[tokio::test]
