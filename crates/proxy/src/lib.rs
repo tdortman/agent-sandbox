@@ -31,3 +31,4 @@ pub mod readahead;
 pub mod semantic;
 pub mod tcp_backend;
 pub mod upstream_tls;
+pub mod verdict_cache;

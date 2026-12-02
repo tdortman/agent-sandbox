@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::AsFd,
@@ -6,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -27,7 +28,7 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream},
-    sync::Notify,
+    sync::{Notify, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -55,7 +56,7 @@ pub struct FlowRelease {
     pub connection_id: ProxyConnectionId,
 }
 
-pub use h3::{Http3Client, Http3Origin, Http3Response};
+pub use h3::{Http3Client, Http3Origin, Http3Response, SessionRebind};
 pub use harness::{IpVersion, TransparentHarness, loopback};
 pub use origins::{TcpOrigin, UdpOrigin};
-pub use policy::{FakePolicy, PolicyEvents};
+pub use policy::{FakePolicy, GenerationMode, PolicyEvents};

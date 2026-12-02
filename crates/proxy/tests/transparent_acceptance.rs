@@ -27,6 +27,9 @@ mod transparent_http3;
 #[path = "transparent_suite/https.rs"]
 mod transparent_https;
 
+#[path = "transparent_suite/verdict_cache.rs"]
+mod transparent_verdict_cache;
+
 #[path = "transparent_suite/websocket.rs"]
 mod transparent_websocket;
 

@@ -19,11 +19,14 @@ use agent_sandbox_core::{
     APPROVED_BINDINGS_PATH, ApprovedBindings, AttributionToken, CheckReply, FlowClaimReply,
     FlowProtocol, HttpCheckReply, HttpRequest, NetworkFlowKey, NetworkFlowSelector,
     NormalizedPolicyHost, PersistentRpcClient, ProxyConnectionId, ProxyReply, ProxyReplyBody,
-    ProxyRequestId, ProxySessionReply, ProxySessionToken, RpcClientError, RpcConnection, RpcReply,
-    RpcRequest, attach_check_aliases, hosts::sanitize_aliases, lookup_dns_names,
+    ProxyRequestId, ProxySessionReply, ProxySessionToken, RpcClientError, RpcConnection,
+    RpcMessage, RpcReply, RpcRequest, attach_check_aliases, hosts::sanitize_aliases,
+    lookup_dns_names,
 };
 use rama_core::error::{BoxError, BoxErrorExt};
 use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, watch};
+
+use crate::verdict_cache::VerdictCache;
 
 /// One claimed intercepted flow and the stable connection identity that owns
 /// the claim. The proxy presents both when it rebinds or releases the
@@ -56,11 +59,19 @@ pub(crate) const POLICYD_CONNECTIONS_PER_UID: usize = 64;
 /// separate budget keeps a pending approval from ever starving a claim.
 pub(crate) const SHORT_RPC_CONNECTIONS: usize = 12;
 
-/// The connections the proxy can hold at once: the session lease, the short
-/// RPCs and the checks of [`ActiveChecks`] must fit in policyd's limit.
+/// The connections the proxy can hold at once: the session lease, the frozen
+/// cgroups and decision generation subscriptions, the short RPCs and the
+/// checks of [`ActiveChecks`] must fit in policyd's limit.
 pub(crate) const fn policyd_connections_needed(active_checks: usize) -> usize {
-    1 + SHORT_RPC_CONNECTIONS + active_checks
+    3 + SHORT_RPC_CONNECTIONS + active_checks
 }
+
+/// Wait before the first resubscription to one of policyd's subscriptions
+/// (frozen cgroups, decision generation); it doubles up to
+/// [`RESUBSCRIBE_BACKOFF_MAX`] while subscriptions keep failing.
+const RESUBSCRIBE_BACKOFF_MIN: Duration = Duration::from_millis(100);
+
+const RESUBSCRIBE_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// A long-lived policy session bound to one policyd instance.
 ///
@@ -77,6 +88,7 @@ pub struct PolicySession {
     lost: watch::Receiver<LeaseState>,
     idle: Mutex<Vec<PersistentRpcClient>>,
     short_rpcs: Arc<Semaphore>,
+    verdicts: VerdictCache,
 
     socket: PathBuf,
     token: ProxySessionToken,
@@ -90,6 +102,17 @@ pub struct PolicySession {
 enum LeaseState {
     Held,
     Lost,
+}
+
+/// How one decision generation subscription ended.
+enum GenerationSubscription {
+    /// Policyd answered the subscription with an error: it publishes no
+    /// generation.
+    Refused,
+
+    /// The connection ended; `published` tells whether it carried any
+    /// generation.
+    Ended { published: bool },
 }
 
 /// A connection that holds a proxy session, and the session's token.
@@ -331,6 +354,7 @@ impl PolicySession {
             lost: lost_rx,
             idle: Mutex::new(Vec::new()),
             short_rpcs: Arc::new(Semaphore::new(SHORT_RPC_CONNECTIONS)),
+            verdicts: VerdictCache::default(),
             socket,
             token,
             timeout,
@@ -398,6 +422,117 @@ impl PolicySession {
             }
         }
         Ok(result)
+    }
+
+    /// Keep [`crate::freeze`]'s set of frozen cgroups equal to what policyd
+    /// last published, for as long as the proxy runs.
+    ///
+    /// When the subscription ends the last set stays in force: policyd being
+    /// gone means nobody thaws. The subscription is retried with backoff, and
+    /// the first publication on the new one replaces the set.
+    pub async fn follow_frozen_cgroups(&self) -> ! {
+        let mut backoff = RESUBSCRIBE_BACKOFF_MIN;
+
+        loop {
+            if self.read_frozen_cgroups().await {
+                backoff = RESUBSCRIBE_BACKOFF_MIN;
+            }
+
+            tracing::warn!("frozen cgroups subscription ended; resubscribing");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(RESUBSCRIBE_BACKOFF_MAX);
+        }
+    }
+
+    /// Publish each set policyd sends on one subscription until it ends.
+    /// Returns whether policyd sent any.
+    async fn read_frozen_cgroups(&self) -> bool {
+        let Ok(mut connection) = RpcConnection::connect(&self.socket).await else {
+            return false;
+        };
+        let request = RpcRequest::SubscribeFrozenCgroups {
+            proxy_session: self.token.clone(),
+        };
+
+        if connection.write_request(&request).await.is_err() {
+            return false;
+        }
+
+        let mut published = false;
+
+        loop {
+            match connection.read_message().await {
+                Ok(RpcMessage::Reply(RpcReply::FrozenCgroups { cgroups })) => {
+                    crate::freeze::publish_frozen_cgroups(cgroups);
+                    published = true;
+                }
+                Ok(RpcMessage::Reply(_)) | Err(_) => return published,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Follow policyd's decision generation for as long as the proxy runs,
+    /// so [`VerdictCache`] holds replies only while it is known.
+    ///
+    /// The generation is unknown from the start, whenever the subscription
+    /// ends, and for good once policyd answers the subscription with an
+    /// error (an older policyd): the proxy then asks policyd for every check.
+    /// A subscription that ended is retried with backoff.
+    pub async fn follow_decision_generation(&self) {
+        let mut backoff = RESUBSCRIBE_BACKOFF_MIN;
+
+        loop {
+            let ended = self.read_decision_generation().await;
+
+            self.verdicts.lose();
+
+            match ended {
+                GenerationSubscription::Refused => return,
+                GenerationSubscription::Ended { published } => {
+                    if published {
+                        backoff = RESUBSCRIBE_BACKOFF_MIN;
+                    }
+                }
+            }
+
+            tracing::warn!("decision generation subscription ended; resubscribing");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(RESUBSCRIBE_BACKOFF_MAX);
+        }
+    }
+
+    /// Record each generation policyd sends on one subscription until it
+    /// ends.
+    async fn read_decision_generation(&self) -> GenerationSubscription {
+        let Ok(mut connection) = RpcConnection::connect(&self.socket).await else {
+            return GenerationSubscription::Ended { published: false };
+        };
+        let request = RpcRequest::SubscribeDecisionGeneration {
+            proxy_session: Some(self.token.clone()),
+        };
+
+        if connection.write_request(&request).await.is_err() {
+            return GenerationSubscription::Ended { published: false };
+        }
+
+        let mut published = false;
+
+        loop {
+            match connection.read_message().await {
+                Ok(RpcMessage::Reply(RpcReply::DecisionGeneration { generation })) => {
+                    self.verdicts.publish(generation);
+                    published = true;
+                }
+                Ok(RpcMessage::Reply(RpcReply::Error(_))) => {
+                    return GenerationSubscription::Refused;
+                }
+                Ok(RpcMessage::Reply(_)) | Err(_) => {
+                    return GenerationSubscription::Ended { published };
+                }
+                Ok(_) => {}
+            }
+        }
     }
 
     /// Publish the readiness marker after both listeners are bound.
@@ -475,6 +610,7 @@ impl PolicySession {
     /// Returns an error when policyd rejects the attribution, connection
     /// identifier, owner, tuple, or destination.
     pub async fn rebind(&self, claim: &FlowClaim, flow: NetworkFlowKey) -> Result<(), PolicyError> {
+        self.verdicts.forget_flow(&claim.attribution_token);
         self.rpc(
             RpcRequest::RebindNetworkFlow {
                 proxy_session: self.token.clone(),
@@ -514,6 +650,10 @@ impl PolicySession {
     /// one concurrency permit for the whole decision. A check beyond the cap
     /// queues until a permit frees.
     ///
+    /// A request the flow was allowed a moment ago, under a generation policyd
+    /// still publishes, is answered from [`VerdictCache`] without a permit or
+    /// a round trip.
+    ///
     /// The pending check is cancelled when the proxy shuts down before the
     /// decision arrives.
     ///
@@ -529,10 +669,25 @@ impl PolicySession {
         owner_cgroup: Option<&Path>,
         shutdown: &Notify,
     ) -> Result<HttpCheckReply, PolicyError> {
+        // A lost session invalidates every claim, so nothing stored for one
+        // may answer.
+        if *self.lost.borrow() == LeaseState::Held
+            && let Some(reply) = self.verdicts.lookup(&attribution_token, &request)
+        {
+            tracing::debug!("HTTP check answered from the verdict cache");
+            return Ok(reply);
+        }
+
+        // Read before the check is sent: a reply is stored only if this
+        // generation is still the known one when it arrives.
+        let generation = self.verdicts.known();
+        let stored_request = generation.is_some().then(|| request.clone());
+        let stored_token = attribution_token.clone();
         let _permit = active_checks.acquire(owner_cgroup, shutdown).await?;
 
         let request_id = ProxyRequestId::new();
         let mut pending = PendingPolicyCheck::new(Arc::clone(self), request_id);
+        tracing::debug!("HTTP check sent to policyd");
 
         let check = tokio::select! {
             result = self.check_http(request_id, attribution_token, request) => result?,
@@ -544,6 +699,12 @@ impl PolicySession {
         };
 
         pending.disarm();
+
+        if let Some(request) = stored_request {
+            self.verdicts
+                .store(&stored_token, request, &check, generation);
+        }
+
         Ok(check)
     }
 
@@ -649,6 +810,7 @@ impl PolicySession {
     /// Returns an error when the release RPC fails or policyd rejects the
     /// claim identifier.
     pub async fn release(&self, claim: &FlowClaim) -> Result<(), PolicyError> {
+        self.verdicts.forget_flow(&claim.attribution_token);
         self.rpc(
             RpcRequest::ReleaseNetworkFlow {
                 proxy_session: self.token.clone(),
@@ -1308,6 +1470,59 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), session.lost())
             .await
             .expect("a refused resume must report the session lost");
+    }
+
+    #[tokio::test]
+    async fn frozen_cgroups_follow_policyd_and_survive_its_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("policy.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind fake policyd");
+        let token = ProxySessionToken::from_bytes([8; 32]);
+        let granted = RpcReply::ProxySession(ProxySessionReply {
+            ok: true,
+            proxy_session: token.clone(),
+        });
+        let owner = Path::new("/freeze-test/policy/owner");
+        let frozen = |cgroups: &[&Path]| RpcReply::FrozenCgroups {
+            cgroups: cgroups.iter().map(|path| path.to_path_buf()).collect(),
+        };
+
+        let open = tokio::spawn(PolicySession::open(socket, Duration::from_secs(5)));
+        let mut lease = accept_request(&listener).await;
+        send_reply(&mut lease.stream, &granted).await;
+        let session = Arc::new(open.await.expect("open task").expect("open session"));
+        let follower = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.follow_frozen_cgroups().await }
+        });
+
+        let mut subscription = accept_request(&listener).await;
+        assert_eq!(subscription.request["op"], "subscribe_frozen_cgroups");
+        assert_eq!(
+            subscription.request["proxy_session"],
+            serde_json::to_value(&token).expect("encode token")
+        );
+        let mut watch = crate::freeze::FreezeWatch::new();
+        assert!(!watch.frozen(owner));
+        send_reply(&mut subscription.stream, &frozen(&[owner])).await;
+        tokio::time::timeout(Duration::from_secs(5), watch.changed())
+            .await
+            .expect("a publication must reach the proxy");
+        assert!(crate::freeze::cgroup_frozen(&owner.join("child")));
+
+        // policyd going away keeps the last set: nobody thaws without it.
+        drop(subscription);
+        let mut resubscription = accept_request(&listener).await;
+        assert_eq!(resubscription.request["op"], "subscribe_frozen_cgroups");
+        assert!(crate::freeze::cgroup_frozen(owner));
+
+        send_reply(&mut resubscription.stream, &frozen(&[])).await;
+        tokio::time::timeout(Duration::from_secs(5), watch.changed())
+            .await
+            .expect("the first publication after a reconnect must reach the proxy");
+        assert!(!crate::freeze::cgroup_frozen(owner));
+
+        follower.abort();
     }
 
     #[test]

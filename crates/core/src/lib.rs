@@ -10,6 +10,7 @@ pub mod error;
 pub mod graphical_env;
 pub mod hosts;
 pub mod http;
+pub mod log_pace;
 pub mod merge_policy;
 pub mod network_revocation;
 pub mod network_snapshot;

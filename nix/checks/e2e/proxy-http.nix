@@ -306,6 +306,15 @@ let
 
     policy.script = policyScenarios;
     startup.script = startupScenarios;
+
+    verdictcache = {
+      # The proxy logs each check it sends to policyd and each one it answers
+      # itself at debug level.
+      nodeModule.systemd.services.agent-sandbox-proxy.environment.RUST_LOG =
+        "info,agent_sandbox_proxy::policy=debug";
+
+      script = verdictCacheScenarios;
+    };
   };
   plainOrigin = address: label: extra: {
     after = [ "agent-sandbox-netns.service" ];
@@ -594,6 +603,62 @@ let
     guarded = proxy.succeed(bare_ack_probe).strip()
     assert guarded == "silent", f"bare ACK to the handoff address got {guarded!r}"
   '';
+  verdictCacheScenarios = ''
+    import json
+
+    allowed = "http://169.254.100.1:8008/allowed"
+    user_policy = "/home/user/.config/agent-sandbox/policy.json"
+
+    def proxy_log_count(needle):
+        return int(proxy.succeed(
+            command("journalctl", "--no-pager", "-b", "-u", "agent-sandbox-proxy.service")
+            + " | grep -c " + shlex.quote(needle) + " || true"
+        ).strip())
+
+    # Identical requests on one keep-alive connection reach policyd once: one
+    # curl process sends all three on one connection, and the proxy answers
+    # the repeats itself.
+    sent = proxy_log_count("HTTP check sent to policyd")
+    answered = proxy_log_count("HTTP check answered from the verdict cache")
+    out = sandbox_shell(
+        proxy,
+        "sandbox-proxy-bash",
+        f"curl --noproxy '*' --fail --silent --show-error --max-time 30 {allowed} {allowed} {allowed}",
+        wrapper=session_wrapper,
+    )
+    assert out.count("allowed-get") == 3, f"expected three answers: {out!r}"
+    assert proxy_log_count("HTTP check sent to policyd") - sent == 1, "repeats reached policyd"
+    assert proxy_log_count("HTTP check answered from the verdict cache") - answered == 2, "repeats were not answered from the cache"
+
+    # A deny added to the user policy for that URL refuses the next requests:
+    # the stored allow is retired by policyd's generation change, or by its
+    # age at the latest.
+    deny = {"network": {"http": {"deny": [{"methods": [], "port": 8008, "url": "http://169.254.100.1/allowed"}]}}}
+    proxy.succeed(
+        command("install", "-d", "-o", "sandbox", "-g", "users", "/home/user/.config/agent-sandbox")
+        + " && " + command("printf", "%s", json.dumps(deny)) + " > " + user_policy + ".next"
+        + " && " + command("chown", "sandbox:users", user_policy + ".next")
+        + " && " + command("mv", user_policy + ".next", user_policy)
+    )
+    proxy.wait_until_fails(
+        command(
+            "runuser", "-u", "sandbox", "--", *session_wrapper, "sandbox-proxy-curl",
+            "--noproxy", "*", "--fail", "--silent", "--max-time", "15", allowed,
+        ),
+        timeout=30,
+    )
+    sandbox_exec(proxy, "sandbox-proxy-curl", "--noproxy", "*", "--fail", "--silent", "--max-time", "15", allowed, wrapper=session_wrapper, expect_success=False)
+
+    # Removing the deny allows the URL again.
+    proxy.succeed(command("rm", "-f", user_policy))
+    proxy.wait_until_succeeds(
+        command(
+            "runuser", "-u", "sandbox", "--", *session_wrapper, "sandbox-proxy-curl",
+            "--noproxy", "*", "--fail", "--silent", "--max-time", "15", allowed,
+        ),
+        timeout=30,
+    )
+  '';
 in
 {
   # One VM check running the named parts' scenarios in order on one boot.
@@ -618,7 +683,8 @@ in
         proxyNode
       ]
       ++ lib.optional plain plainOrigins
-      ++ lib.optional (has "switch") changedProxy;
+      ++ lib.optional (has "switch") changedProxy
+      ++ lib.concatMap (p: lib.optional (p ? nodeModule) p.nodeModule) selected;
 
       testScript = lib.concatStringsSep "\n" (
         [ ready ] ++ lib.optional plain readyPlain ++ map (p: p.script) selected

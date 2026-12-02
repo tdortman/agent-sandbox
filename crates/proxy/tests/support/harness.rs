@@ -117,11 +117,16 @@ struct HarnessOptions {
     claim_errors: bool,
     http3: Option<Http3Options>,
 
-    /// Concurrent downstream connections the proxy admits. The harness's
-    /// fake policy attributes no owner, so this is the shared cap.
+    /// Concurrent downstream connections the proxy admits. Unless
+    /// `attribute_owner` is set the fake policy attributes no owner, so this
+    /// is the shared cap.
     connection_cap: Option<u32>,
     /// How long the fake policy takes to answer each flow claim.
     claim_delay: Duration,
+    /// Have the fake policy attribute every flow to one cgroup it can freeze.
+    attribute_owner: bool,
+    /// How the fake policy answers decision generation subscriptions.
+    generation: GenerationMode,
 }
 
 fn spawn_harness_proxy(mut command: Command, proxy_log: &Path, ready: &Path) -> Child {
@@ -155,8 +160,18 @@ fn write_harness_ca(root: &TempDir) -> HarnessCa {
     }
 }
 
-fn start_harness_policy(root: &TempDir, claim_errors: bool, claim_delay: Duration) -> FakePolicy {
-    if claim_errors {
+fn start_harness_policy(
+    root: &TempDir,
+    claim_errors: bool,
+    claim_delay: Duration,
+    attribute_owner: bool,
+    generation: GenerationMode,
+) -> FakePolicy {
+    if generation != GenerationMode::Unsupported {
+        FakePolicy::start_with_generation(root.path(), generation)
+    } else if attribute_owner {
+        FakePolicy::start_with_owner(root.path())
+    } else if claim_errors {
         FakePolicy::start_claim_error(root.path())
     } else if claim_delay.is_zero() {
         FakePolicy::start(root.path())
@@ -173,6 +188,26 @@ pub struct PooledResponses {
 pub struct StreamedResponse {
     pub first: Vec<u8>,
     pub rest: Vec<u8>,
+}
+
+/// One keep-alive client connection to the proxy.
+pub struct ClientConnection {
+    stream: TcpStream,
+    host: String,
+}
+
+impl ClientConnection {
+    /// Send one GET on this connection and return the full response.
+    pub async fn get(&mut self, path: &str) -> Vec<u8> {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n", self.host);
+
+        self.stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write client request");
+
+        read_http_response(&mut self.stream).await
+    }
 }
 
 pub struct TransparentHarness {
@@ -240,6 +275,28 @@ impl TransparentHarness {
         .await
     }
 
+    /// Start a plain keep-alive harness whose policy service answers decision
+    /// generation subscriptions as `generation` says.
+    pub async fn start_with_generation(ip: IpAddr, generation: GenerationMode) -> Self {
+        Self::start_inner(ip, 0, HarnessOptions {
+            keep_alive: true,
+            generation,
+            ..HarnessOptions::default()
+        })
+        .await
+    }
+
+    /// [`Self::start_http3`] with a policy service that publishes a decision
+    /// generation.
+    pub async fn start_http3_with_generation(ip: IpAddr) -> Self {
+        Self::start_inner(ip, 0, HarnessOptions {
+            http3: Some(Http3Options::default()),
+            generation: GenerationMode::Published,
+            ..HarnessOptions::default()
+        })
+        .await
+    }
+
     /// Start a harness whose policy service rejects every flow claim.
     pub async fn start_claim_error(ip: IpAddr, origin_port: u16) -> Self {
         Self::start_inner(ip, origin_port, HarnessOptions {
@@ -283,6 +340,17 @@ impl TransparentHarness {
     pub async fn start_http3(ip: IpAddr) -> Self {
         Self::start_inner(ip, 0, HarnessOptions {
             http3: Some(Http3Options::default()),
+            ..HarnessOptions::default()
+        })
+        .await
+    }
+
+    /// Start an HTTP/3 harness whose policy attributes every flow to one
+    /// cgroup, which `policy.set_owner_frozen` freezes and thaws.
+    pub async fn start_http3_with_owner(ip: IpAddr) -> Self {
+        Self::start_inner(ip, 0, HarnessOptions {
+            http3: Some(Http3Options::default()),
+            attribute_owner: true,
             ..HarnessOptions::default()
         })
         .await
@@ -370,10 +438,18 @@ impl TransparentHarness {
             http3,
             connection_cap,
             claim_delay,
+            attribute_owner,
+            generation,
         } = options;
 
         let root = tempfile::tempdir().expect("temporary harness directory");
-        let policy = start_harness_policy(&root, claim_errors, claim_delay);
+        let policy = start_harness_policy(
+            &root,
+            claim_errors,
+            claim_delay,
+            attribute_owner,
+            generation,
+        );
         let HarnessCa {
             certificate: ca_cert,
             key: ca_key,
@@ -519,6 +595,16 @@ impl TransparentHarness {
             .expect("read client response");
 
         response
+    }
+
+    /// Open one client connection that sends several requests in turn.
+    pub async fn connect_client(&self) -> ClientConnection {
+        ClientConnection {
+            stream: TcpStream::connect(self.proxy_address)
+                .await
+                .expect("connect proxy"),
+            host: format!("localhost:{}", self.origin.address.port()),
+        }
     }
 
     pub async fn pooled_requests(&self) -> PooledResponses {

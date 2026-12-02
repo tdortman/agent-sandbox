@@ -173,6 +173,16 @@ async fn main() -> Result<(), BoxError> {
         .await?,
     );
 
+    tokio::spawn({
+        let policy = policy.clone();
+        async move { policy.follow_frozen_cgroups().await }
+    });
+
+    tokio::spawn({
+        let policy = policy.clone();
+        async move { policy.follow_decision_generation().await }
+    });
+
     let shutdown = Arc::new(Notify::new());
     let active_checks = new_active_checks();
     let connection_limits = ConnectionLimits::new(
