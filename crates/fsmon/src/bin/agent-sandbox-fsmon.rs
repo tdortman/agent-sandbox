@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -36,6 +36,7 @@ use clap::Parser;
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::eventfd::EventFd,
 };
 
 #[derive(Parser, Debug)]
@@ -198,13 +199,15 @@ impl SandboxLifetime {
         }
     }
 
-    /// Wait up to `timeout` for the peer or its parent to exit, or for the
-    /// mount table behind `mountinfo` to change.
-    fn wait(&self, mountinfo: &File, timeout: Duration) -> Wake {
+    /// Wait up to `timeout` for the peer or its parent to exit, for the
+    /// mount table behind `mountinfo` to change, or for `shutdown` to be
+    /// signalled.
+    fn wait(&self, mountinfo: &File, shutdown: &EventFd, timeout: Duration) -> Wake {
         let mut descriptors = [
             PollFd::new(self.peer.as_fd(), PollFlags::POLLIN),
             PollFd::new(self.parent.as_fd(), PollFlags::POLLIN),
             PollFd::new(mountinfo.as_fd(), PollFlags::POLLPRI),
+            PollFd::new(shutdown.as_fd(), PollFlags::POLLIN),
         ];
 
         match poll(
@@ -220,8 +223,10 @@ impl SandboxLifetime {
                 };
                 if descriptors[..2].iter().any(ready) {
                     Wake::Ended
-                } else {
+                } else if ready(&descriptors[2]) {
                     Wake::MountsChanged
+                } else {
+                    Wake::Idle
                 }
             }
             Err(error) => {
@@ -552,12 +557,13 @@ struct Shared {
 /// How often the control loop logs the decision counters.
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Maximum delay before the control loop observes shutdown or logs counters.
-const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Set by the terminate handler; the control loop flushes ignore marks, logs
 /// the final counters, and exits on its next iteration.
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Signalled together with [`SHUTDOWN_REQUESTED`] so the control loop wakes
+/// at once instead of on a timer.
+static SHUTDOWN_WAKE: OnceLock<EventFd> = OnceLock::new();
 
 /// Log the decision counters as one structured line.
 fn log_stats(counts: DecisionCounts, reason: &str) {
@@ -588,11 +594,14 @@ fn run_event_loop(shared: Shared, mut mount_watch: MountWatch) {
     let refresh_shared = Arc::clone(&shared);
     std::thread::spawn(move || refresh_policy(&refresh_shared));
     let mut last_stats_log = Instant::now();
+    let shutdown_wake = SHUTDOWN_WAKE.get().expect("shutdown wake installed");
 
     loop {
-        let wake = shared
-            .lifetime
-            .wait(&mount_watch.mountinfo, CONTROL_POLL_INTERVAL);
+        let wake = shared.lifetime.wait(
+            &mount_watch.mountinfo,
+            shutdown_wake,
+            STATS_LOG_INTERVAL.saturating_sub(last_stats_log.elapsed()),
+        );
         if matches!(wake, Wake::MountsChanged) {
             remark_mounts(&shared, &mut mount_watch);
         }
@@ -827,6 +836,12 @@ fn main() {
 
     let _ = io::stdout().flush();
 
+    let shutdown_wake = EventFd::new().unwrap_or_else(|error| {
+        eprintln!("agent-sandbox-fsmon: cannot create the shutdown eventfd: {error}");
+        process::exit(1);
+    });
+    let _ = SHUTDOWN_WAKE.set(shutdown_wake);
+
     // Ask the control loop to flush ignore marks and exit on SIGTERM/SIGINT.
     // Closing the fanotify fd would drop the marks anyway; the explicit flush
     // keeps the unmark path exercised and the counters exact.
@@ -863,9 +878,13 @@ fn main() {
 }
 
 /// Note a terminate request for the control loop. Runs in signal context:
-/// only a lock-free atomic store.
+/// a lock-free atomic store and a `write(2)` to the eventfd, both
+/// async-signal-safe.
 extern "C" fn request_shutdown(_signum: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+    if let Some(wake) = SHUTDOWN_WAKE.get() {
+        let _ = wake.write(1);
+    }
 }
 
 #[cfg(test)]
@@ -921,9 +940,10 @@ mod tests {
             .expect("spawn peer");
         let lifetime = SandboxLifetime::open(&host_proc, peer.id()).expect("watch peer");
         let mountinfo = File::open("/proc/self/mountinfo").expect("open mountinfo");
+        let shutdown = EventFd::new().expect("create eventfd");
 
         assert!(!matches!(
-            lifetime.wait(&mountinfo, Duration::from_millis(50)),
+            lifetime.wait(&mountinfo, &shutdown, Duration::from_millis(50)),
             Wake::Ended
         ));
 
@@ -931,9 +951,30 @@ mod tests {
         peer.wait().expect("reap peer");
 
         assert!(matches!(
-            lifetime.wait(&mountinfo, Duration::from_secs(5)),
+            lifetime.wait(&mountinfo, &shutdown, Duration::from_secs(5)),
             Wake::Ended
         ));
+    }
+
+    #[test]
+    fn shutdown_signal_wakes_the_wait_before_its_timeout() {
+        let host_proc = test_host_proc();
+        let mut peer = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn peer");
+        let lifetime = SandboxLifetime::open(&host_proc, peer.id()).expect("watch peer");
+        let mountinfo = File::open("/proc/self/mountinfo").expect("open mountinfo");
+        let shutdown = EventFd::new().expect("create eventfd");
+        shutdown.write(1).expect("signal shutdown");
+
+        let started = Instant::now();
+        let wake = lifetime.wait(&mountinfo, &shutdown, Duration::from_secs(30));
+
+        assert!(matches!(wake, Wake::Idle));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        peer.kill().expect("kill peer");
+        peer.wait().expect("reap peer");
     }
 
     #[test]

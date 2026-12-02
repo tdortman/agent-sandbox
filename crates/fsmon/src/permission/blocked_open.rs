@@ -11,13 +11,15 @@ use std::{
 
 use agent_sandbox_core::{FileAccess, PathResolution, open_flags_to_file_access};
 use agent_sandbox_sysutil::{FAN_OPEN_EXEC_PERM, FAN_OPEN_PERM};
-use nix::sys::stat::{SFlag, fstat};
 
 use super::host_proc::HostProc;
 
 fn resolve_event_path(host_proc: &HostProc, event_fd: &impl AsFd) -> io::Result<String> {
     let path = host_proc.read_self_fd_link(event_fd.as_fd().as_raw_fd())?;
-    Ok(path.to_string_lossy().into_owned())
+    Ok(path
+        .into_os_string()
+        .into_string()
+        .unwrap_or_else(|path| path.to_string_lossy().into_owned()))
 }
 
 fn tracee_open_dir_base(host_proc: &HostProc, pid: i32, dirfd: i64) -> io::Result<PathBuf> {
@@ -277,23 +279,9 @@ fn parse_open_syscall_access(
     }
 }
 
-fn event_fd_has_type(event_fd: &impl AsFd, file_type: SFlag) -> bool {
-    fstat(event_fd).is_ok_and(|meta| SFlag::from_bits_truncate(meta.st_mode).contains(file_type))
-}
-
 /// Translate a fanotify event mask to the corresponding `FileAccess`.
-pub(super) fn mask_to_access(
-    host_proc: &HostProc,
-    mask: u64,
-    event_fd: &impl AsFd,
-    pid: i32,
-) -> FileAccess {
+pub(super) fn mask_to_access(host_proc: &HostProc, mask: u64, pid: i32) -> FileAccess {
     if mask & FAN_OPEN_EXEC_PERM != 0 {
-        // Execute would miss read_write allow rules (e.g. global `./.git`).
-        if event_fd_has_type(event_fd, SFlag::S_IFDIR) {
-            return FileAccess::Read;
-        }
-
         return FileAccess::Execute;
     }
 
@@ -319,16 +307,10 @@ pub(super) fn mask_to_access(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, io::Write};
-
     use super::*;
 
     fn test_host_proc() -> HostProc {
         HostProc::open().expect("open host proc")
-    }
-
-    fn test_event_file() -> File {
-        File::open("/dev/null").expect("open event fixture")
     }
 
     #[test]
@@ -496,42 +478,16 @@ mod tests {
     #[test]
     fn mask_to_access_maps_open_and_exec_events() {
         let host_proc = test_host_proc();
-        let event_fd = test_event_file();
 
         assert_eq!(
-            mask_to_access(&host_proc, FAN_OPEN_EXEC_PERM, &event_fd, -1),
+            mask_to_access(&host_proc, FAN_OPEN_EXEC_PERM, -1),
             FileAccess::Execute
         );
 
         assert_eq!(
-            mask_to_access(&host_proc, FAN_OPEN_PERM, &event_fd, -1),
+            mask_to_access(&host_proc, FAN_OPEN_PERM, -1),
             FileAccess::ReadWrite
         );
-    }
-
-    #[test]
-    fn open_perm_without_pid_falls_back_to_read_write() {
-        // Without a valid pid, syscall_lookup returns None.
-        // The fallback is ReadWrite (conservative: may prompt but won't
-        // misclassify a write as a read).
-        let host_proc = test_host_proc();
-
-        let path =
-            std::env::temp_dir().join(format!("agent-sandbox-fsmon-test-{}", std::process::id()));
-
-        {
-            let mut file = File::create(&path).expect("create temp file");
-            file.write_all(b"x").expect("write temp file");
-        }
-
-        let read_file = File::open(&path).expect("open read-only temp file");
-
-        assert_eq!(
-            mask_to_access(&host_proc, FAN_OPEN_PERM, &read_file, -1),
-            FileAccess::ReadWrite
-        );
-
-        std::fs::remove_file(path).expect("remove temp file");
     }
 
     #[test]

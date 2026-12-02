@@ -33,7 +33,7 @@ use agent_sandbox_fsmon::permission::{
     Answer, CgroupPath, GateSetup, HostProc, IGNORE_MARK_CAP, IgnoreMarks, Kernel, PermissionEvent,
     PermissionGate, SandboxStop,
 };
-use agent_sandbox_sysutil::FAN_OPEN_PERM;
+use agent_sandbox_sysutil::{FAN_OPEN_EXEC_PERM, FAN_OPEN_PERM};
 use nix::{
     fcntl::{OFlag, openat},
     sys::stat::{Mode, mkdirat},
@@ -178,6 +178,20 @@ fn gate(
     socket_path: PathBuf,
     flush: Flush,
 ) -> Fixture {
+    let scratch_device = fs::metadata(&scratch.dir)
+        .expect("stat scratch directory")
+        .dev();
+
+    gate_with_read_only_devices(allow, socket_path, flush, HashSet::from([scratch_device]))
+}
+
+/// Like [`gate`], with ignore marks enabled for `read_only_devices`.
+fn gate_with_read_only_devices(
+    allow: Vec<FilesystemRule>,
+    socket_path: PathBuf,
+    flush: Flush,
+    read_only_devices: HashSet<u64>,
+) -> Fixture {
     let log = Arc::new(Log::default());
     let host_proc = HostProc::open().expect("open /proc");
     let sandbox_cgroup = CgroupPath::read(&host_proc, own_pid()).expect("own cgroup");
@@ -192,9 +206,6 @@ fn gate(
         SystemTime::now(),
         None,
     );
-    let scratch_device = fs::metadata(&scratch.dir)
-        .expect("stat scratch directory")
-        .dev();
     let gate = PermissionGate::new(GateSetup {
         kernel: RecordingKernel {
             log: Arc::clone(&log),
@@ -207,7 +218,7 @@ fn gate(
         socket_path,
         policy,
         ignore_marks: Some(IgnoreMarks::new(
-            HashSet::from([scratch_device]),
+            read_only_devices,
             Box::new(RecordingStop {
                 log: Arc::clone(&log),
             }),
@@ -234,8 +245,12 @@ fn as_sandboxed_opener(body: impl FnOnce(i32) + Send) {
 }
 
 fn open_event(path: &Path, pid: i32) -> PermissionEvent {
+    event_with_mask(FAN_OPEN_PERM, path, pid)
+}
+
+fn event_with_mask(mask: u64, path: &Path, pid: i32) -> PermissionEvent {
     PermissionEvent {
-        mask: FAN_OPEN_PERM,
+        mask,
         pid,
         event_fd: File::open(path).expect("open event file").into(),
     }
@@ -559,4 +574,106 @@ fn policy_change_flushes_marks_before_the_new_rules_answer() {
         DENIED,
     ]);
     assert_eq!(fixture.gate.counts().marks_flushed, 1);
+}
+
+#[test]
+fn evicted_mark_is_installed_again_on_the_next_open() {
+    let scratch = Scratch::new("evicted");
+    let file = scratch.file("data");
+    let fixture = gate(
+        &scratch,
+        vec![scratch.read_write_rule()],
+        scratch.absent_socket(),
+        Flush::Works,
+    );
+
+    as_sandboxed_opener(|tid| {
+        let mut worker = fixture.gate.worker().expect("worker");
+        worker.decide(open_event(&file, tid));
+        // The kernel reports an event again only for an inode whose mark it
+        // evicted.
+        worker.decide(open_event(&file, tid));
+    });
+
+    assert_eq!(fixture.log.effects(), [
+        ALLOWED,
+        MARKED_FOR_OPEN,
+        ALLOWED,
+        MARKED_FOR_OPEN
+    ]);
+}
+
+#[test]
+fn exec_open_is_marked_before_it_is_answered() {
+    let scratch = Scratch::new("exec");
+    let file = scratch.file("tool");
+    let fixture = gate(
+        &scratch,
+        vec![FilesystemRule::new(&scratch.dir, FileAccess::All, "test")],
+        scratch.absent_socket(),
+        Flush::Works,
+    );
+
+    as_sandboxed_opener(|tid| {
+        fixture
+            .gate
+            .worker()
+            .expect("worker")
+            .decide(event_with_mask(FAN_OPEN_EXEC_PERM, &file, tid));
+    });
+
+    assert_eq!(fixture.log.effects(), [
+        Effect::Marked {
+            mask: FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM
+        },
+        ALLOWED,
+    ]);
+}
+
+#[test]
+fn read_grant_covers_an_open_of_a_file_the_sandbox_cannot_write() {
+    let scratch = Scratch::new("unwritable");
+    let file = scratch.file("data");
+    let fixture = gate(
+        &scratch,
+        vec![FilesystemRule::new(&scratch.dir, FileAccess::Read, "test")],
+        scratch.absent_socket(),
+        Flush::Works,
+    );
+
+    as_sandboxed_opener(|tid| {
+        fixture
+            .gate
+            .worker()
+            .expect("worker")
+            .decide(open_event(&file, tid));
+    });
+
+    assert_eq!(fixture.log.effects(), [ALLOWED, MARKED_FOR_OPEN]);
+    assert_eq!(fixture.gate.counts().policyd_calls, 0);
+}
+
+#[test]
+fn read_grant_does_not_cover_an_open_of_a_file_the_sandbox_may_write() {
+    let scratch = Scratch::new("writable");
+    let file = scratch.file("data");
+    fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .expect("make the file world-writable");
+    let fixture = gate_with_read_only_devices(
+        vec![FilesystemRule::new(&scratch.dir, FileAccess::Read, "test")],
+        scratch.absent_socket(),
+        Flush::Works,
+        HashSet::new(),
+    );
+
+    as_sandboxed_opener(|tid| {
+        fixture
+            .gate
+            .worker()
+            .expect("worker")
+            .decide(open_event(&file, tid));
+    });
+
+    assert_eq!(fixture.log.effects(), [DENIED]);
+    assert_eq!(fixture.gate.counts().policyd_calls, 1);
 }

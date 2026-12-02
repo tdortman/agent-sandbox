@@ -1,7 +1,8 @@
 //! Permission decisions for fanotify open events.
 //!
-//! A [`PermissionGate`] carries one permission event to its answer: process
-//! identity first, then the local policy replica, then policyd. It owns the
+//! A [`PermissionGate`] carries one permission event to its answer: the
+//! monitor's own opens first, then the local policy replica, then the opener's
+//! cgroup, then policyd. It owns the
 //! ignore marks derived from static allows and revokes them when the policy
 //! changes. Kernel effects go through [`Kernel`].
 
@@ -21,10 +22,10 @@ use std::{
 
 use agent_sandbox_core::{
     FileAccess, FilesystemReplica, InodeIdentity, LocalFilesystem, PersistentRpcClient, PolicydRpc,
-    REFRESH_INTERVAL, RequestContext, StaticPolicyAllow, normalize_directory_traverse_access,
+    REFRESH_INTERVAL, RequestContext, StaticPolicyAllow,
 };
 use agent_sandbox_sysutil::{FAN_OPEN_EXEC_PERM, FAN_OPEN_PERM};
-use nix::sys::stat::{SFlag, fstat};
+use nix::sys::stat::{FileStat, SFlag, fstat};
 
 use self::blocked_open::{EventPath, mask_to_access, resolve_blocked_open_path};
 pub use self::host_proc::{CgroupPath, HostProc};
@@ -162,6 +163,28 @@ pub struct GateSetup<K> {
 pub struct PermissionGate<K> {
     setup: GateSetup<K>,
     stats: Stats,
+    /// Ids of openers proven to belong to the sandbox cgroup, shared by every
+    /// worker. Only membership is kept, never an answer: a member's event is
+    /// then decided by the policy replica and policyd, so a reused id that
+    /// now names another process gets no grant from this set, and policy
+    /// revocation (the replica and policyd) is the only path that matters.
+    sandbox_pids: Mutex<HashSet<i32>>,
+}
+
+/// Where the opener of an event stands relative to the sandbox cgroup.
+enum Opener {
+    Member,
+    Outsider,
+    Unreadable,
+}
+
+/// An open the local policy allows, with what its answer and mark need.
+struct StaticOpen<'a> {
+    policy: &'a LocalFilesystem,
+    path: &'a EventPath,
+    event_fd: &'a OwnedFd,
+    mask: u64,
+    stat: Option<&'a FileStat>,
 }
 
 /// No event is answered from the policy, and no mark installed, until this
@@ -180,6 +203,7 @@ impl<K: Kernel> PermissionGate<K> {
         Self {
             setup,
             stats: Stats::default(),
+            sandbox_pids: Mutex::new(HashSet::new()),
         }
     }
 
@@ -202,8 +226,7 @@ impl<K: Kernel> PermissionGate<K> {
         }
     }
 
-    /// A worker with its own policyd connection, async runtime and sandbox
-    /// membership cache.
+    /// A worker with its own policyd connection and async runtime.
     ///
     /// # Errors
     /// Returns the error from creating the worker's async runtime.
@@ -214,7 +237,6 @@ impl<K: Kernel> PermissionGate<K> {
                 .enable_all()
                 .build()?,
             rpc: MonitorClient::new(self.setup.socket_path.clone()),
-            sandbox_pids: HashSet::new(),
         })
     }
 
@@ -252,49 +274,105 @@ impl<K: Kernel> PermissionGate<K> {
         RespondedEvent
     }
 
-    /// Allow an open that `policy` covers, then mark its inode. `policy`
-    /// borrows the read guard, so the generation cannot be replaced, and its
+    fn answer_locally(&self, event_fd: &OwnedFd, answer: Answer) -> RespondedEvent {
+        self.stats.local_answers.fetch_add(1, Ordering::Relaxed);
+        self.finish_event(event_fd, answer)
+    }
+
+    /// Classify the opener of an event by its cgroup. Costs procfs reads
+    /// until the opener is known to be a member.
+    fn opener(&self, pid: i32) -> Opener {
+        let setup = &self.setup;
+        let is_member = self
+            .sandbox_pids
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&pid);
+        if is_member {
+            return Opener::Member;
+        }
+
+        let process_pid = setup.host_proc.thread_group_id(pid).unwrap_or(pid);
+        match setup.sandbox_cgroup.contains(&setup.host_proc, process_pid) {
+            Some(true) => {
+                self.sandbox_pids
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(pid);
+                Opener::Member
+            }
+            Some(false) => Opener::Outsider,
+            None => Opener::Unreadable,
+        }
+    }
+
+    /// Whether the sandbox can never open the file for writing: a regular
+    /// file on a read-only superblock, or one owned by root without group or
+    /// other write bits (the unprivileged sandbox user cannot chmod it, and
+    /// the group bits cap any ACL). The kernel rejects a write open of such a
+    /// file before it raises the permission event.
+    fn unwritable_by_sandbox(&self, stat: &FileStat) -> bool {
+        let regular = stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFREG.bits();
+        let read_only_device = self
+            .setup
+            .ignore_marks
+            .as_ref()
+            .is_some_and(|ignore| ignore.readonly_devices.contains(&stat.st_dev));
+
+        regular && (read_only_device || (stat.st_uid == 0 && stat.st_mode & 0o022 == 0))
+    }
+
+    /// Allow an open that `open.policy` covers, and mark its inode. `open`
+    /// borrows the read guard's generation, so it cannot be replaced, and its
     /// marks flushed, between the rule lookup and the mark.
+    ///
+    /// `granted` is the access the caller already proved allowed. An exec is
+    /// marked before it is answered: the opener's paired open event would
+    /// otherwise race the mark and raise a second round. Every other open is
+    /// answered first so the opener resumes sooner.
     fn allow_statically(
         &self,
-        policy: &LocalFilesystem,
-        path: &EventPath,
-        event_fd: &OwnedFd,
+        open: &StaticOpen<'_>,
+        granted: Option<FileAccess>,
     ) -> RespondedEvent {
-        let responded = self.finish_event(event_fd, Answer::Allow);
-        self.maybe_mark_static_allow(policy.allow(), path, event_fd);
+        let exec = open.mask & FAN_OPEN_EXEC_PERM != 0;
+        if exec {
+            self.maybe_mark_static_allow(open, granted);
+        }
+        let responded = self.finish_event(open.event_fd, Answer::Allow);
+        if !exec {
+            self.maybe_mark_static_allow(open, granted);
+        }
         self.stats.local_answers.fetch_add(1, Ordering::Relaxed);
         responded
     }
 
-    /// Mark regular files the sandbox can never write: files on read-only
-    /// superblocks, and root-owned files without group or other write bits
-    /// (the unprivileged sandbox user cannot chmod them, and the group bits
-    /// cap any ACL). Every hard link shares the content this open proved
-    /// readable, and callers never mark a denied inode; a policy change
-    /// flushes the marks.
-    fn maybe_mark_static_allow(
-        &self,
-        static_allow: &StaticPolicyAllow,
-        path: &EventPath,
-        event_fd: &OwnedFd,
-    ) {
+    /// Mark regular files the sandbox can never write (see
+    /// [`Self::unwritable_by_sandbox`]). Every hard link shares the content
+    /// this open proved readable, and callers never mark a denied inode; a
+    /// policy change that can take a grant away flushes the marks. A path
+    /// that is already marked is marked again: the kernel may have evicted
+    /// the mark, and marking is idempotent.
+    fn maybe_mark_static_allow(&self, open: &StaticOpen<'_>, granted: Option<FileAccess>) {
         let Some(ignore) = &self.setup.ignore_marks else {
             return;
         };
-        let Ok(stat) = fstat(event_fd) else {
+        let Some(stat) = open.stat else {
             return;
         };
-        let sandbox_read_only = ignore.readonly_devices.contains(&stat.st_dev)
-            || (stat.st_uid == 0 && stat.st_mode & 0o022 == 0);
-        if !SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFREG) || !sandbox_read_only {
+        if !self.unwritable_by_sandbox(stat) {
             return;
         }
+        let static_allow = open.policy.allow();
+        let fs_path = Path::new(&open.path.path);
+        let allowed = |access| {
+            granted == Some(access) || static_allow.allows(fs_path, access, open.path.resolution)
+        };
         let mut ignored = 0;
-        if static_allow.allows(Path::new(&path.path), FileAccess::Read, path.resolution) {
+        if allowed(FileAccess::Read) {
             ignored |= FAN_OPEN_PERM;
         }
-        if static_allow.allows(Path::new(&path.path), FileAccess::Execute, path.resolution) {
+        if allowed(FileAccess::Execute) {
             ignored |= FAN_OPEN_EXEC_PERM;
         }
         if ignored == 0 {
@@ -305,11 +383,8 @@ impl<K: Kernel> PermissionGate<K> {
             .marked
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let fs_path = Path::new(&path.path);
-        if marked.contains(fs_path) {
-            return;
-        }
-        if marked.len() >= IGNORE_MARK_CAP {
+        let known = marked.contains(fs_path);
+        if !known && marked.len() >= IGNORE_MARK_CAP {
             if !ignore.cap_warned.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     cap = IGNORE_MARK_CAP,
@@ -320,15 +395,17 @@ impl<K: Kernel> PermissionGate<K> {
         }
 
         // The event pins the inode even if its pathname changes.
-        match self.setup.kernel.mark_ignore(event_fd, ignored) {
+        match self.setup.kernel.mark_ignore(open.event_fd, ignored) {
             Ok(()) => {
-                marked.insert(fs_path.to_path_buf());
+                if !known {
+                    marked.insert(fs_path.to_path_buf());
+                }
                 drop(marked);
                 self.stats.marks_added.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
                 drop(marked);
-                tracing::debug!(path = %path.path, %error, "ignore mark failed; events for this path keep flowing");
+                tracing::debug!(path = %open.path.path, %error, "ignore mark failed; events for this path keep flowing");
             }
         }
     }
@@ -383,7 +460,6 @@ pub struct Worker<'gate, K> {
     gate: &'gate PermissionGate<K>,
     runtime: tokio::runtime::Runtime,
     rpc: MonitorClient,
-    sandbox_pids: HashSet<i32>,
 }
 
 impl<K: Kernel> Worker<'_, K> {
@@ -406,52 +482,74 @@ impl<K: Kernel> Worker<'_, K> {
 
         gate.stats.events.fetch_add(1, Ordering::Relaxed);
 
-        // The fast path answers from process identity (self pid, non-sandbox
-        // cgroup), not from static policy, so no ignore mark applies here.
-        match classify_fast_path(
-            pid,
-            setup.self_pid,
-            &setup.sandbox_cgroup,
-            &setup.host_proc,
-            &mut self.sandbox_pids,
-        ) {
-            FastPathDecision::Allow => {
-                gate.stats.local_answers.fetch_add(1, Ordering::Relaxed);
-                return gate.finish_event(&event_fd, Answer::Allow);
-            }
-            FastPathDecision::Deny => {
-                gate.stats.local_answers.fetch_add(1, Ordering::Relaxed);
-                return gate.finish_event(&event_fd, Answer::Deny);
-            }
-            FastPathDecision::NeedsPolicy => {}
+        // The monitor's own opens are answered from process identity, so no
+        // ignore mark applies here.
+        if pid == setup.self_pid {
+            return gate.answer_locally(&event_fd, Answer::Allow);
         }
 
         let Some(path) = resolve_blocked_open_path(&setup.host_proc, pid, &event_fd) else {
-            tracing::warn!(pid, "path resolution failed, denying (fail-closed)");
-            gate.stats.local_answers.fetch_add(1, Ordering::Relaxed);
-            return gate.finish_event(&event_fd, Answer::Deny);
+            let answer = match gate.opener(pid) {
+                Opener::Outsider => Answer::Allow,
+                Opener::Unreadable => Answer::Deny,
+                Opener::Member => {
+                    tracing::warn!(pid, "path resolution failed, denying (fail-closed)");
+                    Answer::Deny
+                }
+            };
+            return gate.answer_locally(&event_fd, answer);
         };
 
         let access = {
             let policy = setup.policy.read();
-            let inode_check = needs_inode_check(&event_fd, &policy);
-            if !inode_check && !open_needs_access_lookup(mask, &path, policy.allow()) {
-                return gate.allow_statically(&policy, &path, &event_fd);
+            let stat = fstat(&event_fd).ok();
+            let inode_check = stat
+                .as_ref()
+                .is_none_or(|stat| needs_inode_check(stat, &policy));
+            let open = StaticOpen {
+                policy: &policy,
+                path: &path,
+                event_fd: &event_fd,
+                mask,
+                stat: stat.as_ref(),
+            };
+            let static_allow = policy.allow();
+            let fs_path = Path::new(&path.path);
+            if !inode_check {
+                if !open_needs_access_lookup(mask, &path, static_allow) {
+                    return gate.allow_statically(&open, None);
+                }
+                // The open cannot be a write, so a read grant covers it
+                // without recovering the access mode from the tracee. An
+                // exec open is left to its own access.
+                if mask & FAN_OPEN_EXEC_PERM == 0
+                    && stat
+                        .as_ref()
+                        .is_some_and(|stat| gate.unwritable_by_sandbox(stat))
+                    && static_allow.allows(fs_path, FileAccess::Read, path.resolution)
+                {
+                    return gate.allow_statically(&open, Some(FileAccess::Read));
+                }
             }
-            let access = normalize_directory_traverse_access(
-                Path::new(&path.path),
-                mask_to_access(&setup.host_proc, mask, &event_fd, pid),
-            );
-            if !inode_check
-                && policy
-                    .allow()
-                    .allows(Path::new(&path.path), access, path.resolution)
-            {
-                return gate.allow_statically(&policy, &path, &event_fd);
+            let mut access = mask_to_access(&setup.host_proc, mask, pid);
+            let directory = stat
+                .as_ref()
+                .is_some_and(|stat| stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFDIR.bits());
+            if access == FileAccess::Execute && directory {
+                access = FileAccess::Read;
+            }
+            if !inode_check && static_allow.allows(fs_path, access, path.resolution) {
+                return gate.allow_statically(&open, Some(access));
             }
             drop(policy);
             access
         };
+
+        match gate.opener(pid) {
+            Opener::Outsider => return gate.answer_locally(&event_fd, Answer::Allow),
+            Opener::Unreadable => return gate.answer_locally(&event_fd, Answer::Deny),
+            Opener::Member => {}
+        }
 
         gate.stats.policyd_calls.fetch_add(1, Ordering::Relaxed);
 
@@ -500,70 +598,18 @@ fn open_needs_access_lookup(mask: u64, path: &EventPath, static_allow: &StaticPo
 /// a denied inode, or when a link may postdate the denied inode set: `link`
 /// updates the inode's ctime. Directory link counts describe subdirectories,
 /// not file hard links.
-fn needs_inode_check(event_fd: &OwnedFd, policy: &LocalFilesystem) -> bool {
-    fstat(event_fd).map_or(true, |stat| {
-        let changed_nanos =
-            i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec);
-        SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFREG)
-            && stat.st_nlink != 1
-            && policy.hard_link_needs_policyd(
-                &InodeIdentity {
-                    inode: stat.st_ino,
-                    device: stat.st_dev,
-                },
-                changed_nanos,
-            )
-    })
-}
+fn needs_inode_check(stat: &FileStat, policy: &LocalFilesystem) -> bool {
+    let changed_nanos = i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec);
 
-/// Fast-path allow checks that do not need a policyd RPC.
-/// Returns `true` when the event was already handled.
-///
-/// `pid_cgroup_cache` remembers pids already proven to belong to the sandbox
-/// cgroup. Every fanotify event otherwise costs two procfs reads (status for
-/// the thread-group id, cgroup for membership). Both are immutable for the
-/// lifetime of a process, and only sandbox-namespace processes can generate
-/// events on the marked mounts, so only membership is cached: a reused pid
-/// can only ever belong to another sandbox process, and a hypothetical host
-/// process hitting a stale entry is still policy-mediated rather than
-/// auto-allowed.
-enum FastPathDecision {
-    Allow,
-    Deny,
-    NeedsPolicy,
-}
-
-fn classify_fast_path(
-    pid: i32,
-    self_pid: i32,
-    sandbox_cgroup: &CgroupPath,
-    host_proc: &HostProc,
-    pid_cgroup_cache: &mut HashSet<i32>,
-) -> FastPathDecision {
-    if pid == self_pid {
-        return FastPathDecision::Allow;
-    }
-
-    if pid_cgroup_cache.insert(pid) {
-        // First observation of this pid: classify its cgroup membership.
-        let process_pid = host_proc.thread_group_id(pid).unwrap_or(pid);
-
-        match sandbox_cgroup.contains(host_proc, process_pid) {
-            Some(true) => {}
-
-            Some(false) => {
-                pid_cgroup_cache.remove(&pid);
-                return FastPathDecision::Allow;
-            }
-
-            None => {
-                pid_cgroup_cache.remove(&pid);
-                return FastPathDecision::Deny;
-            }
-        }
-    }
-
-    FastPathDecision::NeedsPolicy
+    SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFREG)
+        && stat.st_nlink != 1
+        && policy.hard_link_needs_policyd(
+            &InodeIdentity {
+                inode: stat.st_ino,
+                device: stat.st_dev,
+            },
+            changed_nanos,
+        )
 }
 
 #[cfg(test)]

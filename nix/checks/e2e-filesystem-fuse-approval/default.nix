@@ -10,6 +10,7 @@ let
     commonExtraPkgs
     mkBash
     module
+    observerScript
     ;
   e2e = import ../e2e/common.nix {
     inherit inputs lib pkgs;
@@ -67,6 +68,9 @@ pkgs.testers.runNixOSTest (_: {
       };
 
       boot.kernelModules = [ "fuse" ];
+      # The session scenario counts the checks that reach policyd from the
+      # monitor's debug line for each of them.
+      systemd.services.agent-sandbox-policy.environment.RUST_LOG = "info,agent_sandbox_fsmon=debug";
     };
 
   testScript = ''
@@ -117,5 +121,89 @@ pkgs.testers.runNixOSTest (_: {
     if fuse.execute("systemctl is-failed --quiet fuse-prompt.service")[0] == 0:
         print(fuse.succeed("journalctl -u fuse-prompt.service --no-pager"))
         raise Exception("the FUSE mount failed after its approval")
+
+    # A path approved at session scope in one sandbox is answered from the
+    # monitor's own copy of the policy afterwards, and a second sandbox on the
+    # same project is still asked. Each check that reaches policyd from the
+    # monitor logs one debug line with its path, which the scenario counts.
+    marker = "/var/lib/agent-sandbox-test/dynamic-unlisted"
+    project = "/home/user/fs-session"
+    fuse.succeed(f"install -d -m 0755 -o sandbox -g users {project}")
+
+    def command(*args):
+        return shlex.join(str(arg) for arg in args)
+
+    def start_observer(session):
+        out = f"/tmp/ui-{session}.log"
+        fuse.succeed(command("sh", "-c",
+            f"nohup runuser -u sandbox -- ${pkgs.python3}/bin/python3 ${observerScript} {session} {out} "
+            f"</dev/null >/tmp/ui-{session}.err 2>&1 &"))
+        fuse.wait_until_succeeds(f"grep -q '^registered ' {out}", timeout=30)
+        return fuse.succeed(f"sed -n 's/^registered //p' {out}").strip()
+
+    def start_sandbox(name, session, script):
+        # The sandbox reads its steps from a pipe the scenario keeps open, so
+        # it takes no path of its own and stays up between steps.
+        fifo, out = f"/tmp/{name}.in", f"/tmp/{name}.out"
+        launch = command(
+            "runuser", "-u", "sandbox", "--",
+            "env", f"AGENT_SANDBOX_SESSION_ID={session}", "sandbox-fuse-bash", "-c", script,
+        )
+        fuse.succeed(f"mkfifo -m 0666 {fifo}")
+        fuse.succeed(command(
+            "systemd-run", f"--unit={name}", "--service-type=exec", f"--working-directory={project}",
+            "--setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin",
+            "sh", "-c", f"exec {launch} <{fifo} >{out} 2>/tmp/{name}.err",
+        ))
+        fuse.succeed(f"sh -c 'exec 3>{fifo}; sleep 300' >/dev/null 2>&1 &")
+        return fifo, out
+
+    def step(fifo):
+        fuse.succeed(f"printf 'step\\n' > {fifo}")
+
+    def prompt_for(path):
+        for _ in range(120):
+            for line in fuse.succeed(f"{approve} pending").splitlines():
+                fields = line.split("\t")
+                if len(fields) < 5 or fields[1] != "filesystem":
+                    continue
+                if fields[4] == path:
+                    return fields[0]
+                fuse.succeed(f"{approve} approve {fields[0]} once")
+            time.sleep(0.5)
+        raise Exception(f"no filesystem prompt for {path}")
+
+    def policyd_checks(path):
+        line = f"journalctl -u agent-sandbox-policy.service --no-pager | grep -c 'filesystem check path={path} ' || true"
+        return int(fuse.succeed(line).strip())
+
+    reopen = f": < {marker}"
+    ui_a = start_observer("vm-fs-session-a")
+    fifo_a, out_a = start_sandbox(
+        "fs-session-a", "vm-fs-session-a",
+        f"{reopen}; echo asked; read -r _; "
+        f"i=0; while [ $i -lt 200 ]; do {reopen} || exit 1; i=$((i+1)); done; echo reopened; read -r _",
+    )
+    fuse.succeed(f"{approve} approve {prompt_for(marker)} session --session-id {ui_a}")
+    fuse.wait_until_succeeds(f"grep -q '^asked' {out_a}", timeout=30)
+
+    # The monitor refetches its policy every second. Counting starts once it
+    # has the approval, with the one check that prompted already in.
+    time.sleep(3)
+    asked = policyd_checks(marker)
+    assert asked >= 1, "the monitor's check lines are not in the journal"
+    step(fifo_a)
+    fuse.wait_until_succeeds(f"grep -q '^reopened' {out_a}", timeout=60)
+    reopened = policyd_checks(marker)
+    assert reopened == asked, f"200 reopens made {reopened - asked} checks reach policyd"
+
+    # A second sandbox on the same project holds no approval of the first.
+    fifo_b, out_b = start_sandbox("fs-session-b", "vm-fs-session-b", f"{reopen}; echo asked; read -r _")
+    fuse.succeed(f"{approve} approve {prompt_for(marker)} once")
+    fuse.wait_until_succeeds(f"grep -q '^asked' {out_b}", timeout=30)
+    assert policyd_checks(marker) > reopened, "the second sandbox was not asked"
+
+    for fifo in (fifo_a, fifo_b):
+        step(fifo)
   '';
 })
