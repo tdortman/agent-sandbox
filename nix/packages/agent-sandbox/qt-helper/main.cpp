@@ -22,6 +22,7 @@
 #include <QLineEdit>
 #include <QPalette>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QTextDocument>
 #include <QTextEdit>
 #include <QTextOption>
@@ -31,6 +32,8 @@
 #include <vector>
 
 static constexpr qint64 MAX_REVIEW_REQUEST_BYTES = 64 * 1024;
+// A rule with more rows than this scrolls instead of growing the dialog.
+static constexpr int MAX_VISIBLE_RULE_ROWS = 12;
 
 static void usage(FILE* fp, const char* argv0) {
     fprintf(
@@ -322,7 +325,20 @@ static int runReview() {
         fieldOrder.append(control);
         targetLayout->addRow(label + ":", control);
     }
-    layout->addWidget(targets);
+    auto* targetScroll = new QScrollArea(&dialog);
+    targetScroll->setFrameShape(QFrame::NoFrame);
+    targetScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    targetScroll->setWidgetResizable(true);
+    targetScroll->setWidget(targets);
+    // The area's own size hint stops at 24 text lines whatever it holds, so
+    // its minimum height is what keeps a rule that fits from scrolling.
+    const int ruleHeight = targets->sizeHint().height();
+    const int ruleRows = targetLayout->rowCount();
+    targetScroll->setMinimumHeight(
+        ruleRows > MAX_VISIBLE_RULE_ROWS ? ruleHeight * MAX_VISIBLE_RULE_ROWS / ruleRows
+                                         : ruleHeight
+    );
+    layout->addWidget(targetScroll);
     auto* errorLabel = new QLabel(&dialog);
     errorLabel->setWordWrap(true);
     errorLabel->setStyleSheet("QLabel { color: red; }");
