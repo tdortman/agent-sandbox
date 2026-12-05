@@ -1188,6 +1188,12 @@ pub struct DbusTarget {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     /// As a rule pattern: match any fd metadata, ignoring `fd_metadata`.
     pub any_fd_metadata: bool,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Arguments of the message that name what it acts on, such as a bus
+    /// name or a property; never payload. As a rule pattern: one glob per
+    /// argument, or none to match any arguments.
+    pub arguments: Vec<String>,
 }
 
 impl DbusTarget {
@@ -1212,6 +1218,7 @@ impl DbusTarget {
             signature: signature.into(),
             fd_metadata,
             any_fd_metadata: false,
+            arguments: Vec::new(),
         }
     }
 }
@@ -1241,7 +1248,8 @@ impl DbusRule {
     ///
     /// The bus and message kind must match exactly; fd metadata must match
     /// exactly unless the rule sets `any_fd_metadata`. The other string fields
-    /// match as globset patterns.
+    /// match as globset patterns. A rule that names arguments matches them
+    /// one to one; a rule that names none matches any.
     #[must_use]
     pub fn matches(&self, target: &DbusTarget) -> bool {
         if self.target.bus != target.bus
@@ -1258,6 +1266,14 @@ impl DbusRule {
             // D-Bus signatures use braces that globset treats as alternation syntax.
             && (self.target.signature == target.signature
                 || glob_matches(&self.target.signature, &target.signature))
+            && (self.target.arguments.is_empty()
+                || (self.target.arguments.len() == target.arguments.len()
+                    && self
+                        .target
+                        .arguments
+                        .iter()
+                        .zip(&target.arguments)
+                        .all(|(pattern, argument)| glob_matches(pattern, argument))))
     }
 }
 
@@ -1490,6 +1506,27 @@ mod dbus_tests {
         assert!(class.matches(&target("Read")));
         assert!(class.matches(&target("Wead")));
         assert!(!class.matches(&target("Xead")));
+    }
+
+    #[test]
+    fn dbus_rule_arguments_match_one_to_one_or_any() {
+        let call = |arguments: &[&str]| DbusTarget {
+            arguments: arguments.iter().map(ToString::to_string).collect(),
+            ..target("Get")
+        };
+
+        let any = DbusRule::new(call(&[]), "");
+        assert!(any.matches(&call(&[])));
+        assert!(any.matches(&call(&["org.example.Interface", "Volume"])));
+
+        let narrowed = DbusRule::new(call(&["org.example.*", "Volume"]), "");
+        assert!(narrowed.matches(&call(&["org.example.Interface", "Volume"])));
+        assert!(!narrowed.matches(&call(&["org.example.Interface", "Password"])));
+        assert!(!narrowed.matches(&call(&["org.other.Interface", "Volume"])));
+
+        // A call whose arguments went unread is not the call the rule names.
+        assert!(!narrowed.matches(&call(&[])));
+        assert!(!narrowed.matches(&call(&["org.example.Interface"])));
     }
 
     #[test]

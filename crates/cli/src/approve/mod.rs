@@ -474,7 +474,7 @@ async fn handle_pending(
             } => {
                 let package = package.unwrap_or_default();
                 println!(
-                    "{id}\tdbus\t{package}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{id}\tdbus\t{package}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     bus_name(target.bus),
                     target.destination,
                     target.object_path,
@@ -484,6 +484,7 @@ async fn handle_pending(
                     signature_display(&target.signature),
                     target.fd_metadata.len(),
                     dbus_fd_display(&target),
+                    target.arguments.join(" "),
                 );
             }
 

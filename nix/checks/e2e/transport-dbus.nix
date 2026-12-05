@@ -712,7 +712,22 @@ rec {
                   [
                     "session"
                     "system"
-                  ];
+                  ]
+                ++ [
+                  {
+                    comment = "VM argument allow";
+
+                    target = {
+                      arguments = [ "org.freedesktop.DBus" ];
+                      destination = "org.freedesktop.DBus";
+                      interface = "org.freedesktop.DBus";
+                      member = "NameHasOwner";
+                      messageKind = "method_call";
+                      objectPath = "/org/freedesktop/DBus";
+                      signature = "s";
+                    };
+                  }
+                ];
 
               declarativeDeny =
                 map
@@ -950,6 +965,24 @@ rec {
         "dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.Introspectable.Introspect | grep -q org.freedesktop.DBus",
         wrapper=session_wrapper,
     )
+
+    # A rule that names arguments allows the call with those arguments alone.
+    name_has_owner = (
+        "dbus-send --session --print-reply --dest=org.freedesktop.DBus "
+        "/org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:"
+    )
+    sandbox_shell(
+        dbus,
+        "sandbox-dbus-bash",
+        f"{name_has_owner}org.freedesktop.DBus | grep -q 'boolean true'",
+        wrapper=session_wrapper,
+    )
+    sandbox_shell(
+        dbus,
+        "sandbox-dbus-bash",
+        f"{name_has_owner}org.freedesktop.systemd1 2>&1 | grep -q org.freedesktop.DBus.Error.AccessDenied",
+        wrapper=session_wrapper,
+    )
     sandbox_shell(
         dbus,
         "sandbox-dbus-bash",
@@ -1050,10 +1083,10 @@ rec {
             ).strip()
         )
 
-    def repeated_call(tag, member, pause, scope):
+    def repeated_call(tag, member, pause, scope, args="", shown=""):
         call = (
             "dbus-send --session --print-reply --dest=org.freedesktop.DBus "
-            f"/org/freedesktop/DBus org.freedesktop.DBus.{member} >/dev/null"
+            f"/org/freedesktop/DBus org.freedesktop.DBus.{member} {args} >/dev/null"
         )
         script = (
             f": marker-{tag}; {call} && echo first-done && sleep {pause} && {call} && echo second-done; "
@@ -1068,7 +1101,10 @@ rec {
         )
         remembered.succeed(command("sh", "-c", detached))
         try:
-            remembered.wait_until_succeeds(f"{pending_cmd} | grep -F -q {member}", timeout=60)
+            # The pending line names the arguments the call acts on.
+            remembered.wait_until_succeeds(
+                f"{pending_cmd} | grep -F {member} | grep -F -q -e {shlex.quote(shown)}", timeout=60
+            )
         except Exception:
             print(remembered.execute(f"{pending_cmd}; echo ---; cat {out}; echo ---; ps aux | grep -E 'dbus-send|marker'")[1])
             raise
@@ -1096,7 +1132,14 @@ rec {
 
     # Approved once: the repeat inside the verdict cache's two-second window
     # is answered from the cache.
-    repeated_call("cache-once", "ListNames", "0.5", "once")
+    repeated_call(
+        "cache-once",
+        "NameHasOwner",
+        "0.5",
+        "once",
+        args="string:org.example.Shown",
+        shown="org.example.Shown",
+    )
 
     # Approved at project_package scope: the repeat, after the cache window,
     # is answered by the remembered rule.

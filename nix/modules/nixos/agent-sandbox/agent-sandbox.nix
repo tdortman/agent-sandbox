@@ -78,6 +78,12 @@ let
         description = "Match any file-descriptor metadata, ignoring `fdMetadata`.";
       };
 
+      arguments = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Globs for the arguments that name what the call acts on, one per argument. Empty matches any arguments.";
+      };
+
       bus = lib.mkOption {
         type = lib.types.enum [
           "session"

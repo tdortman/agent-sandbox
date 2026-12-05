@@ -99,6 +99,7 @@ let
     {
       target = {
         inherit (rule.target)
+          arguments
           bus
           destination
           interface

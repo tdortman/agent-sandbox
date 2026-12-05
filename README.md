@@ -300,6 +300,8 @@ Set `agent-sandbox.policy.dbus.enable = true` to expose filtered D-Bus sockets. 
 
 Destination, object path, interface, member, and signature accept glob patterns, so `"signature": "*"` matches any signature. File-descriptor metadata matches exactly unless a rule sets `"any_fd_metadata": true`. In an approval prompt, enter `*` in the signature or FD metadata field to match any value.
 
+For a few well-known methods the relay also reads the arguments that name what the call acts on. These are the bus name passed to `StartServiceByName`, `GetNameOwner`, and the other name queries of `org.freedesktop.DBus`, and the interface and property passed to `Get`, `Set`, and `GetAll` of `org.freedesktop.DBus.Properties`. A rule matches them with `"arguments": ["org.example.Interface", "*"]`, one glob per argument, and a rule without `arguments` matches any. An approval prompt gives each argument a field of its own. Enter `*` in a field to allow any value for that argument. No other argument leaves the relay, so a prompt or a rule never holds payload.
+
 Inside the sandbox, `xdg-open` and `$BROWSER` open URLs in the host browser through the desktop portal, so allow `org.freedesktop.portal.OpenURI.OpenURI` in session policy. When a URL carries an OAuth `redirect_uri` on host loopback, `policyd` forwards that port into the sandbox for up to five minutes so the login callback reaches the agent.
 
 In Home Manager, import `inputs.agent-sandbox.homeModules.agent-sandbox` and set `agent-sandbox.tern-oauth.enable = true`. Without Home Manager, run `tern plugin install ./integrations/tern-oauth`. For Luau completions in Zed, run `tern plugin types integrations/tern-oauth`.

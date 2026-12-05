@@ -30,11 +30,19 @@ use zbus::{
     Connection, Fd, Guid, MatchRule, MessageStream, OwnedVariant,
     connection::Builder,
     message::{Builder as MessageBuilder, Message, Type},
+    wire::{Structure, Variant},
 };
 
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_IFACE: &str = "org.freedesktop.DBus";
 const HELLO: &str = "Hello";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+/// Longest name the bus accepts, in bytes.
+const NAME_BYTES: usize = 255;
+// shortcut: a larger body carries no arguments, so a `Properties.Set` of a
+// larger value matches no rule that names arguments; decode the leading
+// strings alone if that bites.
+const ARGUMENT_BODY_BYTES: usize = 4096;
 // Longest silence tolerated from policyd for one RPC; policyd heartbeats
 // while an approval pends. Still exceeds the default approval wait (up to
 // 60 s for a UI to register plus 300 s) for a policyd that predates them.
@@ -90,7 +98,7 @@ impl RelayConfig {
     }
 }
 
-/// Extract the structured policy target from a message header.
+/// Extract the structured policy target from a message.
 #[must_use]
 pub fn target_from_message(message: &Message, bus: DbusBus) -> DbusTarget {
     let header = message.header();
@@ -119,6 +127,12 @@ pub fn target_from_message(message: &Message, bus: DbusBus) -> DbusTarget {
         })
         .collect();
 
+    let arguments = if kind == DbusMessageKind::MethodCall {
+        naming_arguments(message, naming_argument_count(&interface, &member))
+    } else {
+        Vec::new()
+    };
+
     DbusTarget {
         bus,
         destination,
@@ -129,7 +143,68 @@ pub fn target_from_message(message: &Message, bus: DbusBus) -> DbusTarget {
         signature,
         fd_metadata,
         any_fd_metadata: false,
+        arguments,
     }
+}
+
+/// How many leading string arguments of a method name what the call acts
+/// on: a bus name, or an interface and a property. Every other argument may
+/// be payload and stays in the relay.
+fn naming_argument_count(interface: &str, member: &str) -> usize {
+    match (interface, member) {
+        (
+            DBUS_IFACE,
+            "StartServiceByName"
+            | "GetNameOwner"
+            | "NameHasOwner"
+            | "ListQueuedOwners"
+            | "GetConnectionUnixUser"
+            | "GetConnectionUnixProcessID"
+            | "GetConnectionCredentials",
+        )
+        | (PROPERTIES_IFACE, "GetAll") => 1,
+        (PROPERTIES_IFACE, "Get" | "Set") => 2,
+        _ => 0,
+    }
+}
+
+/// The first `count` arguments of a message, when each is a D-Bus name.
+///
+/// Anything else yields none: a target never carries text its sender could
+/// shape into a glob or a line of its own in a prompt.
+fn naming_arguments(message: &Message, count: usize) -> Vec<String> {
+    let body = message.body();
+    if count == 0 || body.len() > ARGUMENT_BODY_BYTES {
+        return Vec::new();
+    }
+    let Ok(arguments) = body.deserialize::<Structure<'_>>() else {
+        return Vec::new();
+    };
+
+    let names: Vec<String> = arguments
+        .fields()
+        .iter()
+        .take(count)
+        .map_while(|argument| match argument {
+            Variant::Str(name) if is_name(name.as_str()) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect();
+
+    if names.len() == count {
+        names
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether `text` is made of the characters of bus, interface and member
+/// names.
+fn is_name(text: &str) -> bool {
+    (1..=NAME_BYTES).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':'))
 }
 
 /// Start accepting relay clients until the listener fails.
@@ -794,8 +869,8 @@ mod tests {
     use zbus::{ObjectPath, Type, message::Message, wire::Endian};
 
     use super::{
-        AcceptedClient, DbusBus, OpenUriCall, RelayConfig, is_forbidden_bus_control,
-        oauth_redirect_port, rewrite_message, target_from_message,
+        AcceptedClient, DBUS_IFACE, DbusBus, OpenUriCall, PROPERTIES_IFACE, RelayConfig,
+        is_forbidden_bus_control, oauth_redirect_port, rewrite_message, target_from_message,
     };
 
     fn open_uri(uri: &str) -> Message {
@@ -940,6 +1015,72 @@ mod tests {
         assert_eq!(target.member, "Ping");
         assert_eq!(target.signature, "s");
         assert_eq!(target.bus, DbusBus::System);
+    }
+
+    fn arguments_of<B>(interface: &str, member: &str, body: &B) -> Vec<String>
+    where
+        B: Serialize + zbus::wire::DynamicType,
+    {
+        let message = Message::method_call("/org/example/Object", member)
+            .destination("org.example.Service")
+            .interface(interface)
+            .build(body)
+            .expect("message");
+
+        target_from_message(&message, DbusBus::Session).arguments
+    }
+
+    #[test]
+    fn target_carries_the_names_a_known_method_acts_on() {
+        assert_eq!(
+            arguments_of(
+                DBUS_IFACE,
+                "StartServiceByName",
+                &("org.example.Wanted", 0_u32)
+            ),
+            ["org.example.Wanted"]
+        );
+        assert_eq!(
+            arguments_of(
+                PROPERTIES_IFACE,
+                "Get",
+                &("org.example.Interface", "Volume")
+            ),
+            ["org.example.Interface", "Volume"]
+        );
+    }
+
+    #[test]
+    fn target_leaves_out_arguments_that_may_be_payload() {
+        const NONE: [String; 0] = [];
+
+        let secret = "hunter2";
+        assert_eq!(
+            arguments_of("org.example.Interface", "SetPassword", &(secret,)),
+            NONE
+        );
+
+        // Not names: no glob reaches a rule and no second line a prompt.
+        for name in ["*", "org.example.*", "one\nmember: Harmless", ""] {
+            assert_eq!(
+                arguments_of(DBUS_IFACE, "StartServiceByName", &(name, 0_u32)),
+                NONE
+            );
+        }
+        assert_eq!(
+            arguments_of(PROPERTIES_IFACE, "Get", &("org.example.Interface", "a b")),
+            NONE
+        );
+
+        // A call that is not shaped as the method declares names nothing.
+        assert_eq!(
+            arguments_of(DBUS_IFACE, "StartServiceByName", &(0_u32, "org.example.X")),
+            NONE
+        );
+        assert_eq!(
+            arguments_of(PROPERTIES_IFACE, "Get", &("org.example.Interface",)),
+            NONE
+        );
     }
 
     #[test]
