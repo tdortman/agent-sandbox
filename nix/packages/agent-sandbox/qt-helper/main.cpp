@@ -7,6 +7,7 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
+#include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
@@ -14,20 +15,19 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QJsonParseError>
-#include <QList>
 #include <QJsonObject>
-#include <QFontDatabase>
+#include <QJsonParseError>
 #include <QLabel>
 #include <QLineEdit>
+#include <QList>
 #include <QPalette>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QStringList>
 #include <QTextDocument>
 #include <QTextEdit>
 #include <QTextOption>
 #include <QVBoxLayout>
-#include <QStringList>
 #include <string>
 #include <vector>
 
@@ -94,16 +94,13 @@ static int runReview() {
 
     QDialog dialog;
     const QString summary = request.value("summary").toString();
-    dialog.setWindowTitle(
-        summary.isEmpty() ? "agent-sandbox approval" : summary
-    );
+    dialog.setWindowTitle(summary.isEmpty() ? "agent-sandbox approval" : summary);
     dialog.setMinimumWidth(520);
     auto* layout = new QVBoxLayout(&dialog);
 
     const QJsonValue rawPresentation = request.value("presentation");
     if (!rawPresentation.isUndefined() &&
-        (!rawPresentation.isObject() ||
-         !rawPresentation.toObject().value("heading").isString() ||
+        (!rawPresentation.isObject() || !rawPresentation.toObject().value("heading").isString() ||
          !rawPresentation.toObject().value("subject").isString())) {
         return EXIT_FAILURE;
     }
@@ -354,8 +351,7 @@ static int runReview() {
     // Keep both buttons at one stable width across scope changes, sized to
     // the widest scope label plus comfortable padding, so the text never
     // sits flush against the button edges.
-    int buttonMinWidth =
-        deny->fontMetrics().horizontalAdvance("Deny for this package everywhere");
+    int buttonMinWidth = deny->fontMetrics().horizontalAdvance("Deny for this package everywhere");
     const int allowWidth =
         deny->fontMetrics().horizontalAdvance("Allow for this package everywhere");
     if (allowWidth > buttonMinWidth) {
@@ -406,8 +402,7 @@ static int runReview() {
         char line[4096];
         if (std::fgets(line, int(sizeof(line)), stdin) == nullptr) return -1;
         QJsonParseError parseError;
-        const auto response =
-            QJsonDocument::fromJson(QByteArray(line).trimmed(), &parseError);
+        const auto response = QJsonDocument::fromJson(QByteArray(line).trimmed(), &parseError);
         if (parseError.error != QJsonParseError::NoError || !response.isObject()) return -1;
         const QJsonObject object = response.object();
         if (object.value("valid").toBool()) return 1;
