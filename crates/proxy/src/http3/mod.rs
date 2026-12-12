@@ -151,7 +151,7 @@ impl ConnectionIdRegistry {
 /// [`Http3Config`].
 pub struct Http3State {
     /// The policy session that decides every intercepted request.
-    pub policy: Arc<PolicySession>,
+    pub(crate) policy: crate::policy::HttpPolicy,
 
     /// The certificate issuer serving downstream SNI names.
     pub issuer: CertificateIssuer,
@@ -235,7 +235,7 @@ pub fn prepare(
     let transparent = config.test_destination.is_none();
 
     let mut state = Arc::new(Http3State {
-        policy,
+        policy: crate::policy::HttpPolicy::Local(policy),
         issuer,
         shutdown,
         active_checks,
@@ -398,6 +398,44 @@ pub async fn run(backend: Http3Backend) {
     let _ = tokio::join!(v4_loop, v6_loop);
 }
 
+pub(crate) async fn serve_remote(
+    flow: crate::remote::Flow,
+    issuer: CertificateIssuer,
+) -> Result<(), BoxError> {
+    let ca = std::env::var_os("SSL_CERT_FILE")
+        .ok_or_else(|| boxed("SSH upstream trust store is missing"))?;
+    let downstream = flow.udp(b'd')?;
+    let upstream = upstream::UpstreamPool::over_tunnel(&PathBuf::from(ca), flow.udp(b'j')?)?;
+    let destination = flow.destination;
+    let state = Arc::new(Http3State {
+        policy: crate::policy::HttpPolicy::Remote(flow),
+        issuer,
+        shutdown: Arc::default(),
+        active_checks: crate::tcp_backend::new_active_checks(),
+        connection_limits: ConnectionLimits::new(1, 1),
+        upstream: Arc::new(upstream),
+        destination_port: destination.port(),
+        alt_svc: Arc::new(AltSvcStore::new(Vec::new())),
+        connection_ids: Arc::default(),
+        ech: None,
+    });
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(downstream_tls_config(&state)?),
+        downstream,
+        quinn::default_runtime().ok_or_else(|| boxed("no QUIC runtime"))?,
+    )?;
+    let incoming = tokio::time::timeout(Duration::from_secs(30), endpoint.accept())
+        .await?
+        .ok_or_else(|| boxed("SSH QUIC channel closed"))?;
+    association::serve_incoming(
+        incoming,
+        state,
+        association::DestinationResolver::new(destination.port(), Some(destination), false),
+    )
+    .await
+}
+
 fn bind_endpoint(
     ip: IpAddr,
     port: u16,
@@ -426,7 +464,10 @@ fn downstream_tls_config(state: &Http3State) -> Result<quinn::ServerConfig, BoxE
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SandboxCertResolver {
             issuer: state.issuer.clone(),
-            fallback_name: std::net::Ipv4Addr::LOCALHOST.to_string(),
+            fallback_name: match &state.policy {
+                crate::policy::HttpPolicy::Local(_) => std::net::Ipv4Addr::LOCALHOST.to_string(),
+                crate::policy::HttpPolicy::Remote(flow) => flow.destination.ip().to_string(),
+            },
         }));
 
     // Terminate downstream ECH with the same key material the TCP listener
@@ -447,7 +488,7 @@ fn downstream_tls_config(state: &Http3State) -> Result<quinn::ServerConfig, BoxE
     server_config.transport_config(Arc::new(transport));
 
     // Path migration stays subject to the policy-owned tuple rebind check.
-    server_config.migration(true);
+    server_config.migration(matches!(state.policy, crate::policy::HttpPolicy::Local(_)));
 
     Ok(server_config)
 }

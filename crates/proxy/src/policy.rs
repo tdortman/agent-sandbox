@@ -28,6 +28,37 @@ use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::verdict_cache::VerdictCache;
 
+/// Both HTTP backends use the same request checks. A remote flow has no local
+/// packet claim: its owner is the SSH invocation held by the broker.
+#[derive(Clone)]
+pub(crate) enum HttpPolicy {
+    Local(Arc<PolicySession>),
+    Remote(crate::remote::Flow),
+}
+
+impl HttpPolicy {
+    pub(crate) async fn check(
+        &self,
+        claim: &FlowClaim,
+        request: HttpRequest,
+        checks: &ActiveChecks,
+        shutdown: &Notify,
+    ) -> Result<HttpCheckReply, BoxError> {
+        match self {
+            Self::Local(session) => Ok(session
+                .check_http_cancellable(
+                    claim.attribution_token.clone(),
+                    request,
+                    checks,
+                    claim.owner_cgroup.as_deref(),
+                    shutdown,
+                )
+                .await?),
+            Self::Remote(flow) => flow.check(request).await,
+        }
+    }
+}
+
 /// One claimed intercepted flow and the stable connection identity that owns
 /// the claim. The proxy presents both when it rebinds or releases the
 /// association, so policyd can reject unknown identifiers.

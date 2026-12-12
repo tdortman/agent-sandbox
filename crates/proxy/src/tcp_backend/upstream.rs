@@ -201,10 +201,17 @@ pub struct UpstreamClients {
 
 impl UpstreamClients {
     pub fn new(identities: Arc<UpstreamClientIdentities>) -> Result<Self, BoxError> {
+        Self::with_tunnel(identities, None)
+    }
+
+    pub(super) fn with_tunnel(
+        identities: Arc<UpstreamClientIdentities>,
+        tunnel: Option<crate::remote::Flow>,
+    ) -> Result<Self, BoxError> {
         Ok(Self {
-            automatic: build_upstream_client(identities.clone())?,
-            http1: build_upstream_client(identities.clone())?,
-            http2: build_upstream_client(identities)?,
+            automatic: build_upstream_client(identities.clone(), tunnel.clone())?,
+            http1: build_upstream_client(identities.clone(), tunnel.clone())?,
+            http2: build_upstream_client(identities, tunnel)?,
         })
     }
 
@@ -433,6 +440,7 @@ const UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 fn build_upstream_client(
     identities: Arc<UpstreamClientIdentities>,
+    tunnel: Option<crate::remote::Flow>,
 ) -> Result<BoxService<Request, UpstreamConnection, BoxError>, BoxError> {
     let options = Arc::new(rama_net::socket::SocketOptions {
         tcp_no_delay: Some(true),
@@ -442,7 +450,16 @@ fn build_upstream_client(
         DnsConnectorLayer::new().into_layer(TcpConnector::default().with_connector(options));
     let connector = rama_core::service::service_fn(move |request: ConnectRequest| {
         let connector = connector.clone();
+        let tunnel = tunnel.clone();
         async move {
+            if let Some(tunnel) = tunnel {
+                return Ok(EstablishedClientConnection {
+                    input: request,
+                    conn: QuickAckStream {
+                        stream: tunnel.tcp(b'j').await?,
+                    },
+                });
+            }
             let connection = connector.serve(request).await?;
             Ok::<_, BoxError>(EstablishedClientConnection {
                 input: connection.input,
@@ -661,7 +678,7 @@ pub async fn send_upstream_request(
     let uri = format!("{}://{upstream_authority}{target}", upstream_url.scheme());
     *request.uri_mut() = uri.parse()?;
 
-    let dial = if state.tls {
+    let dial = if state.tls || matches!(state.policy, crate::policy::HttpPolicy::Remote(_)) {
         state.destination
     } else {
         let host = upstream_url

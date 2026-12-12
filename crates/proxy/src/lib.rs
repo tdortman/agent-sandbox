@@ -28,6 +28,7 @@ pub mod freeze;
 pub mod http3;
 pub mod policy;
 pub mod readahead;
+pub mod remote;
 pub mod semantic;
 pub mod tcp_backend;
 pub mod upstream_tls;

@@ -191,7 +191,7 @@ pub(crate) struct FlowState {
     destination: SocketAddr,
     tls: bool,
     active_checks: ActiveChecks,
-    policy: Arc<PolicySession>,
+    policy: crate::policy::HttpPolicy,
     claim: FlowClaim,
     ech: Option<DownstreamEch>,
     alt_svc: Arc<AltSvcStore>,
@@ -492,7 +492,6 @@ fn build_listener_service(
             stream.stream.set_nodelay(true)?;
             let peer: SocketAddr = stream.peer_addr()?.into();
             let destination = destination_resolver(&stream, listen_port)?;
-            let destination_ip = destination.ip();
             let source = peer;
             let flow = flow_key(FlowProtocol::Tcp, source, destination)?;
             let claim = policy.claim(flow).await?;
@@ -541,110 +540,194 @@ fn build_listener_service(
             ))?;
             let stream = PrefixedIo::new(peeked.replay, stream);
 
-            let state = {
+            let serving = serve_http(
+                stream,
                 FlowState {
                     destination,
                     tls: test_tls || matches!(sniff, TcpSniff::Tls),
-                    active_checks: active_checks.clone(),
-                    policy: policy.clone(),
+                    active_checks,
+                    policy: crate::policy::HttpPolicy::Local(policy.clone()),
                     claim: claim.clone(),
-                    ech: ech.clone(),
-                    alt_svc: alt_svc.clone(),
-                    websocket_http11_urls: websocket_http11_urls.clone(),
+                    ech,
+                    alt_svc,
+                    websocket_http11_urls,
                     http10_upstream_origins,
                     h2c_upstream_origins,
                     upstream_clients,
-                }
-            };
-
-            let request_service = service_fn(move |request: Request| {
-                let state = state.clone();
-                let shutdown = shutdown.clone();
-
-                async move {
-                    let tls_server_name = request
-                        .extensions()
-                        .ingress()
-                        .and_then(|ingress| ingress.get_ref::<TlsServerName>())
-                        .map(|name| name.0.clone());
-
-                    if let Some(server_name) = tls_server_name {
-                        request.extensions().insert(TlsServerName(server_name));
-                    }
-
-                    match proxy_request(request, state, shutdown).await {
-                        Ok(response) => Ok(response),
-
-                        Err(error) if error.downcast_ref::<PolicyDenied>().is_some() => {
-                            info!(%error, "proxy request denied by policy");
-                            Ok(policy_denied_response())
-                        }
-
-                        Err(error) => {
-                            error!(%error, "proxy request failed");
-                            let mut response = Response::new(Body::empty());
-                            *response.status_mut() = StatusCode::BAD_GATEWAY;
-                            Ok(response)
-                        }
-                    }
-                }
-            });
-
-            let upgrade_matcher = MatcherServicePair::new(
-                match_fn(is_websocket_upgrade_request),
-                MatcherServicePair::new(
-                    match_fn(is_websocket_upgrade_response),
-                    IoForwardService::new(executor.clone()),
-                ),
+                },
+                executor,
+                shutdown,
+                issuer,
+                tls_config,
             );
-
-            // Requests in progress, tracked per connection, keep the idle
-            // bound from closing the connection under a slow response.
-            let activity = Arc::new(idle::ConnectionActivity::default());
-            let request_service = idle::track_requests(
-                &activity,
-                HttpUpgradeMitmRelay::new(executor.clone(), upgrade_matcher, request_service),
-            );
-
-            let bounded =
-                idle::serve_bounded(&activity, claim.owner_cgroup.as_deref(), |graceful| {
-                    let http = downstream_http_server(graceful).service(request_service);
-                    let fallback_http = HttpPeekRouter::new(http.clone());
-
-                    // Clone the shared listener configuration per connection
-                    // so the certificate resolver can fall back to the
-                    // destination address for clients that send no SNI. The
-                    // clone shares the ticketer and session storage through
-                    // their `Arc` fields, so resumption state survives
-                    // between connections.
-                    let mut tls_config = tls_config.as_ref().clone();
-
-                    tls_config.cert_resolver = Arc::new(http3::SandboxCertResolver {
-                        issuer: issuer.clone(),
-                        fallback_name: destination_ip.to_string(),
-                    });
-
-                    let tls = RustlsTlsService {
-                        config: Arc::new(tls_config),
-                        inner: http,
-                    };
-
-                    let service = TlsPeekRouter::new(tls).with_fallback(fallback_http);
-                    async move { service.serve(stream).await }
-                });
             let result = tokio::select! {
-                result = bounded => result,
+                result = serving => result,
                 () = idle::peer_gone(&peer_socket, peer) => {
                     info!(%destination, "downstream client is gone");
                     Ok(())
                 }
             };
             drop(peer_socket);
-            let release_result = policy.release(&claim).await;
-            release_result?;
+            policy.release(&claim).await?;
             result
         }
     }))
+}
+
+pub(crate) async fn serve_remote(
+    mut stream: TcpStream,
+    mut flow: crate::remote::Flow,
+    issuer: CertificateIssuer,
+    http_only: bool,
+) -> Result<(), BoxError> {
+    let peer = stream.peer_addr()?.into();
+    let peeked = peek::peek_protocol(&mut stream, None).await;
+    let peek::PeekOutcome::Classified(sniff) = peeked.outcome else {
+        return Ok(());
+    };
+    let mut stream = PrefixedIo::new(peeked.replay, stream);
+    if !matches!(sniff, TcpSniff::Tls | TcpSniff::Http) {
+        // A silent or malformed client must not downgrade an HTTP-only port.
+        if !http_only && flow.review(b"null").await? {
+            let mut upstream = flow.tcp(b'j').await?;
+            tokio::io::copy_bidirectional_with_sizes(
+                &mut stream,
+                &mut upstream,
+                RELAY_BUFFER_BYTES,
+                RELAY_BUFFER_BYTES,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    let secure = matches!(sniff, TcpSniff::Tls);
+    flow.secure = secure;
+    let destination = flow.destination;
+    let state = FlowState {
+        destination,
+        tls: secure,
+        active_checks: new_active_checks(),
+        claim: flow.claim(FlowProtocol::Tcp, peer)?,
+        policy: crate::policy::HttpPolicy::Remote(flow.clone()),
+        ech: None,
+        alt_svc: Arc::new(AltSvcStore::new(Vec::new())),
+        websocket_http11_urls: Arc::default(),
+        http10_upstream_origins: Arc::default(),
+        h2c_upstream_origins: Arc::default(),
+        upstream_clients: Arc::new(UpstreamClients::with_tunnel(Arc::default(), Some(flow))?),
+    };
+    let tls = build_tcp_tls_config(issuer.clone(), None, destination.ip().to_string())?;
+    serve_http(
+        stream,
+        state,
+        Executor::default(),
+        Arc::new(Notify::new()),
+        issuer,
+        Arc::new(tls),
+    )
+    .await
+}
+
+async fn serve_http<IO>(
+    stream: IO,
+    state: FlowState,
+    executor: Executor,
+    shutdown: Arc<Notify>,
+    issuer: CertificateIssuer,
+    tls_config: Arc<rustls::ServerConfig>,
+) -> Result<(), BoxError>
+where
+    IO: rama_core::io::Io + Unpin + ExtensionsRef + std::fmt::Debug + Sync + 'static,
+{
+    let destination_ip = state.destination.ip();
+    let owner = state.claim.owner_cgroup.clone();
+    let remote_tls =
+        matches!(state.policy, crate::policy::HttpPolicy::Remote(_)).then_some(state.tls);
+    let request_service = service_fn(move |request: Request| {
+        let state = state.clone();
+        let shutdown = shutdown.clone();
+
+        async move {
+            let tls_server_name = request
+                .extensions()
+                .ingress()
+                .and_then(|ingress| ingress.get_ref::<TlsServerName>())
+                .map(|name| name.0.clone());
+
+            if let Some(server_name) = tls_server_name {
+                request.extensions().insert(TlsServerName(server_name));
+            }
+
+            match proxy_request(request, state, shutdown).await {
+                Ok(response) => Ok(response),
+
+                Err(error) if error.downcast_ref::<PolicyDenied>().is_some() => {
+                    info!(%error, "proxy request denied by policy");
+                    Ok(policy_denied_response())
+                }
+
+                Err(error) => {
+                    error!(%error, "proxy request failed");
+                    let mut response = Response::new(Body::empty());
+                    *response.status_mut() = StatusCode::BAD_GATEWAY;
+                    Ok(response)
+                }
+            }
+        }
+    });
+
+    let upgrade_matcher = MatcherServicePair::new(
+        match_fn(is_websocket_upgrade_request),
+        MatcherServicePair::new(
+            match_fn(is_websocket_upgrade_response),
+            IoForwardService::new(executor.clone()),
+        ),
+    );
+
+    // Requests in progress, tracked per connection, keep the idle
+    // bound from closing the connection under a slow response.
+    let activity = Arc::new(idle::ConnectionActivity::default());
+    let request_service = idle::track_requests(
+        &activity,
+        HttpUpgradeMitmRelay::new(executor.clone(), upgrade_matcher, request_service),
+    );
+
+    let bounded = idle::serve_bounded(&activity, owner.as_deref(), |graceful| {
+        let http = downstream_http_server(graceful).service(request_service);
+        let fallback_http = HttpPeekRouter::new(http.clone());
+
+        // Clone the shared listener configuration per connection
+        // so the certificate resolver can fall back to the
+        // destination address for clients that send no SNI. The
+        // clone shares the ticketer and session storage through
+        // their `Arc` fields, so resumption state survives
+        // between connections.
+        let mut tls_config = tls_config.as_ref().clone();
+
+        tls_config.cert_resolver = Arc::new(http3::SandboxCertResolver {
+            issuer: issuer.clone(),
+            fallback_name: destination_ip.to_string(),
+        });
+
+        let tls = RustlsTlsService {
+            config: Arc::new(tls_config),
+            inner: http,
+        };
+
+        async move {
+            match remote_tls {
+                Some(true) => tls.serve(stream).await,
+                Some(false) => fallback_http.serve(stream).await,
+                None => {
+                    TlsPeekRouter::new(tls)
+                        .with_fallback(fallback_http)
+                        .serve(stream)
+                        .await
+                }
+            }
+        }
+    });
+    bounded.await
 }
 
 /// The HTTP server for downstream connections, HTTP/1 and HTTP/2 alike.
@@ -843,11 +926,10 @@ async fn check_http_policy(
 
     let check = state
         .policy
-        .check_http_cancellable(
-            state.claim.attribution_token.clone(),
+        .check(
+            &state.claim,
             semantic_request.policy_request()?,
             &state.active_checks,
-            state.claim.owner_cgroup.as_deref(),
             shutdown,
         )
         .await?;
@@ -867,7 +949,9 @@ async fn proxy_request(
 ) -> Result<Response, BoxError> {
     let websocket = is_websocket_upgrade_request(&request);
     let downstream_version = request.version();
-    if blocked_http_request(&request) {
+    if blocked_http_request(&request)
+        || (websocket && matches!(state.policy, crate::policy::HttpPolicy::Remote(_)))
+    {
         return Err(Box::new(PolicyDenied));
     }
 
@@ -1964,7 +2048,7 @@ mod tests {
             destination: SocketAddr::from(([127, 0, 0, 1], 8080)),
             tls: false,
             active_checks: new_active_checks(),
-            policy,
+            policy: crate::policy::HttpPolicy::Local(policy),
             claim: FlowClaim {
                 attribution_token: AttributionToken::from_bytes([2; 32]),
                 connection_id: ProxyConnectionId::new(),

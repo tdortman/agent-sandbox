@@ -40,7 +40,7 @@ use crate::{
             serve_webtransport,
         },
     },
-    policy::{FlowClaim, PolicySession},
+    policy::{FlowClaim, HttpPolicy},
 };
 
 pub(super) const MAX_WEBTRANSPORT_SESSIONS: usize = 64;
@@ -116,7 +116,7 @@ pub async fn accept_loop(
     }
 }
 
-async fn serve_incoming(
+pub(super) async fn serve_incoming(
     incoming: quinn::Incoming,
     state: Arc<Http3State>,
     destination: DestinationResolver,
@@ -164,11 +164,14 @@ async fn serve_incoming(
         (None, None)
     };
 
-    let claim = match state
-        .policy
-        .claim_udp_redirected(source, destination_address.port())
-        .await
-    {
+    let claim = match match &state.policy {
+        HttpPolicy::Local(policy) => {
+            policy
+                .claim_udp_redirected(source, destination_address.port())
+                .await
+        }
+        HttpPolicy::Remote(flow) => flow.claim(agent_sandbox_core::FlowProtocol::Udp, source),
+    } {
         Ok(claim) => claim,
         Err(error) => {
             incoming.refuse();
@@ -198,7 +201,7 @@ async fn serve_incoming(
     let connecting = match incoming.accept() {
         Ok(connecting) => connecting,
         Err(error) => {
-            let _ = state.policy.release(&claim).await;
+            release_claim(&state.policy, &claim).await;
             return Err(format!("QUIC handshake failed: {error}").into());
         }
     };
@@ -680,7 +683,7 @@ async fn handle_resolved_request(
 pub(super) async fn rebind_migrated_path(
     connection: &quinn::Connection,
     connection_ids: &mut ConnectionIdBindings,
-    policy: &PolicySession,
+    policy: &HttpPolicy,
     claim: &FlowClaim,
     destination: SocketAddr,
     bound_source: &mut SocketAddr,
@@ -694,6 +697,9 @@ pub(super) async fn rebind_migrated_path(
 
     let flow = crate::policy::flow_key(agent_sandbox_core::FlowProtocol::Udp, source, destination)?;
 
+    let HttpPolicy::Local(policy) = policy else {
+        return Err(boxed("SSH QUIC associations cannot migrate"));
+    };
     if let Err(error) = policy.rebind(claim, flow).await {
         connection.close(varint(Code::H3_INTERNAL_ERROR), b"QUIC path rebind failed");
         return Err(error.into());
@@ -718,8 +724,10 @@ pub(super) async fn finish_h3_request(
     }
 }
 
-async fn release_claim(policy: &PolicySession, claim: &FlowClaim) {
-    if let Err(error) = policy.release(claim).await {
+async fn release_claim(policy: &HttpPolicy, claim: &FlowClaim) {
+    if let HttpPolicy::Local(policy) = policy
+        && let Err(error) = policy.release(claim).await
+    {
         tracing::error!(%error, "failed to release downstream QUIC association claim");
     }
 }

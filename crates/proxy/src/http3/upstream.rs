@@ -159,6 +159,7 @@ struct UpstreamPoolKey {
 /// Pool of upstream HTTP/3 connections keyed by origin and policy context.
 pub struct UpstreamPool {
     endpoint: quinn::Endpoint,
+    tunnel: Option<SocketAddr>,
     connections: Arc<std::sync::Mutex<HashMap<UpstreamPoolKey, Weak<UpstreamConnection>>>>,
     tls: UpstreamTls,
     ech: UpstreamEch,
@@ -186,6 +187,29 @@ impl UpstreamPool {
         handshake_timeout: Duration,
         identities: Arc<crate::upstream_tls::UpstreamClientIdentities>,
     ) -> Result<Self, BoxError> {
+        Self::build(ca_file, test_ech_dns, handshake_timeout, identities, None)
+    }
+
+    pub(super) fn over_tunnel(
+        ca_file: &Path,
+        socket: std::net::UdpSocket,
+    ) -> Result<Self, BoxError> {
+        Self::build(
+            ca_file,
+            None,
+            Duration::from_secs(30),
+            Arc::default(),
+            Some(socket),
+        )
+    }
+
+    fn build(
+        ca_file: &Path,
+        test_ech_dns: Option<SocketAddr>,
+        handshake_timeout: Duration,
+        identities: Arc<crate::upstream_tls::UpstreamClientIdentities>,
+        socket: Option<std::net::UdpSocket>,
+    ) -> Result<Self, BoxError> {
         if handshake_timeout.is_zero() {
             return Err(
                 std::io::Error::other("upstream QUIC handshake timeout must be positive").into(),
@@ -206,10 +230,17 @@ impl UpstreamPool {
         let mut roots = rustls::RootCertStore::empty();
         roots.add_parsable_certificates(certificates);
 
+        let tunnel = socket
+            .as_ref()
+            .map(std::net::UdpSocket::peer_addr)
+            .transpose()?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
-            std::net::UdpSocket::bind((IpAddr::from([0, 0, 0, 0, 0, 0, 0, 0]), 0))?,
+            match socket {
+                Some(socket) => socket,
+                None => std::net::UdpSocket::bind((IpAddr::from([0, 0, 0, 0, 0, 0, 0, 0]), 0))?,
+            },
             quinn::default_runtime()
                 .ok_or_else(|| std::io::Error::other("no async runtime available"))?,
         )
@@ -217,6 +248,7 @@ impl UpstreamPool {
 
         Ok(Self {
             endpoint,
+            tunnel,
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             tls: UpstreamTls {
                 provider,
@@ -338,7 +370,7 @@ impl UpstreamPool {
 
         let connecting = self
             .endpoint
-            .connect_with(client_config, address, host)
+            .connect_with(client_config, self.tunnel.unwrap_or(address), host)
             .map_err(BoxError::from)?;
 
         let connection = tokio::time::timeout(self.handshake_timeout, connecting)
@@ -412,7 +444,12 @@ impl UpstreamPool {
         host: &str,
         origin: &str,
     ) -> Result<quinn::ClientConfig, BoxError> {
-        let ech = self.ech.config_for(host).await?;
+        // The workstation must not resolve the remote origin.
+        let ech = if self.tunnel.is_some() {
+            None
+        } else {
+            self.ech.config_for(host).await?
+        };
 
         // `with_ech` fixes TLS 1.3 as the only protocol version; the plain
         // path keeps the safe defaults instead.

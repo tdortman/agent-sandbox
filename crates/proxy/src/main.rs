@@ -30,6 +30,9 @@ use tokio::sync::Notify;
 #[derive(Debug, Parser)]
 #[command(name = "agent-sandbox-proxy")]
 struct Args {
+    /// Serve broker-owned SSH streams over the inherited control socket.
+    #[arg(long)]
+    remote: bool,
     #[arg(
         long,
         env = "AGENT_SANDBOX_PROXY_SOCKET",
@@ -144,6 +147,10 @@ async fn main() -> Result<(), BoxError> {
         .init();
 
     let args = Args::parse();
+
+    if args.remote {
+        return Box::pin(agent_sandbox_proxy::remote::run()).await;
+    }
 
     if args.init_ech_state_only {
         let state_dir = args

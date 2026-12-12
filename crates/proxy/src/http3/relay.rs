@@ -387,11 +387,10 @@ pub(super) async fn authorize_request(
     let Some(reused) = reused else {
         let check = state
             .policy
-            .check_http_cancellable(
-                claim.attribution_token.clone(),
+            .check(
+                claim,
                 semantic.policy_request()?,
                 &state.active_checks,
-                claim.owner_cgroup.as_deref(),
                 &state.shutdown,
             )
             .await?;
