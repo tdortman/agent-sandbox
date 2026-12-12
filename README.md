@@ -21,7 +21,7 @@ Cachix hosts prebuilt store paths. Direct users of this flake get the cache from
 nixConfig = {
   extra-substituters = [ "https://agent-sandbox.cachix.org" ];
   extra-trusted-public-keys = [
-    "agent-sandbox.cachix.org-1:x7WgdtZjoPgbKdyk5oxP2QvN7B3SfuHmGvXKJ8xtTu0="
+    "agent-sandbox.cachix.org-1:0JF7V81BKgnzH+l5kDOMKq+/BM+fdB0SugQeMZv4xEc="
   ];
 };
 ```
