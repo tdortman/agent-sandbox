@@ -163,11 +163,11 @@ impl FakePolicyd {
                         serde_json::from_str(&line).expect("policyd request decodes");
 
                     let reply = match request {
-                        RpcRequest::Status { .. } => RpcReply::Status(StatusReply {
+                        RpcRequest::Status { .. } => RpcReply::Status(Box::new(StatusReply {
                             ok: true,
                             merged: Policy::default(),
                             pending: pending.clone(),
-                        }),
+                        })),
                         _ => RpcReply::Simple(SimpleOkReply::OK),
                     };
 

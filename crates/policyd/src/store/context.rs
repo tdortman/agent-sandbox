@@ -12,6 +12,7 @@ use agent_sandbox_core::{
     FileAccess, FilesystemRule, Policy, ProcessIds, ResolvedRequestContext, SandboxPaths,
     home_from_uid, merge_layers,
     merge_policy::{POLICY_CACHE_TTL, PolicyStamp, load_policy_stamped},
+    remote::Operation,
     resolve_policy_write_path, trusted_project_policy_path,
 };
 
@@ -40,6 +41,7 @@ const MERGED_CACHE_CAP: usize = 64;
 /// What selects the layer files of a merged policy.
 #[derive(PartialEq, Eq, Hash)]
 struct MergedKey {
+    uid: Option<u32>,
     home: Option<PathBuf>,
     project_root: Option<PathBuf>,
     package: Option<String>,
@@ -551,6 +553,14 @@ impl PolicyStore {
             attribute_trusted(&procs, sessions, ctx.sandbox_session_id.clone(), pid, uid)
         });
 
+        // The root filesystem monitor sends a tracee PID but no UID. Its
+        // snapshot needs the same custody denies as the registered launcher.
+        let uid = uid.or_else(|| {
+            attribution
+                .session_id
+                .as_deref()
+                .and_then(|id| self.session_owner_uid(id))
+        });
         let mut cwd = ctx.paths.cwd_path();
         let mut home = ctx.paths.home_path();
         let mut project_root = ctx.paths.project_root_path();
@@ -670,6 +680,7 @@ impl PolicyStore {
     /// were resolved.
     pub fn merged_for(&self, ctx: &ResolvedRequestContext) -> Arc<Policy> {
         let key = MergedKey {
+            uid: ctx.ids.uid(),
             home: ctx.paths.home_path(),
             project_root: ctx.paths.project_root_path(),
             package: ctx.package.clone(),
@@ -727,7 +738,7 @@ impl PolicyStore {
             .enumerate()
             .filter_map(|(index, path)| {
                 path.as_ref().map(|path| {
-                    let loaded = load_policy_stamped(
+                    let mut loaded = load_policy_stamped(
                         path,
                         home_path,
                         if index >= 4 { project_root_path } else { None },
@@ -741,6 +752,18 @@ impl PolicyStore {
                         _ => stamps = None,
                     }
 
+                    if index < 4 {
+                        for (name, host) in &mut loaded.policy.remote_hosts {
+                            if host.workspace.take().is_some() || host.has_workspace_rules() {
+                                tracing::error!(
+                                    path = %path.display(), name,
+                                    "blocking SSH destination: workspace and ./ rules require project policy"
+                                );
+                                host.deny.extend([Operation::Exec, Operation::Sftp]);
+                            }
+                        }
+                    }
+
                     self.warn_legacy_secrets_dbus_rules(path, &loaded.policy);
                     loaded.policy
                 })
@@ -750,6 +773,19 @@ impl PolicyStore {
         self.publish_policy_changes();
 
         let mut merged = merge_layers(&layers);
+
+        if super::remote::enabled()
+            && let Some(uid) = ctx.ids.uid()
+            && let Err(error) = super::remote::apply_custody(uid, &sources, ctx, &mut merged)
+        {
+            tracing::error!(%error, uid, "cannot establish SSH credential custody");
+            merged.custody_failed = true;
+            merged.filesystem.deny.push(FilesystemRule::new(
+                "/",
+                FileAccess::All,
+                "SSH custody unavailable",
+            ));
+        }
 
         // Implicit deny-all for trusted policy files. Hides the policy from
         // the sandboxed agent so it cannot learn pre-approved paths and
@@ -925,7 +961,12 @@ impl PolicyStore {
             }
             position += 1;
         }
-        let grants = compile_file_network_grants(&layers, endpoints)?;
+        // The kernel fast path cannot see the broker's dynamic SSH routes.
+        let grants = if super::remote::enabled() {
+            Vec::new()
+        } else {
+            compile_file_network_grants(&layers, endpoints)?
+        };
         Ok(crate::store::ObservedNetworkGrants { observed, grants })
     }
 
@@ -2532,6 +2573,109 @@ mod tests {
             !fs_allowed(&codex, "/omp-only"),
             "a different package in the same project must not see the omp project file"
         );
+    }
+
+    const WORKSPACE_POLICY: &str = r#"{"remote_hosts":{"worker":{"workspace":"~/repo"}}}"#;
+    const RELATIVE_POLICY: &str = r#"{"remote_hosts":{"worker":{"filesystem":{"deny":[{"path":"./private","access":"all"}]}}}}"#;
+
+    fn write_text(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().expect("policy parent")).expect("create policy dir");
+        std::fs::write(path, text).expect("write policy");
+    }
+
+    #[test]
+    fn project_and_project_package_layers_keep_remote_workspaces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let project = dir.path().join("repo");
+        std::fs::create_dir_all(&home).expect("create home");
+        write_fs_policy(&dir.path().join("declarative.json"), &[], &[]);
+        write_text(
+            &project.join(".agent-sandbox/policy.json"),
+            WORKSPACE_POLICY,
+        );
+        write_text(
+            &project.join(".agent-sandbox/packages/omp.json"),
+            RELATIVE_POLICY,
+        );
+
+        let store = package_store(&dir, Vec::new());
+        let merged = store.merged_for(&omp_context(home, project, Some("omp")));
+
+        assert!(!merged.custody_failed);
+        assert!(!fs_denied(&merged, "/"));
+        let host = merged
+            .remote_host(&["worker".into()])
+            .expect("a workspace resolves the ./ rule");
+        assert_eq!(host.workspace.as_deref(), Some(Path::new("~/repo")));
+        assert_eq!(host.filesystem.deny[0].path, Path::new("./private"));
+    }
+
+    #[test]
+    fn global_layers_with_remote_workspaces_fail_closed() {
+        for layer in ["declarative", "package base", "package home", "user"] {
+            for document in [WORKSPACE_POLICY, RELATIVE_POLICY] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let home = dir.path().join("home");
+                let project = dir.path().join("repo");
+                let base = dir.path().join("omp-base.json");
+                std::fs::create_dir_all(&project).expect("create project");
+                write_fs_policy(&dir.path().join("declarative.json"), &[], &[]);
+                write_fs_policy(&base, &[], &[]);
+                let refused = match layer {
+                    "declarative" => dir.path().join("declarative.json"),
+                    "package base" => base.clone(),
+                    "package home" => home.join(".config/agent-sandbox/packages/omp.json"),
+                    _ => home.join(".config/agent-sandbox/policy.json"),
+                };
+                write_text(&refused, document);
+
+                let store = package_store(&dir, vec![crate::store::PackageDeclarative {
+                    name: "omp".to_string(),
+                    path: base,
+                }]);
+                let merged = store.merged_for(&omp_context(home, project, Some("omp")));
+
+                assert!(!fs_denied(&merged, "/"), "{layer}: {document}");
+                let host = &merged.remote_hosts["worker"];
+                assert!(host.workspace.is_none());
+                assert!(
+                    host.deny.contains(&Operation::Exec) && host.deny.contains(&Operation::Sftp)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remote_workspaces_are_isolated_by_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let project_a = dir.path().join("repo-a");
+        let project_b = dir.path().join("repo-b");
+        std::fs::create_dir_all(&home).expect("create home");
+        write_fs_policy(&dir.path().join("declarative.json"), &[], &[]);
+        write_text(
+            &project_a.join(".agent-sandbox/policy.json"),
+            WORKSPACE_POLICY,
+        );
+        write_text(
+            &project_b.join(".agent-sandbox/policy.json"),
+            r#"{"remote_hosts":{"worker":{"workspace":"/srv/b"}}}"#,
+        );
+        let store = package_store(&dir, Vec::new());
+        let workspace = |project: &Path| {
+            let merged = store.merged_for(&omp_context(home.clone(), project.to_path_buf(), None));
+            assert!(!merged.custody_failed);
+            merged
+                .remote_hosts
+                .get("worker")
+                .and_then(|host| host.workspace.clone())
+        };
+
+        assert_eq!(workspace(&project_a), Some("~/repo".into()));
+        assert_eq!(workspace(&project_b), Some("/srv/b".into()));
+
+        assert_eq!(workspace(&project_a), Some("~/repo".into()));
     }
 
     #[test]

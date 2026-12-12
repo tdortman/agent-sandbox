@@ -36,6 +36,7 @@ use super::{
     filesystem::FilesystemApproval,
     network::NetworkApproval,
     prompt_queue::{PromptSlot, scope_of},
+    remote::RemoteApproval,
     resource::ResourceApproval,
     secrets::SecretApproval,
     state::{PendingBoard, PolicyDecisionState, Withdrawal},
@@ -800,6 +801,7 @@ impl PolicyStore {
                 Pending::Network(net) => self.settle::<NetworkApproval>(net).await,
                 Pending::Dbus(dbus) => self.settle::<DbusApproval>(dbus).await,
                 Pending::Secret(secret) => self.settle::<SecretApproval>(secret).await,
+                Pending::Remote(request) => self.settle::<RemoteApproval>(request).await,
                 Pending::Elevation(_) | Pending::Http(_) => {}
             }
         }
@@ -867,6 +869,7 @@ impl PolicyStore {
             Pending::Resource(res) => self.decide::<ResourceApproval>(res, decision).await,
             Pending::Dbus(dbus) => self.decide::<DbusApproval>(dbus, decision).await,
             Pending::Secret(secret) => self.decide::<SecretApproval>(secret, decision).await,
+            Pending::Remote(request) => self.decide::<RemoteApproval>(request, decision).await,
             Pending::Elevation(elev) => self.decide_elevation(elev, decision).await,
             Pending::Http(http) => Decided::done(self.decide_http(http, decision).await),
         };

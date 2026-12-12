@@ -136,6 +136,22 @@ impl From<&ResolvedRequestContext> for RequestContext {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalTarget {
+    /// An egress rule for one SSH alias or matching alias selector.
+    RemoteNetwork {
+        /// Destination selector, distinct from the egress host.
+        entry: String,
+        /// The edited endpoint or HTTP request matcher.
+        rule: crate::remote::EgressRule,
+    },
+    /// Entry selected for a remote rule. No entry for local key uses.
+    Remote {
+        /// A concrete destination, an existing group, or a matching alias glob.
+        entry: Option<String>,
+        /// Explicit remote path or pattern; omission saves the exact requested
+        /// name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+    },
     /// A network connection to a bare host.
     NetworkHost {
         /// The hostname or IP address being connected to.
@@ -189,6 +205,37 @@ pub enum ApprovalTarget {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RpcRequest {
+    /// Look up the SSH policy of a verified front on the host socket.
+    RemotePolicy {
+        /// Sender PID from `SCM_CREDENTIALS`.
+        pid: u32,
+    },
+    /// Decode an observed remote resolver response without populating local DNS
+    /// state.
+    RemoteDns {
+        /// Sender PID from `SCM_CREDENTIALS`.
+        pid: u32,
+        /// Wire-format answer from the remote supervisor.
+        packet: Vec<u8>,
+    },
+    /// Check the resolved remote operation or an access inside one.
+    RemoteCheck {
+        /// Sender PID from `SCM_CREDENTIALS`.
+        pid: u32,
+        /// Trusted aliases for a resolved SSH identity, empty for key use.
+        destinations: Vec<String>,
+        /// Operation to admit, absent for SSH key use.
+        operation: Option<crate::remote::Operation>,
+        /// Absent for operation admission.
+        access: Option<crate::remote::Access>,
+        /// Additional deny patterns from the broker, never grants.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deny_paths: Vec<PathBuf>,
+        /// Return a policy miss before queuing a prompt so the supervisor can
+        /// freeze.
+        #[serde(default)]
+        probe: bool,
+    },
     /// Register a UI client so it can send approval requests and receive
     /// decision notifications.
     RegisterUi {
@@ -784,6 +831,9 @@ impl RpcRequest {
             | Self::Reload { ctx } => Some(ctx),
 
             Self::UnregisterUi
+            | Self::RemotePolicy { .. }
+            | Self::RemoteDns { .. }
+            | Self::RemoteCheck { .. }
             | Self::BindNetworkRevocation { .. }
             | Self::ObserveNetworkGrants { .. }
             | Self::PublishNetworkGrants
@@ -812,6 +862,9 @@ impl RpcRequest {
     pub const fn is_replayable(&self) -> bool {
         match self {
             Self::Check { .. }
+            | Self::RemotePolicy { .. }
+            | Self::RemoteDns { .. }
+            | Self::RemoteCheck { .. }
             | Self::CheckFilesystem { .. }
             | Self::CheckResource { .. }
             | Self::CheckDbus { .. }

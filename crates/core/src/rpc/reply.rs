@@ -79,6 +79,22 @@ impl ProxyReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum RpcReply {
+    /// Configuration used by the user broker to resolve SSH identities.
+    RemotePolicy {
+        /// Only remote entries, never local policy or credentials.
+        remote_hosts: crate::remote::RemoteHosts,
+    },
+    /// DNS hints scoped to one remote invocation, never the local DNS cache.
+    RemoteDns {
+        /// Validated names and their lifetimes.
+        mappings: Vec<crate::DnsMapping>,
+    },
+    /// An operation admission or access decision.
+    RemoteDecision {
+        /// A probe without a rule returns `None` until the remote tree is
+        /// stopped.
+        allowed: Option<bool>,
+    },
     /// Kernel-captured task and grants selected by the daemon's policy store.
     #[serde(skip_deserializing)]
     NetworkSnapshot {
@@ -154,7 +170,7 @@ pub enum RpcReply {
     ScopeAction(ScopeActionReply),
 
     /// Process status: the merged policy and pending push requests.
-    Status(StatusReply),
+    Status(Box<StatusReply>),
 
     /// Failure reply.
     Error(ErrorReply),
@@ -948,6 +964,17 @@ impl FilesystemMonitorReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ScopeActionReply {
+    /// Remote permission saved by an approval.
+    Remote {
+        /// Whether the scope was applied.
+        ok: bool,
+        /// Capability shown to the approver.
+        remote: crate::remote::RemoteRequest,
+        /// Selected scope.
+        scope: String,
+        /// Policy file written for persistent decisions.
+        path: Option<PathBuf>,
+    },
     /// Success payload for a network scope action.
     Network {
         /// Whether the scope action was applied.
@@ -1203,6 +1230,7 @@ impl ScopeActionReply {
     pub const fn is_ok(&self) -> bool {
         match self {
             Self::Network { ok, .. }
+            | Self::Remote { ok, .. }
             | Self::Sudo { ok, .. }
             | Self::Http { ok, .. }
             | Self::Elevation { ok, .. }
@@ -1218,6 +1246,7 @@ impl ScopeActionReply {
     pub fn scope_label(&self) -> &str {
         match self {
             Self::Http { scope, .. }
+            | Self::Remote { scope, .. }
             | Self::Network { scope, .. }
             | Self::Sudo { scope, .. }
             | Self::Elevation { scope, .. }
@@ -1233,6 +1262,7 @@ impl ScopeActionReply {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Http { path, .. }
+            | Self::Remote { path, .. }
             | Self::Network { path, .. }
             | Self::Sudo { path, .. }
             | Self::Elevation { path, .. }

@@ -460,6 +460,13 @@ impl PolicyStore {
                 sandbox_session_id: res.ctx.sandbox_session_id.clone(),
                 package: res.ctx.package.clone(),
             },
+            Pending::Remote(p) => UiPush::RemoteRequest {
+                id: p.id.clone(),
+                request: p.key.request.clone(),
+                entries: p.key.entries.clone(),
+                ctx: agent_sandbox_core::RequestContext::from_resolved(&p.ctx),
+                package: p.ctx.package.clone(),
+            },
             Pending::Secret(secret) => UiPush::SecretRequest {
                 id: secret.id.clone(),
                 request: secret.request.clone(),

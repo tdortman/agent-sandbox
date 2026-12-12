@@ -82,14 +82,17 @@ pub fn prompt(session_id: Option<&str>, origin: Origin, request: NetworkRequest)
     }
 }
 
-fn network_presentation(url: &str) -> ApprovalFormPresentation {
+pub(super) fn network_presentation(url: &str) -> ApprovalFormPresentation {
     ApprovalFormPresentation::new("Allow this network connection?", url)
 }
 
 fn valid_network_host(value: &str) -> Option<String> {
     let value = value.trim();
 
-    if is_ip_literal(value) {
+    if is_ip_literal(value)
+        || (agent_sandbox_core::contains_glob_syntax(value)
+            && agent_sandbox_core::remote::valid_endpoint(value))
+    {
         return Some(value.to_owned());
     }
 

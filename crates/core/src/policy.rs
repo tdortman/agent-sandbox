@@ -1293,6 +1293,18 @@ pub struct DbusSection {
 /// The complete on-disk policy document, organized into per-resource sections.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Policy {
+    /// The broker could not establish custody. Never persist this runtime
+    /// condition.
+    #[serde(skip)]
+    pub custody_failed: bool,
+    /// SSH destinations, grouped by space-separated aliases.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub remote_hosts: crate::remote::RemoteHosts,
+
+    /// Uses of non-custody keys through the SSH agent filter.
+    #[serde(default, skip_serializing_if = "crate::remote::KeyRules::is_empty")]
+    pub ssh_keys: crate::remote::KeyRules,
+
     #[serde(default)]
     /// Network section: direct and HTTP allow/deny rules.
     pub network: NetworkSection,

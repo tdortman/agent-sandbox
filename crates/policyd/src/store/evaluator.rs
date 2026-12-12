@@ -98,12 +98,13 @@ impl PolicyStore {
         // One fresh policy snapshot keeps deny and allow on the same revision.
         let merged = self.merged_for(ctx);
 
-        if merged
-            .network
-            .direct
-            .deny
-            .iter()
-            .any(|rule| rule.port == port && host_pattern_matches(&rule.host, &host))
+        if merged.custody_failed
+            || merged
+                .network
+                .direct
+                .deny
+                .iter()
+                .any(|rule| rule.port == port && host_pattern_matches(&rule.host, &host))
         {
             return Some(Verdict::denied(VerdictSource::policy()));
         }
@@ -292,9 +293,10 @@ impl PolicyStore {
     ) -> Option<Verdict> {
         let merged = self.merged_for(ctx);
 
-        let policy = if self
-            .resource_denied_by(&merged, kind, path, access, ctx)
-            .await
+        let policy = if merged.custody_failed
+            || self
+                .resource_denied_by(&merged, kind, path, access, ctx)
+                .await
         {
             Some(Verdict::denied(VerdictSource::policy()))
         } else {

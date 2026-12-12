@@ -32,6 +32,36 @@ pub async fn handle(
     let resolve = |ctx: &RequestContext| context::resolve_request_context(store, peer, role, ctx);
 
     match req {
+        RpcRequest::RemotePolicy { pid } => {
+            let ctx = store.remote_context(peer.uid, pid)?;
+            let merged = PolicyStore::blocking(|| store.merged_for(&ctx));
+            if merged.custody_failed {
+                return Err(PolicydError::UnauthorizedRequest);
+            }
+            Ok(RpcReply::RemotePolicy {
+                remote_hosts: merged.broker_remote_hosts(),
+            })
+        }
+        RpcRequest::RemoteDns { pid, packet } => {
+            store.remote_context(peer.uid, pid)?;
+            Ok(RpcReply::RemoteDns {
+                mappings: agent_sandbox_core::mappings_from_response(&packet),
+            })
+        }
+        RpcRequest::RemoteCheck {
+            pid,
+            destinations,
+            operation,
+            access,
+            deny_paths,
+            probe,
+        } => {
+            let ctx = store.remote_context(peer.uid, pid)?;
+            let allowed = store
+                .check_remote(ctx, destinations, operation, access, &deny_paths, probe)
+                .await;
+            Ok(RpcReply::RemoteDecision { allowed })
+        }
         RpcRequest::ObserveNetworkGrants {
             program,
             pins,
@@ -205,6 +235,16 @@ pub async fn handle(
                 peer.pid,
                 project_root,
             )?;
+            if crate::store::remote::enabled() {
+                let ctx = store.remote_context(peer.uid, peer.pid)?;
+                if ctx.sandbox_session_id.as_deref() != Some(&session_id)
+                    || PolicyStore::blocking(|| store.merged_for(&ctx)).custody_failed
+                {
+                    return Err(
+                        std::io::Error::other("cannot establish remote host custody").into(),
+                    );
+                }
+            }
             store
                 .register_static_allow(&session_id, peer.uid, rule_project_root, static_allow)
                 .await?;
@@ -399,7 +439,9 @@ pub async fn handle(
             )
             .await),
 
-        RpcRequest::Status { ctx } => Ok(RpcReply::Status(store.status(resolve(&ctx)?).await)),
+        RpcRequest::Status { ctx } => Ok(RpcReply::Status(Box::new(
+            store.status(resolve(&ctx)?).await,
+        ))),
 
         RpcRequest::Reload { ctx } => store
             .export_policy_files(resolve(&ctx)?.paths)

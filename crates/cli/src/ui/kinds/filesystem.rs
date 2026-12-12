@@ -60,7 +60,10 @@ pub fn prompt(session_id: Option<&str>, origin: Origin, request: FilesystemReque
     }
 }
 
-fn filesystem_presentation(access: FileAccess, subject: &str) -> ApprovalFormPresentation {
+pub(super) fn filesystem_presentation(
+    access: FileAccess,
+    subject: &str,
+) -> ApprovalFormPresentation {
     let heading = match access {
         FileAccess::Read => "Read this file?",
         FileAccess::Write => "Write to this file?",

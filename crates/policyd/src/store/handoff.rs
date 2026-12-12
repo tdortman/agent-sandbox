@@ -28,6 +28,7 @@ use tokio::sync::MutexGuard;
 use tracing::{info, warn};
 
 use super::{
+    remote::RemoteSessionRule,
     restart::write_atomic,
     state::{PolicyDecisionState, SessionState, with_session_buckets},
     types::{

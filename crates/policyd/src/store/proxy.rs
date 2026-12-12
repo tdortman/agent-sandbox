@@ -277,6 +277,15 @@ impl PolicyStore {
         let now = Instant::now();
         let owner = registration.owner();
         let context = self.flow_context(&registration);
+        if super::remote::enabled()
+            && self.policy_denied(
+                &registration.flow().destination_ip().to_string(),
+                registration.flow().destination_port().get(),
+                &context,
+            )
+        {
+            return Err(proxy_error("destination is denied by policy"));
+        }
 
         let key = registration.flow().clone();
         let mut inner = self.inner.lock().await;

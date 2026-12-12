@@ -27,6 +27,7 @@ use super::{
     decisions::DecisionAction,
     lifecycle::CgroupFreezeHold,
     prompt_queue::PromptQueue,
+    remote::RemoteSessionRule,
     types::{
         DenyInodeCache, HandedOverUiSession, HttpPendingKey, HttpScopeKey, Pending,
         ProxyCancellation, ProxyFlowState, ProxySessionState, UiClient, UiSessionContext,
@@ -162,6 +163,10 @@ macro_rules! with_session_buckets {
                 allow: session_secret_allow,
                 deny: session_secret_deny,
             },
+            remote_buckets: RemoteSessionRule {
+                allow: session_remote_allow,
+                deny: session_remote_deny,
+            },
             http_buckets: HttpScopeKey {
                 allow: http_session_allow,
                 deny: http_session_deny,
@@ -225,6 +230,7 @@ pub struct PendingBoard {
     pub(crate) resource_futures: HashMap<String, Vec<oneshot::Sender<ResourceCheckReply>>>,
     pub(crate) dbus_futures: HashMap<String, Vec<oneshot::Sender<DbusCheckReply>>>,
     pub(crate) secret_futures: HashMap<String, Vec<oneshot::Sender<SecretCheckReply>>>,
+    pub(crate) remote_futures: HashMap<String, Vec<oneshot::Sender<bool>>>,
     pub(crate) http_futures: HashMap<PendingHttpId, Vec<HttpWaiter>>,
     pub(crate) http_waiters: HashMap<ProxyCheckId, PendingHttpId>,
     /// In-flight counts and queue positions per sandbox scope.
@@ -267,6 +273,7 @@ pub struct PolicyDecisionState {
     pub(crate) resource_verdict_cache: HashMap<ContextKey<ResourceRuleKey>, VerdictEntry>,
     pub(crate) dbus_verdict_cache: HashMap<ContextKey<DbusTarget>, VerdictEntry>,
     pub(crate) secret_verdict_cache: HashMap<ContextKey<SecretRequest>, VerdictEntry>,
+    pub(super) remote_verdict_cache: HashMap<ContextKey<super::remote::PromptKey>, VerdictEntry>,
     pub(crate) http_verdict_cache: HashMap<HttpPendingKey, VerdictEntry>,
     pub(crate) sandbox_filesystem_static_allow: HashMap<String, Vec<FilesystemRule>>,
     pub(crate) deny_inode_caches: Vec<DenyInodeCache>,
@@ -430,6 +437,8 @@ mod tests {
             session_dbus_deny,
             session_secret_allow,
             session_secret_deny,
+            session_remote_allow,
+            session_remote_deny,
             http_session_allow,
             http_session_deny,
             once_allow: _,
@@ -443,6 +452,7 @@ mod tests {
         assert!(session_resource_allow.is_empty() && session_resource_deny.is_empty());
         assert!(session_dbus_allow.is_empty() && session_dbus_deny.is_empty());
         assert!(session_secret_allow.is_empty() && session_secret_deny.is_empty());
+        assert!(session_remote_allow.is_empty() && session_remote_deny.is_empty());
         assert!(http_session_allow.is_empty() && http_session_deny.is_empty());
     }
 
@@ -492,6 +502,8 @@ mod tests {
             "session_deny",
             "session_filesystem_allow",
             "session_filesystem_deny",
+            "session_remote_allow",
+            "session_remote_deny",
             "session_resource_allow",
             "session_resource_deny",
             "session_secret_allow",
@@ -519,6 +531,8 @@ mod tests {
         assert_eq!(a.session_dbus_deny, b.session_dbus_deny);
         assert_eq!(a.session_secret_allow, b.session_secret_allow);
         assert_eq!(a.session_secret_deny, b.session_secret_deny);
+        assert_eq!(a.session_remote_allow, b.session_remote_allow);
+        assert_eq!(a.session_remote_deny, b.session_remote_deny);
         assert_eq!(a.http_session_allow, b.http_session_allow);
         assert_eq!(a.http_session_deny, b.http_session_deny);
         assert!(!b.session_allow.is_empty() && !b.http_session_deny.is_empty());

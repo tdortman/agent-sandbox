@@ -48,8 +48,9 @@ pub(crate) fn compile_glob(pattern: &str) -> Result<GlobMatcher, globset::Error>
     Ok(matcher)
 }
 
-// Keep complex glob syntax on the existing engine; common forms need no regex.
-pub(crate) fn glob_matches(pattern: &str, value: &str) -> bool {
+/// Match a policy glob as written, without resolving paths on the local host.
+#[must_use]
+pub fn glob_matches(pattern: &str, value: &str) -> bool {
     #[cfg(unix)]
     {
         let literal = pattern.strip_suffix('*').unwrap_or(pattern);

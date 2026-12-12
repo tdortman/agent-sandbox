@@ -8,6 +8,7 @@ use std::{
 use agent_sandbox_core::{
     ApprovalScope, HttpMethod, HttpMethodMatcher, HttpRuleTarget, HttpUrl, PendingSummary,
     RequestContext, RpcReply, RpcRequest, SandboxPaths, contract_project_path, policy_rpc,
+    remote::Access,
 };
 use clap::{Args, Parser, Subcommand};
 
@@ -488,6 +489,22 @@ async fn handle_pending(
                 );
             }
 
+            PendingSummary::Remote {
+                id,
+                request,
+                package,
+            } => {
+                let package = package.unwrap_or_default();
+                match &request.access {
+                    Access::File { access, .. } => {
+                        println!("{id}\tremote\t{access}\t{package}\t{request}");
+                    }
+                    Access::Device { access, .. } => {
+                        println!("{id}\tremote\tdevice\t{access}\t{package}\t{request}");
+                    }
+                    _ => println!("{id}\tremote\t{package}\t{request}"),
+                }
+            }
             PendingSummary::Secret {
                 id,
                 request,

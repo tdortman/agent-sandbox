@@ -16,6 +16,7 @@ pub mod network_revocation;
 pub mod network_snapshot;
 pub mod policy;
 pub mod policy_replica;
+pub mod remote;
 pub mod rpc;
 pub mod rpc_client;
 pub mod scope_target;

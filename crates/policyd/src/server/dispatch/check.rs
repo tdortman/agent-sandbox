@@ -73,6 +73,9 @@ pub async fn handle_check(
 
     let connect_host = connect_host.or_else(|| host.clone()).unwrap_or_default();
     let port = port.unwrap_or(0);
+    if crate::store::remote::enabled() && store.policy_denied(&connect_host, port, &ctx) {
+        return Ok(RpcReply::Check(CheckReply::denied(VerdictSource::policy())));
+    }
     let mut policy_host = normalize_host(host.as_deref().unwrap_or(""));
 
     // Port 0 is 'unspecified' in TCP/UDP sockaddr. The broker already

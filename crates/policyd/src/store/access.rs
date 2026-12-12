@@ -90,12 +90,13 @@ impl PolicyStore {
         let host = normalize_host(host);
         let merged = self.merged_for(ctx);
 
-        merged
-            .network
-            .direct
-            .deny
-            .iter()
-            .any(|rule| host_pattern_matches(&rule.host, &host) && rule.port == port)
+        merged.custody_failed
+            || merged
+                .network
+                .direct
+                .deny
+                .iter()
+                .any(|rule| host_pattern_matches(&rule.host, &host) && rule.port == port)
     }
 
     /// Compute the policy/session allow-or-deny verdict for a network

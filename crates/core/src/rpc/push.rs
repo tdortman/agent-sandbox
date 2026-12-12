@@ -17,6 +17,15 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingSummary {
+    /// Remote file, network or key access.
+    Remote {
+        /// Request id.
+        id: String,
+        /// Requested capability.
+        request: crate::remote::RemoteRequest,
+        /// Attributed package.
+        package: Option<String>,
+    },
     /// A request to open an outbound network connection.
     Network {
         /// Identifier of the pending request.
@@ -187,6 +196,19 @@ pub enum PendingSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiPush {
+    /// A remote host or SSH agent access needs a local decision.
+    RemoteRequest {
+        /// Pending request id.
+        id: String,
+        /// Exact capability.
+        request: crate::remote::RemoteRequest,
+        /// Concrete aliases and existing groups, specific first.
+        entries: Vec<String>,
+        /// Verified local origin.
+        ctx: crate::RequestContext,
+        /// Calling package.
+        package: Option<String>,
+    },
     /// A request to open an outbound network connection.
     NetworkRequest {
         /// Identifier of the request.
@@ -380,6 +402,7 @@ impl UiPush {
             Self::HttpRequest { id, .. } => Some(id.to_string()),
 
             Self::NetworkRequest { id, .. }
+            | Self::RemoteRequest { id, .. }
             | Self::ElevationRequest { id, .. }
             | Self::FilesystemRequest { id, .. }
             | Self::ResourceRequest { id, .. }
@@ -399,6 +422,7 @@ impl UiPush {
             }
 
             (Self::NetworkRequest { id, .. }, PendingSummary::Network { id: pending, .. })
+            | (Self::RemoteRequest { id, .. }, PendingSummary::Remote { id: pending, .. })
             | (Self::ElevationRequest { id, .. }, PendingSummary::Elevation { id: pending, .. })
             | (
                 Self::FilesystemRequest { id, .. },

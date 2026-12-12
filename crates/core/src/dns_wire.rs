@@ -12,7 +12,7 @@ use hickory_proto::{
 use crate::hosts::is_displayable_hostname;
 
 /// An IP→hostname mapping extracted from a DNS response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DnsMapping {
     /// The IP address (as a string) mapped by the DNS record.
     pub ip: String,

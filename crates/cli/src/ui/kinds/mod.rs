@@ -6,6 +6,7 @@ mod elevation;
 mod filesystem;
 mod http;
 mod network;
+mod remote;
 mod resource;
 mod secret;
 
@@ -25,6 +26,28 @@ pub fn prompt_for(client: &ClientContext<'_>, push: UiPush) -> Option<Prompt> {
     let own_sandbox_session = client.sandbox_session_id.map(str::to_owned);
 
     let prompt = match push {
+        UiPush::RemoteRequest {
+            id,
+            request,
+            entries,
+            ctx,
+            package,
+        } => remote::prompt(
+            session_id,
+            origin(
+                client,
+                id,
+                ctx.sandbox_session_id,
+                Paths {
+                    cwd: ctx.cwd,
+                    home: ctx.home,
+                    project_root: ctx.project_root,
+                },
+                package,
+            ),
+            &request,
+            entries,
+        ),
         UiPush::NetworkRequest {
             id,
             host,

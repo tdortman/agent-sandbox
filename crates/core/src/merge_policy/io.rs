@@ -27,7 +27,7 @@ pub const MAX_POLICY_JSON_BYTES: usize = 1 << 20;
 /// Maximum total allow+deny rules per policy section aggregate.
 pub const MAX_POLICY_RULES: usize = 8192;
 
-const fn policy_rule_count(policy: &Policy) -> usize {
+fn policy_rule_count(policy: &Policy) -> usize {
     policy.network.direct.allow.len()
         + policy.network.direct.deny.len()
         + policy.network.http.allow.len()
@@ -40,6 +40,13 @@ const fn policy_rule_count(policy: &Policy) -> usize {
         + policy.resources.deny.len()
         + policy.secrets.allow.len()
         + policy.secrets.deny.len()
+        + policy.ssh_keys.allow.len()
+        + policy.ssh_keys.deny.len()
+        + policy
+            .remote_hosts
+            .iter()
+            .map(|(names, host)| names.split_ascii_whitespace().count() + host.rule_count())
+            .sum::<usize>()
 }
 
 /// How long a loaded policy file is reused while the file is unchanged.
@@ -242,14 +249,22 @@ pub fn load_policy(path: &Path, home: Option<&Path>, project_root: Option<&Path>
 }
 
 fn load_policy_uncached(path: &Path, home: Option<&Path>, project_root: Option<&Path>) -> Policy {
-    let Ok(Some(mut policy)) = load_policy_inner(path, project_root) else {
+    let Ok(Some(mut policy)) = load_policy_strict(path, project_root) else {
         return Policy::default();
     };
 
     expand_policy_paths(&mut policy, home, project_root);
     policy
 }
-fn load_policy_inner(path: &Path, project_root: Option<&Path>) -> std::io::Result<Option<Policy>> {
+/// Load a layer without path expansion or treating an invalid document as
+/// empty.
+///
+/// # Errors
+/// Returns read and validation errors so a missing deny cannot grant access.
+pub fn load_policy_strict(
+    path: &Path,
+    project_root: Option<&Path>,
+) -> std::io::Result<Option<Policy>> {
     if let Some(root) = project_root
         && let Ok(canonical_path) = path.canonicalize()
         && let Ok(canonical_root) = root.canonicalize()
@@ -260,11 +275,12 @@ fn load_policy_inner(path: &Path, project_root: Option<&Path>) -> std::io::Resul
 
     let read_path = resolve_policy_write_path(path, project_root)?;
 
-    if !read_path.is_file() {
-        return Ok(None);
-    }
-
-    let meta = std::fs::metadata(&read_path)?;
+    let meta = match std::fs::metadata(&read_path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(std::io::Error::other("policy is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
 
     if meta.len() > MAX_POLICY_JSON_BYTES as u64 {
         return Err(std::io::Error::new(
@@ -483,6 +499,64 @@ pub fn parse_policy(data: &str) -> std::io::Result<Policy> {
         )
     })?;
 
+    for (names, host) in &policy.remote_hosts {
+        if host
+            .network
+            .http
+            .allow
+            .iter()
+            .chain(&host.network.http.deny)
+            .any(|rule| rule.target().is_err() || rule.port.get() == 53)
+            || host
+                .resources
+                .allow
+                .iter()
+                .chain(&host.resources.deny)
+                .any(|rule| {
+                    rule.kind != crate::ResourceKind::Device
+                        || rule.access.kind() != rule.kind
+                        || !rule.path.starts_with("/dev")
+                        || !crate::remote::valid_rule_path(&rule.path)
+                })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected valid remote HTTP rules outside the DNS port and device paths under /dev",
+            ));
+        }
+        if !crate::remote::valid_entry(names)
+            || host.workspace.as_ref().is_some_and(|path| {
+                path.starts_with(".")
+                    || crate::contains_glob_syntax(&path.to_string_lossy())
+                    || !crate::remote::valid_rule_path(path)
+            })
+            || host.group_deny.iter().any(|path| {
+                path == std::path::Path::new("~")
+                    || path.starts_with(".")
+                    || crate::contains_glob_syntax(&path.to_string_lossy())
+                    || !crate::remote::valid_rule_path(path)
+            })
+            || host
+                .filesystem
+                .allow
+                .iter()
+                .chain(&host.filesystem.deny)
+                .any(|rule| !crate::remote::valid_rule_path(&rule.path))
+            || host
+                .network
+                .direct
+                .allow
+                .iter()
+                .chain(&host.network.direct.deny)
+                .any(|rule| rule.port == 0 || !crate::remote::valid_endpoint(&rule.host))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "remote hosts require valid destinations, paths rooted at /, ~/ or ./, a literal \
+                 workspace or group source and valid network endpoints",
+            ));
+        }
+    }
     if policy_rule_count(&policy) > MAX_POLICY_RULES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -819,7 +893,16 @@ pub fn policy_json(policy: &Policy) -> serde_json::Result<String> {
         push_pretty_rules(&mut json, "deny", &policy.secrets.deny)?;
     }
 
-    json.push_str("\n  }\n}");
+    json.push_str("\n  }");
+    if !policy.remote_hosts.is_empty() {
+        json.push_str(",\n  \"remote_hosts\": ");
+        json.push_str(&serde_json::to_string(&policy.remote_hosts)?);
+    }
+    if !policy.ssh_keys.is_empty() {
+        json.push_str(",\n  \"ssh_keys\": ");
+        json.push_str(&serde_json::to_string(&policy.ssh_keys)?);
+    }
+    json.push_str("\n}");
     Ok(json)
 }
 
@@ -1519,5 +1602,44 @@ mod tests {
         std::fs::write(&no_http, raw).expect("write file");
         let _ = load_policy(&no_http, None, None);
         assert_eq!(std::fs::read_to_string(&no_http).expect("read"), raw);
+    }
+
+    fn write_policy_text(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().expect("policy parent")).expect("create directory");
+        std::fs::write(path, text).expect("write policy");
+    }
+
+    #[test]
+    fn a_project_policy_never_supplies_another_projects_workspace() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let root_a = tmp.path().join("a");
+        let root_b = tmp.path().join("b");
+        let file_a = root_a.join(".agent-sandbox/policy.json");
+        let file_b = root_b.join(".agent-sandbox/policy.json");
+        write_policy_text(
+            &file_a,
+            r#"{"remote_hosts":{"worker":{"workspace":"/srv/a"}}}"#,
+        );
+        write_policy_text(
+            &file_b,
+            r#"{"remote_hosts":{"worker":{"workspace":"/srv/b"}}}"#,
+        );
+        let workspace = |file: &Path, root: &Path| {
+            load_policy_stamped(file, None, Some(root))
+                .policy
+                .remote_hosts
+                .get("worker")
+                .and_then(|host| host.workspace.clone())
+        };
+
+        assert_eq!(workspace(&file_a, &root_a), Some("/srv/a".into()));
+        assert_eq!(workspace(&file_b, &root_b), Some("/srv/b".into()));
+        assert_eq!(workspace(&file_a, &root_b), None);
+        assert_eq!(workspace(&file_b, &root_a), None);
+
+        let link = root_b.join(".agent-sandbox/packages/pkg.json");
+        std::fs::create_dir_all(link.parent().expect("link parent")).expect("create directory");
+        std::os::unix::fs::symlink(&file_a, &link).expect("link the other project's policy");
+        assert_eq!(workspace(&link, &root_b), None);
     }
 }

@@ -578,6 +578,8 @@ pub struct PendingSecret {
 /// Kind of a pending approval request, mirroring the [`Pending`] variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKind {
+    /// Remote host or SSH agent filter.
+    Remote,
     /// Elevation approval request.
     Elevation,
 
@@ -603,6 +605,8 @@ pub enum PendingKind {
 /// Pending approval awaiting a policy decision.
 #[derive(Clone)]
 pub enum Pending {
+    /// Remote host or SSH agent filter.
+    Remote(super::remote::PendingRemote),
     /// Privileged command request.
     Elevation(PendingElevation),
 
@@ -637,6 +641,7 @@ impl Pending {
             Self::Resource(_) => PendingKind::Resource,
             Self::Dbus(_) => PendingKind::Dbus,
             Self::Secret(_) => PendingKind::Secret,
+            Self::Remote(_) => PendingKind::Remote,
         }
     }
 
@@ -651,6 +656,7 @@ impl Pending {
             Self::Resource(p) => &p.id,
             Self::Dbus(p) => &p.id,
             Self::Secret(p) => &p.id,
+            Self::Remote(p) => &p.id,
         }
     }
 
@@ -665,6 +671,7 @@ impl Pending {
             Self::Resource(p) => p.created_at,
             Self::Dbus(p) => p.created_at,
             Self::Secret(p) => p.created_at,
+            Self::Remote(p) => p.created_at,
         }
     }
 
@@ -679,6 +686,7 @@ impl Pending {
             Self::Resource(p) => p.ctx.paths.cwd(),
             Self::Dbus(p) => p.ctx.paths.cwd(),
             Self::Secret(p) => p.ctx.paths.cwd(),
+            Self::Remote(p) => p.ctx.paths.cwd(),
         }
     }
 
@@ -693,6 +701,7 @@ impl Pending {
             Self::Resource(p) => p.ctx.paths.home(),
             Self::Dbus(p) => p.ctx.paths.home(),
             Self::Secret(p) => p.ctx.paths.home(),
+            Self::Remote(p) => p.ctx.paths.home(),
         }
     }
 
@@ -707,6 +716,7 @@ impl Pending {
             Self::Resource(p) => p.ctx.paths.project_root(),
             Self::Dbus(p) => p.ctx.paths.project_root(),
             Self::Secret(p) => p.ctx.paths.project_root(),
+            Self::Remote(p) => p.ctx.paths.project_root(),
         }
     }
 
@@ -721,6 +731,7 @@ impl Pending {
             Self::Resource(p) => p.ctx.sandbox_session_id.as_deref(),
             Self::Dbus(p) => p.ctx.sandbox_session_id.as_deref(),
             Self::Secret(p) => p.ctx.sandbox_session_id.as_deref(),
+            Self::Remote(p) => p.ctx.sandbox_session_id.as_deref(),
         }
     }
 
@@ -736,6 +747,7 @@ impl Pending {
             Self::Resource(p) => Some(&p.ctx),
             Self::Dbus(p) => Some(&p.ctx),
             Self::Secret(p) => Some(&p.ctx),
+            Self::Remote(p) => Some(&p.ctx),
         }
     }
 }
@@ -803,6 +815,11 @@ impl From<&Pending> for PendingSummary {
                 package: dbus.ctx.package.clone(),
             },
 
+            Pending::Remote(p) => Self::Remote {
+                id: p.id.clone(),
+                request: p.key.request.clone(),
+                package: p.ctx.package.clone(),
+            },
             Pending::Secret(secret) => Self::Secret {
                 id: secret.id.clone(),
                 request: secret.request.clone(),

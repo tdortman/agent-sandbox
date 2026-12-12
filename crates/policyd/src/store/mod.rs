@@ -20,6 +20,7 @@ mod pending;
 pub(crate) mod persist;
 mod prompt_queue;
 mod proxy;
+pub(crate) mod remote;
 #[cfg(test)]
 mod replay_tests;
 mod resource;

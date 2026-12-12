@@ -49,14 +49,29 @@ pub fn merge_layers(layers: &[Policy]) -> Policy {
         return entry.merged.clone();
     }
 
-    let merged = Policy {
+    let mut merged = Policy {
         network: merge_network(layers),
         sudo: merge_sudo(layers),
         filesystem: merge_filesystem(layers),
         resources: merge_resources(layers),
         dbus: merge_dbus(layers),
         secrets: merge_secrets(layers),
+        ..Policy::default()
     };
+    for layer in layers {
+        for (names, remote) in &layer.remote_hosts {
+            merged
+                .remote_hosts
+                .entry(names.clone())
+                .or_default()
+                .merge(remote);
+        }
+        merged
+            .ssh_keys
+            .allow
+            .extend_from_slice(&layer.ssh_keys.allow);
+        merged.ssh_keys.deny.extend_from_slice(&layer.ssh_keys.deny);
+    }
 
     if let Ok(mut cache) = MERGED.lock() {
         if cache.len() >= CAPACITY {

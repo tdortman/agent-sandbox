@@ -64,7 +64,7 @@ pub fn prompt(session_id: Option<&str>, origin: Origin, request: ResourceRequest
     }
 }
 
-fn resource_presentation(
+pub(super) fn resource_presentation(
     access: ResourceAccess,
     kind: ResourceKind,
     path: &Path,

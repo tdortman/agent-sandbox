@@ -44,7 +44,7 @@ pub fn prompt(session_id: Option<&str>, origin: Origin, request: HttpRequest) ->
     }
 }
 
-fn http_presentation(request: &HttpRequest) -> ApprovalFormPresentation {
+pub(super) fn http_presentation(request: &HttpRequest) -> ApprovalFormPresentation {
     ApprovalFormPresentation::new(
         format!("Allow this {} request?", request.method.as_str()),
         request.url.to_string(),
