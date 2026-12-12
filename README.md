@@ -12,6 +12,7 @@ Run untrusted programs inside a bubblewrap jail on NixOS. Unknown operations blo
 | Resources | Gates Unix-socket operations and device access under `/dev`. `connect` and `send` are separate permissions. |
 | Sudo | Prompts before a command runs as root on the host. A rule such as `["bash"]` grants unrestricted root execution. |
 | D-Bus | Filters session and system bus calls through a per-sandbox relay. |
+| Remote hosts | Applies the file, device, and network gates to commands that a sandbox runs on other machines over SSH. |
 
 ## Binary cache
 
@@ -293,6 +294,60 @@ Filesystem paths, network hosts, HTTP URLs, and D-Bus target string fields accep
   }
 }
 ```
+
+## Remote hosts
+
+A sandboxed program can also run commands on other machines over SSH. Enable the broker and list each host. An entry permits noninteractive SSH commands and SFTP, and nothing else. Files, devices under `/dev`, and network destinations on the remote machine need rules or your approval, as they do locally.
+
+```nix
+agent-sandbox = {
+  enable = true;
+  gates.filesystem.enable = true;
+  gates.resources.enable = true;
+  network.enable = true;
+  remoteHosts.enable = true;
+  policy.remoteHosts.worker = {
+    filesystem.allow = [
+      { path = "/data/input"; access = "read"; }
+      { path = "/data/build"; access = "read_write"; }
+    ];
+    network.http.allow = [
+      { methods = [ "GET" "HEAD" ]; url = "https://registry.example.org/packages"; }
+    ];
+  };
+};
+```
+
+Run `ssh worker 'cat /data/input/report'` inside a wrapped package. When the remote command needs access that no rule covers, it and its children stop until you decide in the local approval UI. HTTP and HTTPS requests from the remote machine pass through the same proxy as local ones.
+
+In the host's `~/.ssh/config`, give `worker` and each jump host an explicit `IdentityFile` and `IdentitiesOnly yes`, and verify their host keys outside the sandbox first. The remote account needs a writable home that permits execution, `/bin/sh`, GNU coreutils, and a kernel with Landlock ABI 6 or later and seccomp user notification. The broker uploads its helper over SSH, so you install nothing on the remote machine.
+
+Rules can also go under `remote_hosts` in any of the [policy layers](#policy). They use the same glob syntax as local rules, and a path may start with `~/` for the SSH login user's home directory.
+
+In **Save rule for**, enter a destination or a glob that matches it. For example, `{kraken*,monster*}` shares the rule across matching SSH aliases, including those you declare later. A glob alone never adds a host.
+
+Set the remote workspace in the **local project's** `.agent-sandbox/policy.json` or `.agent-sandbox/packages/<package>.json`:
+
+```json
+{
+  "remote_hosts": {
+    "worker": {
+      "workspace": "~/Projects/bench",
+      "filesystem": { "allow": [{ "path": "./results/**", "access": "read" }] }
+    }
+  }
+}
+```
+
+Use the remote directory's real path, not a symlink. Changing directories does not move `./`. The workspace grants no access by itself. Missing or conflicting roots block operations that need them. Project approvals keep `./`; saving the example rule **Everywhere** writes `~/Projects/bench/results/**` instead. User and system policies accept `~/` and absolute paths, not `workspace` or `./`.
+
+The proxy checks the first bytes of TCP streams on any port, except DNS to a configured resolver. It checks HTTP requests by method and URL. For other TCP streams, it checks the destination before it connects upstream. Ports 80, 443 and ports named by HTTP rules refuse raw TCP. In the prompt, **Host rule** selects the outbound destination. **Save rule for** selects the SSH machines the rule applies to.
+
+Remote builds can create symlinks to approved targets, update timestamps, truncate regular files, set execute bits and remove permissions. They cannot add read or write permissions or move whole directories.
+
+Remote clock pausing is off by default, even when local clock pausing is on. Set `agent-sandbox.remoteHosts.pauseClockWhileFrozen = true` to exclude approval waits from remote commands' monotonic and boot-time clock reads and absolute sleeps on those clocks. Each clock read adds a supervisor round trip, so leave it off for timing-sensitive benchmarks. It does not pause wall time, kernel socket timeouts, or SFTP clocks.
+
+Interactive logins, forwarding, and arbitrary SSH options are refused. The gates cover processes started through the broker, not other sessions on the remote machine.
 
 ## D-Bus
 

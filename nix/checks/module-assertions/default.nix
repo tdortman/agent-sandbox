@@ -889,6 +889,7 @@ let
         };
       in
       failedModuleMessages system == [ ]
+      && !system.config.agent-sandbox.remoteHosts.pauseClockWhileFrozen
       && builtins.elem "agent_sandbox_timens" system.config.boot.kernelModules
       && lib.hasInfix "--pause-clock-while-frozen" system.config.systemd.services.agent-sandbox-policy.serviceConfig.ExecStart;
 

@@ -276,6 +276,8 @@ let
       policyTimeout = lib.max network.policyTimeout (
         policy.approvalTimeout + lib.min policy.approvalTimeout 60.0 + 5.0
       );
+
+      remoteHosts = rootCfg.remoteHosts.enable or false;
     };
   nvidiaSetupScript = bindDevices: ''
     ${lib.optionalString bindDevices ''
@@ -303,7 +305,8 @@ let
   '';
   packageHasPolicy =
     value:
-    value.policy.network.direct.allow != [ ]
+    (value.policy.remoteHosts or { }) != { }
+    || value.policy.network.direct.allow != [ ]
     || value.policy.network.direct.deny != [ ]
     || value.policy.network.http.allow != [ ]
     || value.policy.network.http.deny != [ ]
@@ -585,6 +588,7 @@ let
             ${unlessExported}
             case "$_asbx_name" in
               TMPDIR|TEMP|TMP|PATH) continue ;;
+              ${lib.optionalString remoteEnabled "SSH_AUTH_SOCK|SSH_AGENT_PID|KRB5CCNAME) continue ;;"}
             esac
             _asbx_val="''${!_asbx_name}"
             # The shell level an exec'd child sees is one below this shell's.
@@ -593,6 +597,14 @@ let
           done
 
           ${policyScript}
+          ${lib.optionalString remoteEnabled ''
+            _asbx_ssh=/run/user/$UID/agent-sandbox-ssh
+            if [[ ! -S "$_asbx_ssh/remote.sock" || ! -S "$_asbx_ssh/agent.sock" || ! -S ${lib.escapeShellArg policySocket} ]]; then
+              echo "agent-sandbox: SSH broker or policy socket missing" >&2
+              exit 1
+            fi
+            RUNTIME_ARGS+=(--setenv SSH_AUTH_SOCK "$_asbx_ssh/agent.sock")
+          ''}
           ${registerSandboxScript}
           ${dbusScript}
           ${dnsScript}
@@ -1095,6 +1107,7 @@ let
               fi
             fi
           '';
+      remoteEnabled = runtime != null && (runtime.remoteHosts or false);
       # Rebind explicit narrow /run/* mounts configured by the package
       # definition. Skip the broad /run path so the host's runtime sockets
       # stay hidden by the surrounding tmpfs.
@@ -1133,7 +1146,8 @@ let
         ++ lib.optional (runtime != null && (proxyMode || runtime.policyContext)) sandboxSharedDir;
       sandboxPathStr = lib.makeBinPath sandboxPkgsList;
       sandboxPkgsList = lib.unique (
-        [ applicationPackage ]
+        lib.optional remoteEnabled sshFront
+        ++ [ applicationPackage ]
         ++ fuseShim
         ++ commonPkgs
         ++ extraPkgs'
@@ -1174,6 +1188,16 @@ let
               exec ${scopeLaunchPrefix}${lib.getExe launcher} "$@"
             '';
           };
+      sshFront = pkgs.runCommand "agent-sandbox-ssh-front" { } ''
+        mkdir -p "$out/bin"
+        for tool in ssh scp sftp; do
+          cat >"$out/bin/$tool" <<EOF
+        #!${pkgs.runtimeShell}
+        exec ${pkgs.python3}/bin/python3 -I ${policyPkg}/libexec/agent-sandbox/front.py $tool ${pkgs.openssh}/bin $out/bin/ssh "\$@"
+        EOF
+          chmod +x "$out/bin/$tool"
+        done
+      '';
       staticAllowJsonArg = lib.escapeShellArg (builtins.toJSON staticAllowRules);
       staticAllowRules = [
         {

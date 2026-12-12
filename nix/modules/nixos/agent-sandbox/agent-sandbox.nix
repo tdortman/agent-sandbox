@@ -436,6 +436,8 @@ let
             };
           };
 
+          remoteHosts = remoteHostsOption;
+
           resources = {
             allow = lib.mkOption {
               type = lib.types.listOf resourceRuleType;
@@ -521,6 +523,7 @@ let
         deny = map (r: { inherit (r) argv; }) policy.sudo.deny;
       };
     }
+    // lib.optionalAttrs (policy.remoteHosts != { }) { remote_hosts = policy.remoteHosts; }
     // lib.optionalAttrs (policy.filesystem.allow != [ ] || policy.filesystem.deny != [ ]) {
       filesystem = {
         allow = map (r: { inherit (r) access path; }) policy.filesystem.allow;
@@ -574,6 +577,65 @@ let
     ''
   );
   policyPkg = flake.package "agent-sandbox";
+  remoteFilesystemRuleType = lib.types.addCheck filesystemRuleType (
+    rule:
+    lib.assertMsg (
+      !lib.hasPrefix "./" rule.path
+    ) "Remote ./ paths require a workspace in the project's .agent-sandbox policy."
+  );
+  remoteHostsOption = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.submodule {
+        options = {
+          deny = ruleList (
+            lib.types.enum [
+              "exec"
+              "sftp"
+            ]
+          );
+
+          filesystem = {
+            allow = ruleList remoteFilesystemRuleType;
+            deny = ruleList remoteFilesystemRuleType;
+          };
+
+          group_deny = ruleList lib.types.str;
+
+          network = {
+            direct = {
+              allow = ruleList ruleType;
+              deny = ruleList ruleType;
+            };
+
+            http = {
+              allow = lib.mkOption (httpRules // { apply = map httpRuleJson; });
+              deny = lib.mkOption (httpRules // { apply = map httpRuleJson; });
+            };
+          };
+
+          resources = {
+            allow = ruleList resourceRuleType;
+            deny = ruleList resourceRuleType;
+          };
+        };
+      }
+    );
+
+    default = { };
+    description = "SSH destinations or space-separated groups with remote file and egress rules. Glob keys share rules across declared destinations.";
+  };
+  remoteSocket = name: {
+    socketConfig = {
+      DirectoryMode = "0700";
+      FileDescriptorName = name;
+      ListenStream = "%t/agent-sandbox-ssh/${name}.sock";
+      PassCredentials = true;
+      Service = "agent-sandbox-remote.service";
+      SocketMode = "0600";
+    };
+
+    wantedBy = [ "sockets.target" ];
+  };
   resourceAccessType = lib.types.enum [
     "connect"
     "send"
@@ -604,6 +666,12 @@ let
       };
     };
   };
+  ruleList =
+    type:
+    lib.mkOption {
+      type = lib.types.listOf type;
+      default = [ ];
+    };
   ruleType = lib.types.submodule {
     options = {
       host = lib.mkOption { type = lib.types.str; };
@@ -1295,6 +1363,8 @@ in
         '';
       };
 
+      remoteHosts = remoteHostsOption;
+
       resources = {
         declarativeAllow = lib.mkOption {
           type = lib.types.listOf resourceRuleType;
@@ -1361,6 +1431,16 @@ in
       };
     };
 
+    remoteHosts = {
+      enable = lib.mkEnableOption "brokered SSH with remote filesystem and network decisions";
+
+      pauseClockWhileFrozen = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Exclude approval waits from remote command clock reads and absolute monotonic sleeps. This adds a supervisor round trip per clock read.";
+      };
+    };
+
     sudoPolicy = lib.mkOption {
       type = lib.types.enum [
         "deny"
@@ -1387,6 +1467,10 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = cfg.remoteHosts.enable -> cfg.network.enable && cfg.gates.resources.enable;
+        message = "agent-sandbox.remoteHosts.enable requires network.enable and gates.resources.enable";
+      }
       {
         # Sandboxes bind the shared directory, so the host control socket must
         # live outside it.
@@ -1591,11 +1675,57 @@ in
       })
     ];
 
-    systemd.services.agent-sandbox-policy.environment = lib.mkIf cfg.gates.filesystem.enable {
-      # policyd reads this for its --fs-ignore-static-allows flag and
-      # forwards it on the fsmon command line.
-      AGENT_SANDBOX_FS_IGNORE_STATIC_ALLOWS =
-        if cfg.gates.filesystem.ignoreStaticAllows then "true" else "false";
+    systemd = {
+      services.agent-sandbox-policy.environment = lib.mkIf cfg.gates.filesystem.enable {
+        # policyd reads this for its --fs-ignore-static-allows flag and
+        # forwards it on the fsmon command line.
+        AGENT_SANDBOX_FS_IGNORE_STATIC_ALLOWS =
+          if cfg.gates.filesystem.ignoreStaticAllows then "true" else "false";
+
+        AGENT_SANDBOX_REMOTE_HOSTS = lib.mkIf cfg.remoteHosts.enable "1";
+      };
+
+      user = lib.mkIf cfg.remoteHosts.enable {
+        services.agent-sandbox-remote = {
+          after = [
+            "agent-sandbox-remote.socket"
+            "agent-sandbox-ssh-agent.socket"
+          ];
+
+          requires = [
+            "agent-sandbox-remote.socket"
+            "agent-sandbox-ssh-agent.socket"
+          ];
+
+          serviceConfig = {
+            ExecStart = "${
+              pkgs.python3.withPackages (ps: [
+                ps.cryptography
+              ])
+            }/bin/python3 -I ${policyPkg}/libexec/agent-sandbox/broker.py";
+
+            NoNewPrivileges = true;
+            UMask = "0077";
+          };
+
+          environment = {
+            AGENT_SANDBOX_POLICY_SOCKET = cfg.policy.socketPath;
+            AGENT_SANDBOX_REMOTE_PAUSE_CLOCK = lib.mkIf cfg.remoteHosts.pauseClockWhileFrozen "1";
+            AGENT_SANDBOX_REMOTE_PROXY = "${policyPkg}/bin/agent-sandbox-proxy";
+            SSL_CERT_FILE = lib.mkDefault "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          };
+
+          path = [
+            pkgs.openssh
+            pkgs.coreutils
+          ];
+        };
+
+        sockets = {
+          agent-sandbox-remote = remoteSocket "remote";
+          agent-sandbox-ssh-agent = remoteSocket "agent";
+        };
+      };
     };
 
     warnings =

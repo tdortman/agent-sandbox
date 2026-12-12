@@ -75,6 +75,15 @@ let
     name = "agent-sandbox-source";
     path = inputs.self;
   };
+  supervisor =
+    arch: cross:
+    let
+      cc = target.stdenv.cc;
+      target = if pkgs.stdenv.hostPlatform.parsed.cpu.name == arch then pkgs.pkgsStatic else cross;
+    in
+    pkgs.runCommand "agent-sandbox-remote-${arch}" { } ''
+      ${cc}/bin/${cc.targetPrefix}gcc -static -std=gnu11 -O2 -s -Wall -Wextra -Werror ${./remote/supervisor.c} -o "$out"
+    '';
   workspacePackage = (fromTOML (builtins.readFile "${src}/Cargo.toml")).workspace.package;
 
 in
@@ -116,6 +125,13 @@ rust.rustPlatform.buildRustPackage {
   ];
 
   postInstall = ''
+    install -Dm644 ${./remote/broker.py} $out/libexec/agent-sandbox/broker.py
+    install -Dm644 ${./remote/remote_proxy.py} $out/libexec/agent-sandbox/remote_proxy.py
+    install -Dm644 ${./remote/front.py} $out/libexec/agent-sandbox/front.py
+    ln -s ${supervisor "x86_64" pkgs.pkgsCross.musl64} $out/libexec/agent-sandbox/remote-x86_64
+    ln -s ${supervisor "aarch64" pkgs.pkgsCross.aarch64-multiplatform-musl} $out/libexec/agent-sandbox/remote-aarch64
+    ln -s ../libexec/agent-sandbox/remote-${pkgs.stdenv.hostPlatform.parsed.cpu.name} $out/bin/agent-sandbox-remote
+
     # Copy the Qt dialog helper into the package.
     cp ${qtDialog}/bin/agent-sandbox-qt-dialog $out/bin/
 

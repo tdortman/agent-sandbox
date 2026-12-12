@@ -689,6 +689,9 @@ in
               deny = map (r: { inherit (r) argv; }) rootCfg.policy.sudo.declarativeDeny;
             };
           }
+          // lib.optionalAttrs (rootCfg.policy.remoteHosts != { }) {
+            remote_hosts = rootCfg.policy.remoteHosts;
+          }
           // lib.optionalAttrs rootCfg.policy.dbus.enable {
             dbus = {
               allow = map dbusRuleJson rootCfg.policy.dbus.declarativeAllow;
