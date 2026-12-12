@@ -406,7 +406,7 @@ pub(super) fn process_cgroup(pid: u32) -> Result<PathBuf, CgroupFreezeError> {
     Ok(Path::new(CGROUP_ROOT).join(relative.trim_start_matches('/')))
 }
 
-/// The cgroup of `pid` when it is an agent sandbox scope.
+/// The cgroup of `pid` when it is a sandbox scope.
 pub(super) fn agent_scope_cgroup(pid: u32) -> Option<PathBuf> {
     process_cgroup(pid).ok().filter(|path| is_agent_scope(path))
 }

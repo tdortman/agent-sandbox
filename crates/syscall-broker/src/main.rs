@@ -40,7 +40,7 @@ use tracing::{debug, warn};
 #[command(
     name = "agent-sandbox-syscall-broker",
     version,
-    about = "Host-side seccomp user-notification broker for sandboxed agents",
+    about = "Host-side seccomp user-notification broker for sandboxed programs",
     long_about = r"Runs OUTSIDE the sandbox (typically as the child of `agent-sandbox-syscall-arm`) and consumes the seccomp user-notification file descriptor the arm inherited from its parent.
 For each notification the broker asks policyd whether the target syscall is allowed, then writes a `SECCOMP_IOCTL_NOTIF_SEND` continue response with the chosen errno (or success).
 Optionally supervises the sandbox child PID and exits when the child does, tearing the listener down with it.

@@ -1,4 +1,4 @@
-//! Seccomp user-notification broker for the agent sandbox.
+//! Seccomp user-notification broker for the sandbox.
 //!
 //! This crate owns the kernel-facing side of syscall mediation: it defines
 //! the seccomp notification ioctls and their `repr(C)` structs, classifies

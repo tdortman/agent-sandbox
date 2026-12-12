@@ -877,7 +877,7 @@ let
             _asbx_sd_status=$?
           fi
           if [[ "$_asbx_sd_status" -ne 0 ]]; then
-            echo "agent-sandbox: cannot join network namespace ${lib.escapeShellArg network.netnsName}: the launching process set NoNewPrivileges and the systemd user service fallback failed. Launch the sandboxed agent without NoNewPrivileges, or ensure a systemd user session is running." >&2
+            echo "agent-sandbox: cannot join network namespace ${lib.escapeShellArg network.netnsName}: the launching process set NoNewPrivileges and the systemd user service fallback failed. Launch the sandbox without NoNewPrivileges, or ensure a systemd user session is running." >&2
           fi
           exit "$_asbx_sd_status"
         fi

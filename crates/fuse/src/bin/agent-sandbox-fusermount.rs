@@ -26,7 +26,7 @@ const COMM_FD_ENV: &str = "_FUSE_COMMFD";
 #[command(
     name = "fusermount3",
     disable_version_flag = true,
-    about = "Mount and unmount FUSE filesystems for the agent sandbox"
+    about = "Mount and unmount FUSE filesystems for the sandbox"
 )]
 struct Cli {
     /// Mount options, comma separated.

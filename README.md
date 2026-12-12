@@ -1,6 +1,6 @@
 # agent-sandbox
 
-Run AI agent CLIs inside a bubblewrap jail on NixOS. Unknown operations block until you approve them, or fail outright when `agent-sandbox.policy.interactiveApproval = false`.
+Run untrusted programs inside a bubblewrap jail on NixOS. Unknown operations block until you approve them, or fail outright when `agent-sandbox.policy.interactiveApproval = false`.
 
 ## What it gates
 
@@ -83,7 +83,7 @@ An entry is an executable name, or an attribute set with `name` and that executa
 
 ## Package launch hooks and arguments
 
-Each package's `launchHook.sandboxed` runs Bash right before the sandboxed executable starts, inside the sandbox. It defaults to an empty string and leaves the caller's environment and other packages untouched. In the `omp` example above, the hook keeps data in `~/.omp/agent` and prepends compiler runtime libraries to `LD_LIBRARY_PATH` without dropping existing entries. The sandbox inherits the caller's environment variables, credentials included. Unset any the agent should not see before you launch it.
+Each package's `launchHook.sandboxed` runs Bash right before the sandboxed executable starts, inside the sandbox. It defaults to an empty string and leaves the caller's environment and other packages untouched. In the `omp` example above, the hook keeps data in `~/.omp/agent` and prepends compiler runtime libraries to `LD_LIBRARY_PATH` without dropping existing entries. The sandbox inherits the caller's environment variables, credentials included. Unset any the program should not see before you launch it.
 
 To pass fixed arguments before caller arguments, set `launchArgs.sandboxed`:
 
@@ -229,7 +229,7 @@ Policy layers load in this order, and denies take precedence across all layers:
 
 Package layers apply only to sandbox instances attributed to that package. Runtime decisions apply after the file layers. The `global`, `global package`, `project`, and `project package` scopes write their rule back to a policy file. The `once` and `session` scopes keep their decision in memory for the current request or session.
 
-Before the agent starts, the launcher registers the sandbox instance with `policyd` and fixes its package and project root. If registration fails, the sandbox does not start. `policyd` keeps registrations across its own restarts and verifies each one against the launcher process before reusing it. Nothing inside the sandbox can change its package or project root. `policyd` ignores environment variables from inside the sandbox, and naming another sandbox's session ID grants none of that sandbox's state.
+Before the program starts, the launcher registers the sandbox instance with `policyd` and fixes its package and project root. If registration fails, the sandbox does not start. `policyd` keeps registrations across its own restarts and verifies each one against the launcher process before reusing it. Nothing inside the sandbox can change its package or project root. `policyd` ignores environment variables from inside the sandbox, and naming another sandbox's session ID grants none of that sandbox's state.
 
 `once` and `session` runtime decisions belong only to the sandbox instance that triggered them. The short-lived verdicts `policyd` caches for a second or two follow the same rule. An approval in one sandbox never answers the same request from another, and two sandboxes asking for the same operation get separate prompts. A request from outside any sandbox instance never inherits approvals given inside one.
 
@@ -302,7 +302,7 @@ Destination, object path, interface, member, and signature accept glob patterns,
 
 For a few well-known methods the relay also reads the arguments that name what the call acts on. These are the bus name passed to `StartServiceByName`, `GetNameOwner`, and the other name queries of `org.freedesktop.DBus`, and the interface and property passed to `Get`, `Set`, and `GetAll` of `org.freedesktop.DBus.Properties`. A rule matches them with `"arguments": ["org.example.Interface", "*"]`, one glob per argument, and a rule without `arguments` matches any. An approval prompt gives each argument a field of its own. Enter `*` in a field to allow any value for that argument. No other argument leaves the relay, so a prompt or a rule never holds payload.
 
-Inside the sandbox, `xdg-open` and `$BROWSER` open URLs in the host browser through the desktop portal, so allow `org.freedesktop.portal.OpenURI.OpenURI` in session policy. When a URL carries an OAuth `redirect_uri` on host loopback, `policyd` forwards that port into the sandbox for up to five minutes so the login callback reaches the agent.
+Inside the sandbox, `xdg-open` and `$BROWSER` open URLs in the host browser through the desktop portal, so allow `org.freedesktop.portal.OpenURI.OpenURI` in session policy. When a URL carries an OAuth `redirect_uri` on host loopback, `policyd` forwards that port into the sandbox for up to five minutes so the login callback reaches the program.
 
 In Home Manager, import `inputs.agent-sandbox.homeModules.agent-sandbox` and set `agent-sandbox.tern-oauth.enable = true`. Without Home Manager, run `tern plugin install ./integrations/tern-oauth`. For Luau completions in Zed, run `tern plugin types integrations/tern-oauth`.
 
@@ -316,18 +316,18 @@ The mountpoint must be a directory the sandbox user owns, reached without symlin
 
 `agent-sandbox-ui` shows the packaged Qt dialog and falls back to `zenity`. Dialogs open one at a time in the order requests arrived. On systems without a graphical UI, use `agent-sandbox-approve`.
 
-While a filesystem, resource, network, HTTP, D-Bus, or sudo prompt is open, `policyd` freezes the requesting sandbox's systemd scope so the agent stays paused until you decide. An approved sudo command runs after the sandbox thaws. If `policyd` cannot freeze the sandbox, it blocks the request instead of prompting.
+While a filesystem, resource, network, HTTP, D-Bus, or sudo prompt is open, `policyd` freezes the requesting sandbox's systemd scope so the program stays paused until you decide. An approved sudo command runs after the sandbox thaws. If `policyd` cannot freeze the sandbox, it blocks the request instead of prompting.
 
 A frozen sandbox stops running, but its `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` clocks keep ticking. Without clock pausing, a QUIC idle timer or a DevTools wait can expire the moment you answer. Set `agent-sandbox.policy.pauseClockWhileFrozen = true` to give every sandbox its own time namespace. Just before thawing the scope, `policyd` rewinds that namespace by the time spent frozen. `policyd` counts from the moment the kernel reports the scope frozen, or from one second after the freeze request if the kernel never reports it. Enabling `pauseClockWhileFrozen` loads the out-of-tree `agent_sandbox_timens` kernel module, built for `boot.kernelPackages`, and requires Linux 6.18 or newer with `CONFIG_TIME_NS` and `network.enable`. NixOS loads kernel modules from the booted system, so after you enable the option on a running system the module first loads at the next boot. Until then `policyd` logs an error and sandboxes see the frozen time. If the switch kept the running kernel, `modprobe -d /run/current-system/kernel-modules agent_sandbox_timens` run as root loads it right away. The kernel module and `policyd` must come from the same revision. Wall-clock time still advances. A sleep or timer armed before the freeze keeps its original deadline, so it can fire early by up to the frozen duration.
 
-When a systemd user manager is reachable, each sandbox instance runs in its own systemd scope. When the launcher exits, `policyd` kills every process left in that scope, including daemons that the agent detached. A sandbox started without a user manager runs unscoped, and `policyd` logs that it cannot clean up leftover processes.
+When a systemd user manager is reachable, each sandbox instance runs in its own systemd scope. When the launcher exits, `policyd` kills every process left in that scope, including daemons that the program detached. A sandbox started without a user manager runs unscoped, and `policyd` logs that it cannot clean up leftover processes.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Agent["Sandboxed agent"] --> Gates["Namespace and kernel gates"]
-    Agent --> Relay["Session D-Bus relay"]
+    Program["Sandboxed program"] --> Gates["Namespace and kernel gates"]
+    Program --> Relay["Session D-Bus relay"]
     Gates <--> Policy["policyd"]
     Relay <--> Policy
     Policy <--> UI["Approval UI"]

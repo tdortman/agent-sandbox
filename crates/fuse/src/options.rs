@@ -78,7 +78,7 @@ pub enum OptionError {
     Unknown(String),
 
     /// The option needs privilege the sandbox does not have.
-    #[error("option '{0}' is not permitted in the agent sandbox")]
+    #[error("option '{0}' is not permitted in the sandbox")]
     Privileged(String),
 
     /// The option is known but its value is not acceptable.

@@ -1,6 +1,6 @@
 {
 
-  description = "Policy stack and NixOS module for sandboxed AI agent CLIs";
+  description = "Policy stack and NixOS module for sandboxing programs";
 
   outputs =
     inputs:

@@ -104,11 +104,11 @@ EXAMPLES:
 # Join the sandbox netns and exec python3. The `--` is optional.
 agent-sandbox-enter sandbox-netns-1 /usr/bin/python3 -i
 
-# Join the default netns and exec a wrapped agent.
-agent-sandbox-enter default-netns /home/user/bin/my-agent --verbose
+# Join the default netns and exec a wrapped program.
+agent-sandbox-enter default-netns /home/user/bin/my-program --verbose
 
-# Join the netns and run the agent in its own time namespace.
-agent-sandbox-enter --new-time-namespace sandbox-netns-1 /home/user/bin/my-agent"
+# Join the netns and run the program in its own time namespace.
+agent-sandbox-enter --new-time-namespace sandbox-netns-1 /home/user/bin/my-program"
 )]
 struct Cli {
     /// Unshare a fresh time namespace after joining the netns, so the command

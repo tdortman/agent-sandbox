@@ -9,7 +9,7 @@ let
   body =
     if policy == "deny" then
       ''
-        echo "sudo is disabled in the agent sandbox." >&2
+        echo "sudo is disabled in the sandbox." >&2
         exit 1
       ''
     else if policy == "approve" then
@@ -34,7 +34,7 @@ pkgs.writeShellApplication {
           break
           ;;
         -*)
-          echo "sudo: option $1 is not supported in the agent sandbox" >&2
+          echo "sudo: option $1 is not supported in the sandbox" >&2
           exit 1
           ;;
         *) break ;;

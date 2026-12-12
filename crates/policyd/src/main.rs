@@ -17,8 +17,8 @@ const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 #[command(
     name = "agent-sandbox-policyd",
     version,
-    about = "Policy daemon that brokers prompts between sandboxed agents and host UI clients",
-    long_about = r"Long-lived policy daemon for the agent sandbox stack.
+    about = "Policy daemon that brokers prompts between sandboxed programs and host UI clients",
+    long_about = r"Long-lived policy daemon for the sandbox stack.
 
 Listens on a host-side Unix socket for UI clients (agent-sandbox-approve, agent-sandbox-ui) and on a separate sandbox-side socket for components running inside the bwrap mount namespace (agent-sandbox-nfq, agent-sandbox-syscall-arm, agent-sandbox-fs-arm).
 Merges declarative policy, per-project policy, and per-session rules into a unified verdict store, then answers Check/Elevate/Filesystem requests and prompts the user for interactive approvals.

@@ -30,8 +30,8 @@ EXAMPLES:
 # Start the monitor, then exec python3. The `--` is optional.
 agent-sandbox-fs-arm /usr/bin/python3 -i
 
-# Start the monitor, then exec a wrapped agent.
-agent-sandbox-fs-arm /home/user/bin/my-agent --verbose"
+# Start the monitor, then exec a wrapped program.
+agent-sandbox-fs-arm /home/user/bin/my-program --verbose"
 )]
 struct Cli {
     /// The command to exec after the monitor is active. Everything after the

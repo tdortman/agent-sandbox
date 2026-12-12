@@ -750,7 +750,7 @@ let
 in
 {
   options.agent-sandbox = {
-    enable = lib.mkEnableOption "jail.nix bubblewrap sandbox + optional network policy for AI agent CLIs";
+    enable = lib.mkEnableOption "jail.nix bubblewrap sandbox + optional network policy for wrapped packages";
 
     gates = {
       filesystem = {
@@ -1143,7 +1143,7 @@ in
       );
 
       default = [ ];
-      description = "Agent packages wrapped for sandboxed execution.";
+      description = "Packages wrapped for sandboxed execution.";
     };
 
     policy = {
@@ -1370,9 +1370,9 @@ in
       default = "deny";
 
       description = ''
-        How sandboxed agents may invoke sudo. ``deny`` blocks elevation.
+        How sandboxed programs may invoke sudo. ``deny`` blocks elevation.
         ``approve`` prepends an agent-sandbox guard to the sandbox PATH so
-        that plain ``sudo`` inside the agent routes through policyd, and the
+        that plain ``sudo`` inside the sandbox routes through policyd, and the
         approved command runs as root on the host (not inside bubblewrap).
         Host-side ``agent-sandbox-ui`` may approve. v1: ``sudo <cmd> [args...]``
         only. ``-u`` / ``-E`` and similar flags are not supported; ``-n`` is

@@ -1,4 +1,4 @@
-//! FUSE mounts inside agent sandboxes.
+//! FUSE mounts inside sandboxes.
 //!
 //! A sandbox cannot run a setuid `fusermount3`, so the sandbox carries a shim
 //! (`agent-sandbox-fusermount`, [`shim`]) that asks policyd to mount. policyd

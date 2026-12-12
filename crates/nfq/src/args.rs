@@ -53,7 +53,7 @@ pub struct Cli {
 
     /// Maximum number of packets the kernel may hold while waiting for
     /// verdicts. Increase this if bursts of new outbound connections are
-    /// getting dropped under load. 4096 is enough for typical agent traffic.
+    /// getting dropped under load. 4096 is enough for typical sandbox traffic.
     #[arg(long, value_name = "PACKETS", default_value_t = 4096)]
     pub(crate) queue_len: u32,
 
@@ -71,7 +71,7 @@ pub struct Cli {
     pub(crate) network_revocation_map: Option<PathBuf>,
 
     /// DNS forwarder IP address (v4 or v6). Packets to this IP on port 53 are
-    /// passed straight through without consulting policyd so the agent can
+    /// passed straight through without consulting policyd so the sandbox can
     /// always resolve names. 169.254.100.1 is the link-local address used by
     /// the default NixOS module.
     #[arg(long, value_name = "IP", default_value = "169.254.100.1")]
