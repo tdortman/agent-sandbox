@@ -304,7 +304,9 @@ For a few well-known methods the relay also reads the arguments that name what t
 
 Inside the sandbox, `xdg-open` and `$BROWSER` open URLs in the host browser through the desktop portal, so allow `org.freedesktop.portal.OpenURI.OpenURI` in session policy. When a URL carries an OAuth `redirect_uri` on host loopback, `policyd` forwards that port into the sandbox for up to five minutes so the login callback reaches the program.
 
-In Home Manager, import `inputs.agent-sandbox.homeModules.agent-sandbox` and set `agent-sandbox.tern-oauth.enable = true`. Without Home Manager, run `tern plugin install ./integrations/tern-oauth`. For Luau completions in Zed, run `tern plugin types integrations/tern-oauth`.
+In Tern on Linux, the OAuth plugin sends links from local terminal and agent panes to the foreground job's sandbox relay. Tern opens the link normally if the job has no relay. A policy denial shows an error instead. Links in remote Tern panes stay with Tern.
+
+In Home Manager, import `inputs.agent-sandbox.homeModules.agent-sandbox` and set `agent-sandbox.tern-oauth.enable = true`. Without Home Manager, run `tern plugin install ./integrations/tern-oauth`. To update a manually installed copy, add `--force`. Check `tern plugin list` for `agent-sandbox-oauth`.
 
 ## FUSE mounts
 
