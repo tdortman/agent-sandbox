@@ -1,36 +1,39 @@
 {
   lib,
   pkgs,
-  inputs,
   ...
 }:
 let
   alternate = wrap {
-    package = pkgs.symlinkJoin {
-      name = "alternate-probe";
-      paths = [ probe ];
-      postBuild = "ln -s $out/bin/env-probe $out/bin/alternate";
-      meta.mainProgram = "env-probe";
-    };
-
+    package = mkJoin "alternate-probe" "alternate";
     binaries = [ { name = "alternate"; } ];
   };
   argsOnly = wrap { launchHook.sandboxed = ""; };
-  # Exercise the dynamic launch path without involving the filesystem broker.
-  arm = pkgs.writeShellScriptBin "agent-sandbox-fs-arm" ''
-    test "$1" = -- || exit 1
-    shift
-    exec "$@"
-  '';
+  # Exercise the launch path without involving the filesystem broker.
+  arm = pkgs.symlinkJoin {
+    name = "launch-stubs";
+
+    paths = [
+      (pkgs.writeShellScriptBin "agent-sandbox-fs-arm" ''
+        test "$1" = -- || exit 1
+        shift
+        exec "$@"
+      '')
+      (pkgs.writeShellScriptBin "agent-sandbox-pid-start" ''exec "$@"'')
+    ];
+  };
   customPrefix = wrap { unsafeAliasPrefix = "host-"; };
-  dynamic = wrap { fsArmPkg = arm; };
-  multi = wrap {
-    package = pkgs.symlinkJoin {
-      name = "multi-probe";
+  default = wrap { };
+  mkJoin =
+    name: extra:
+    pkgs.symlinkJoin {
+      inherit name;
       paths = [ probe ];
-      postBuild = "ln -s $out/bin/env-probe $out/bin/second";
+      postBuild = "ln -s $out/bin/env-probe $out/bin/${extra}";
       meta.mainProgram = "env-probe";
     };
+  multi = wrap {
+    package = mkJoin "multi-probe" "second";
 
     binaries = [
       { name = "env-probe"; }
@@ -51,9 +54,7 @@ let
   '';
   sandbox = import ../../modules/nixos/agent-sandbox/lib.nix {
     inherit lib;
-    inherit (inputs) jail-nix;
   };
-  static = wrap { };
   unchanged = wrap {
     launchArgs = {
       sandboxed = [ ];
@@ -75,7 +76,7 @@ let
       defaults = {
         package = probe;
         commonPkgs = [ pkgs.coreutils ];
-        exposeWorkingDirectory = false;
+        fsArmPkg = arm;
 
         launchArgs = {
           sandboxed = [
@@ -144,11 +145,10 @@ pkgs.testers.runNixOSTest {
             args = ["<--host-only>"]
         assert output.splitlines() == [xdg, "host-only" if unsafe else "preserved", token, library_path or "unset", "it's preserved" if hooked else "unset", *args, "<two words>", "<>", "<*>"], (binary, output)
 
-    for package in ["${static}", "${dynamic}"]:
-        check(package + "/bin/env-probe", "unset", "test-credential")
-        check(package + "/bin/sandboxed-env-probe", "unset", "test-credential")
-        check(package + "/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
-        check(package + "/bin/env-probe", "unset", "test-credential", inherited=False)
+    check("${default}/bin/env-probe", "unset", "test-credential")
+    check("${default}/bin/sandboxed-env-probe", "unset", "test-credential")
+    check("${default}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
+    check("${default}/bin/env-probe", "unset", "test-credential", inherited=False)
 
     check("${argsOnly}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False)
     check("${argsOnly}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)

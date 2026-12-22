@@ -11,13 +11,11 @@
 {
   lib,
   pkgs,
-  inputs,
   ...
 }:
 let
   agentSandboxLib = import ../../modules/nixos/agent-sandbox/lib.nix {
     inherit lib;
-    inherit (inputs) jail-nix;
   };
   nonResourceGateWrapper = agentSandboxLib.mkWrapPackage pkgs {
     package = pkgs.hello;
@@ -46,6 +44,8 @@ let
 in
 pkgs.runCommand "resource-gate-wrapper-regression" { } ''
   fail() { echo "FAIL: $*" >&2; exit 1; }
+  has() { grep -F -q -- "$1" "$2" || fail "$3"; }
+  no() { if grep -F -q -- "$1" "$2"; then fail "$3"; fi; }
 
   RG_SCRIPT=$(readlink -f ${resourceGateWrapper}/bin/hello)
   [[ -n "$RG_SCRIPT" && -f "$RG_SCRIPT" ]] || fail "resource-gate wrapped script not found"
@@ -58,79 +58,55 @@ pkgs.runCommand "resource-gate-wrapper-regression" { } ''
   # --- Resource-gate mode assertions ---
 
   # 1. Host root is bind-mounted.
-  grep -F -q -- '--bind / /' rg-wrapper.sh \
-    || fail "resource-gate: missing --bind / /"
+  has '--bind / /' rg-wrapper.sh "resource-gate: missing --bind / /"
 
   # 2. /run/agent-sandbox is masked with tmpfs (not broad /run).
-  grep -F -q -- '--tmpfs /run/agent-sandbox' rg-wrapper.sh \
-    || fail "resource-gate: missing --tmpfs /run/agent-sandbox"
+  has '--tmpfs /run/agent-sandbox' rg-wrapper.sh "resource-gate: missing --tmpfs /run/agent-sandbox"
 
   # /run/wrappers is always hidden, including resource-gate mode.
-  grep -F -q -- 'RUNTIME_ARGS+=(--tmpfs /run/wrappers)' rg-wrapper.sh \
-    || fail "resource-gate: /run/wrappers must be hidden"
+  has 'RUNTIME_ARGS+=(--tmpfs /run/wrappers)' rg-wrapper.sh "resource-gate: /run/wrappers must be hidden"
 
   # 3. Broad --tmpfs /run is NOT present in resource-gate mode.
-  if grep -F -q -- 'RUNTIME_ARGS+=(--tmpfs /run)' rg-wrapper.sh; then
-    fail "resource-gate: broad --tmpfs /run should not be present"
-  fi
+  no 'RUNTIME_ARGS+=(--tmpfs /run)' rg-wrapper.sh "resource-gate: broad --tmpfs /run should not be present"
 
   # 4. /dev stays visible (broker gates opens); not hidden behind tmpfs.
-  grep -F -q -- '--dev-bind /dev /dev' rg-wrapper.sh \
-    || fail "resource-gate: missing --dev-bind /dev /dev"
-  if grep -F -q -- '--tmpfs /dev' rg-wrapper.sh; then
-    fail "resource-gate: /dev must not be tmpfs-masked (broker gates device access)"
-  fi
+  has '--dev-bind /dev /dev' rg-wrapper.sh "resource-gate: missing --dev-bind /dev /dev"
+  no '--tmpfs /dev' rg-wrapper.sh "resource-gate: /dev must not be tmpfs-masked (broker gates device access)"
 
   # 5. /proc and /tmp are sandbox-private (overlay host root bind).
-  grep -F -q -- '--proc /proc' rg-wrapper.sh \
-    || fail "resource-gate: missing --proc /proc"
-  grep -F -q -- '--tmpfs /tmp' rg-wrapper.sh \
-    || fail "resource-gate: missing --tmpfs /tmp"
+  has '--proc /proc' rg-wrapper.sh "resource-gate: missing --proc /proc"
+  has '--tmpfs /tmp' rg-wrapper.sh "resource-gate: missing --tmpfs /tmp"
 
   # 6. GPU auto-bind loop is suppressed.
-  if grep -F -q 'for _gpu in /dev/nvidia' rg-wrapper.sh; then
-    fail "resource-gate: GPU auto-bind loop should be suppressed"
-  fi
+  no 'for _gpu in /dev/nvidia' rg-wrapper.sh "resource-gate: GPU auto-bind loop should be suppressed"
 
   # 7. Configured devicePaths are suppressed in resource-gate mode.
-  if grep -F -q 'agent-sandbox-regression-device' rg-wrapper.sh; then
-    fail "resource-gate: configured devicePaths should be suppressed"
-  fi
+  no 'agent-sandbox-regression-device' rg-wrapper.sh "resource-gate: configured devicePaths should be suppressed"
 
   # 8. The shared directory holding the sandbox policy socket is re-bound
   #    read-only over the /run/agent-sandbox tmpfs.
-  grep -F -q -- '--ro-bind-try /run/agent-sandbox/shared /run/agent-sandbox/shared' rg-wrapper.sh \
-    || fail "resource-gate: missing shared directory ro-bind-try"
+  has '--ro-bind-try /run/agent-sandbox/shared /run/agent-sandbox/shared' rg-wrapper.sh "resource-gate: missing shared directory ro-bind-try"
 
   # Both buses use relays, never a bind of the raw host system socket.
-  grep -F -q -- 'for _asbx_dbus_bus in session system; do' rg-wrapper.sh \
-    || fail "D-Bus: both bus relays must start"
-  grep -F -q -- '--setenv DBUS_SYSTEM_BUS_ADDRESS "unix:path=$_asbx_dbus_dir/system.sock"' rg-wrapper.sh \
-    || fail "D-Bus: missing system relay address"
-  if grep -F -q -- '--ro-bind /run/dbus/system_bus_socket' rg-wrapper.sh; then
-    fail "D-Bus: raw system bus must not be exposed"
-  fi
+  has 'for _asbx_dbus_bus in session system; do' rg-wrapper.sh "D-Bus: both bus relays must start"
+  has '--setenv DBUS_SYSTEM_BUS_ADDRESS "unix:path=$_asbx_dbus_dir/system.sock"' rg-wrapper.sh "D-Bus: missing system relay address"
+  no '--ro-bind /run/dbus/system_bus_socket' rg-wrapper.sh "D-Bus: raw system bus must not be exposed"
 
   # --- Non-resource-gate mode assertions ---
 
   # 9. Broad --tmpfs /run IS present in non-resource-gate mode.
-  grep -F -q -- 'RUNTIME_ARGS+=(--tmpfs /run)' nrg-wrapper.sh \
-    || fail "non-resource-gate: missing broad --tmpfs /run"
+  has 'RUNTIME_ARGS+=(--tmpfs /run)' nrg-wrapper.sh "non-resource-gate: missing broad --tmpfs /run"
 
-  grep -F -q -- 'RUNTIME_ARGS+=(--tmpfs /run/wrappers)' nrg-wrapper.sh \
-    || fail "non-resource-gate: /run/wrappers must be hidden"
+  has 'RUNTIME_ARGS+=(--tmpfs /run/wrappers)' nrg-wrapper.sh "non-resource-gate: /run/wrappers must be hidden"
 
   # 10. GPU auto-bind loop IS present in non-resource-gate mode.
-  grep -F -q 'for _gpu in /dev/nvidia' nrg-wrapper.sh \
-    || fail "non-resource-gate: GPU auto-bind loop should be present"
+  has 'for _gpu in /dev/nvidia' nrg-wrapper.sh "non-resource-gate: GPU auto-bind loop should be present"
 
   # 11. Configured devicePaths ARE present in non-resource-gate mode.
-  grep -F -q 'agent-sandbox-regression-device' nrg-wrapper.sh \
-    || fail "non-resource-gate: configured devicePaths should be present"
+  has 'agent-sandbox-regression-device' nrg-wrapper.sh "non-resource-gate: configured devicePaths should be present"
 
   # 12. /tmp is sandbox-private in both dynamic wrappers.
-  grep -F -q -- '--tmpfs /tmp' nrg-wrapper.sh \
-    || fail "non-resource-gate: missing --tmpfs /tmp"
+  has '--tmpfs /tmp' nrg-wrapper.sh "non-resource-gate: missing --tmpfs /tmp"
 
   # Execute the generated relay setup with socket-producing stand-ins.
   ${pkgs.python3}/bin/python3 - <<'PY'

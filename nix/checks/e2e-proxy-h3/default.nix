@@ -9,6 +9,100 @@ let
   e2e = import ../e2e/common.nix {
     inherit inputs lib pkgs;
   };
+  # Sends each request on one HTTP/3 connection, whatever its headers claim,
+  # and prints `H3 <name> <status or reset>`.
+  h3Client = pkgs.writeText "agent-sandbox-vm-h3-client.py" ''
+    import asyncio
+    import sys
+    import time
+
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+    from aioquic.quic.events import ConnectionTerminated, StreamDataReceived, StreamReset
+
+    SERVER = ("169.254.100.1", 443)
+
+    class Client(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.h3 = H3Connection(self._quic, enable_webtransport=True)
+            self.waiters = {}
+
+        def settle(self, stream_id, result):
+            waiter = self.waiters.get(stream_id)
+            if waiter and not waiter.done():
+                waiter.set_result(result)
+
+        def quic_event_received(self, event):
+            if isinstance(event, StreamReset):
+                self.settle(event.stream_id, "reset")
+            elif isinstance(event, ConnectionTerminated):
+                for stream_id in self.waiters:
+                    self.settle(stream_id, "closed")
+            for h3_event in self.h3.handle_event(event):
+                if isinstance(h3_event, HeadersReceived):
+                    self.settle(h3_event.stream_id, dict(h3_event.headers)[b":status"].decode())
+            # A stream that ends without response headers carries no answer.
+            if isinstance(event, StreamDataReceived) and event.end_stream:
+                self.settle(event.stream_id, "ended")
+
+        async def request(self, headers):
+            stream_id = self._quic.get_next_available_stream_id()
+            waiter = self.waiters[stream_id] = asyncio.get_running_loop().create_future()
+            self.h3.send_headers(
+                stream_id,
+                [(name.encode(), value.encode()) for name, value in headers.items()],
+                end_stream=headers[":method"] != "CONNECT",
+            )
+            self.transmit()
+            return await asyncio.wait_for(waiter, 20)
+
+    def get(authority, **extra):
+        return {":method": "GET", ":scheme": "https", ":authority": authority, ":path": "/allowed", **extra}
+
+    def session(path):
+        return {
+            ":method": "CONNECT",
+            ":scheme": "https",
+            ":authority": "h3-allowed.test:443",
+            ":path": path,
+            ":protocol": "connect-udp",
+            "capsule-protocol": "?1",
+        }
+
+    async def main():
+        configuration = QuicConfiguration(
+            alpn_protocols=H3_ALPN, server_name="h3-allowed.test", max_datagram_frame_size=65536
+        )
+        configuration.load_verify_locations("/run/agent-sandbox/shared/proxy-ca-bundle.pem")
+        _, client = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: Client(QuicConnection(configuration=configuration)), remote_addr=SERVER
+        )
+        client.connect(SERVER)
+        await client.wait_connected()
+        if sys.argv[1:] == ["burst"]:
+            started = time.monotonic()
+            results = await asyncio.gather(*(client.request(get("h3-allowed.test:443")) for _ in range(8)))
+            print("BURST", time.monotonic() - started, *results, flush=True)
+            return
+        for name, headers in [
+            ("control", get("h3-allowed.test:443")),
+            ("authority", get("h3-allowed-v6.test:443")),
+            ("host", get("h3-allowed.test:443", host="h3-allowed-v6.test:443")),
+            ("after", get("h3-allowed.test:443")),
+            ("connect-udp", session("/webtransport")),
+            ("connect-udp-denied", session("/masque-denied")),
+            ("connect", {":method": "CONNECT", ":authority": "h3-allowed.test:443"}),
+        ]:
+            print("H3", name, await client.request(headers), flush=True)
+        client.close()
+
+    asyncio.run(main())
+  '';
+  h3Python = pkgs.python3.withPackages (ps: [ ps.aioquic ]);
 in
 pkgs.testers.runNixOSTest (_: {
   name = "e2e-proxy-h3";
@@ -18,65 +112,10 @@ pkgs.testers.runNixOSTest (_: {
   testScript = ''
     import shlex
 
-    def command(*args):
-        return shlex.join(str(arg) for arg in args)
-
-    def sandbox_command(node, args, *, wrapper=(), expect_success=True):
-        line = command("runuser", "-u", "sandbox", "--", *wrapper, *args)
-        check = node.succeed if expect_success else node.fail
-        return check(line, timeout=60)
-
-    def sandbox_shell(node, package, script, *, wrapper=(), cwd=None, env=(), expect_success=True):
-        argv = [*env, package, "-c", script]
-        if cwd is not None:
-            argv = ["sh", "-c", f"cd {shlex.quote(cwd)} && exec {shlex.join(argv)}"]
-        return sandbox_command(
-            node,
-            argv,
-            wrapper=wrapper,
-            expect_success=expect_success,
-        )
-
-    def sandbox_exec(node, package, *args, wrapper=(), expect_success=True):
-        return sandbox_command(node, [package, *args], wrapper=wrapper, expect_success=expect_success)
-
-    def check_loopback_bridge(node, package, wrapper=()):
-        node.wait_for_unit("agent-sandbox-loopback.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback-host.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback-sandbox.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback6-host.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback6-sandbox.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback-udp-host.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback-udp-sandbox.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback-udp6-host.service")
-        node.wait_for_unit("agent-sandbox-vm-loopback-udp6-sandbox.service")
-        node.succeed("curl --fail --silent --max-time 5 http://127.0.0.1:18089/ >/dev/null")
-        node.succeed("curl --fail --silent --max-time 5 http://127.0.0.1:18090/ >/dev/null")
-        sandbox_shell(node, package, "curl --fail --silent --max-time 5 http://127.0.0.1:18089/ >/dev/null", wrapper=wrapper)
-        sandbox_shell(node, package, "curl --fail --silent --max-time 5 http://127.0.0.1:18090/ >/dev/null", wrapper=wrapper)
-        node.succeed("printf host-udp | timeout 5 ${pkgs.socat}/bin/socat - UDP4:127.0.0.1:18092 | grep -q host-udp")
-        node.succeed("printf sandbox-udp | timeout 5 ${pkgs.socat}/bin/socat - UDP4:127.0.0.1:18093 | grep -q sandbox-udp")
-        node.succeed("systemctl restart agent-sandbox-vm-loopback-udp-host.service; sleep 0.2")
-        sandbox_shell(node, package, "printf host-udp | timeout 5 socat - UDP4:127.0.0.1:18092 | grep -q host-udp", wrapper=wrapper)
-        node.succeed("systemctl restart agent-sandbox-vm-loopback-udp-sandbox.service; sleep 0.2")
-        sandbox_shell(node, package, "printf sandbox-udp | timeout 5 socat - UDP4:127.0.0.1:18093 | grep -q sandbox-udp", wrapper=wrapper)
-        node.succeed("curl --noproxy '*' --fail --silent --max-time 5 'http://[::1]:18089/' >/dev/null")
-        node.succeed("curl --noproxy '*' --fail --silent --max-time 5 'http://[::1]:18090/' >/dev/null")
-        sandbox_shell(node, package, "curl --noproxy '*' --fail --silent --max-time 5 'http://[::1]:18089/' >/dev/null", wrapper=wrapper)
-        sandbox_shell(node, package, "curl --noproxy '*' --fail --silent --max-time 5 'http://[::1]:18090/' >/dev/null", wrapper=wrapper)
-        node.succeed("printf host-udp6 | timeout 5 ${pkgs.socat}/bin/socat - 'UDP6:[::1]:18092' | grep -q host-udp6")
-        node.succeed("printf sandbox-udp6 | timeout 5 ${pkgs.socat}/bin/socat - 'UDP6:[::1]:18093' | grep -q sandbox-udp6")
-        node.succeed("systemctl restart agent-sandbox-vm-loopback-udp6-host.service; sleep 0.2")
-        sandbox_shell(node, package, "printf host-udp6 | timeout 5 socat - 'UDP6:[::1]:18092' | grep -q host-udp6", wrapper=wrapper)
-        node.succeed("systemctl restart agent-sandbox-vm-loopback-udp6-sandbox.service; sleep 0.2")
-        sandbox_shell(node, package, "printf sandbox-udp6 | timeout 5 socat - 'UDP6:[::1]:18093' | grep -q sandbox-udp6", wrapper=wrapper)
+    ${e2e.pySandboxHelpers}
 
     start_all()
-    session_wrapper = (
-        "env",
-        "XDG_RUNTIME_DIR=/run/user/1000",
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
-    )
+    ${e2e.pySessionWrapper}
 
     for node in [proxy]:
         node.wait_for_unit("multi-user.target")
@@ -152,5 +191,65 @@ pkgs.testers.runNixOSTest (_: {
     # A denied WebTransport session fails at session establishment and never
     # reaches the origin.
     proxy.succeed("before=$(grep -F -c 'request CONNECT /webtransport-denied' /var/log/h3-origin.log || true); set +e; runuser -u sandbox -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus sandbox-proxy-bash -c '" + wt_client + " https://h3-denied.test:443/webtransport-denied " + wt_args + "' >/tmp/wt-denied.log 2>&1; status=$?; set -e; cat /tmp/wt-denied.log; after=$(grep -F -c 'request CONNECT /webtransport-denied' /var/log/h3-origin.log || true); test $status -ne 0; grep -F -q 'session establishment' /tmp/wt-denied.log; test \"$before\" = \"$after\"")
+    # One connection with SNI h3-allowed.test. A request naming another origin
+    # in :authority or Host is reset without reaching one, and extended CONNECT
+    # (CONNECT-UDP included) is judged by URL like any request.
+    def origin_requests(request):
+        return int(proxy.succeed(f"grep -c -F -x 'request {request}' /var/log/h3-origin.log || true").strip())
+
+    def proxy_errors(needle):
+        return int(proxy.succeed(
+            f"journalctl --no-pager -b -u agent-sandbox-proxy.service | grep -c -F {shlex.quote(needle)} || true"
+        ).strip())
+
+    before = origin_requests("GET /allowed")
+    output = sandbox_shell(proxy, "sandbox-proxy-bash", "${h3Python}/bin/python3 ${h3Client} 2>&1", wrapper=session_wrapper)
+    results = dict(line.split()[1:] for line in output.splitlines() if line.startswith("H3 "))
+    assert results == {
+        "control": "200",
+        "authority": "reset",
+        "host": "reset",
+        "after": "200",
+        "connect-udp": "200",
+        "connect-udp-denied": "403",
+        "connect": "reset",
+    }, output
+    assert origin_requests("GET /allowed") == before + 2, "a conflicting request reached the origin"
+    assert origin_requests("CONNECT /masque-denied") == 0
+    assert proxy_errors("HTTP/3 :authority does not match TLS SNI") == 1
+    assert proxy_errors("uri and authority field are in contradiction") == 1
+
+    # Requests waiting for one upstream dial share its failure: eight of them
+    # to an origin whose UDP goes unanswered take one handshake timeout (2 s),
+    # not one each.
+    host_nft = "${lib.getExe pkgs.nftables}"
+    proxy.succeed(
+        f"{host_nft} add table inet blackhole && "
+        f"{host_nft} 'add chain inet blackhole input {{ type filter hook input priority -10; }}' && "
+        f"{host_nft} add rule inet blackhole input udp dport 443 drop"
+    )
+    output = sandbox_shell(proxy, "sandbox-proxy-bash", "${h3Python}/bin/python3 ${h3Client} burst 2>&1", wrapper=session_wrapper)
+    proxy.succeed(f"{host_nft} delete table inet blackhole")
+    burst = next(line.split() for line in output.splitlines() if line.startswith("BURST "))
+    assert len(burst) == 10 and "200" not in burst[2:], output
+    assert float(burst[1]) < 8, f"failing dials ran one after another: {output}"
+
+    # With the proxy stopped and no interception table in the namespace, QUIC
+    # must not reach the origin: nfq still registers the flow and marks its
+    # Initial for a proxy route that is not there.
+    netns_nft = "ip netns exec agent-sandbox ${lib.getExe pkgs.nftables}"
+    proxy.succeed("systemctl stop agent-sandbox-proxy.service")
+    proxy.succeed(f"{netns_nft} delete table inet agent_sandbox_proxy_tproxy || true")
+    proxy.fail(f"{netns_nft} list table inet agent_sandbox_proxy_tproxy")
+    before = origin_requests("GET /allowed")
+    sandbox_shell(
+        proxy,
+        "sandbox-proxy-bash",
+        "curl --http3-only --cacert /run/agent-sandbox/shared/proxy-ca-bundle.pem --fail --silent --show-error --max-time 5 https://h3-allowed.test:443/allowed",
+        wrapper=session_wrapper,
+        expect_success=False,
+    )
+    assert origin_requests("GET /allowed") == before, "QUIC left the namespace uninspected"
+    proxy.succeed(f"{netns_nft} list chain inet agent_sandbox proxied | grep -Eq 'meta mark 0x0000ca6c counter packets [1-9]'")
   '';
 })

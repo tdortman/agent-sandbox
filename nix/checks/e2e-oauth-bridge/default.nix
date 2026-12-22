@@ -97,12 +97,7 @@ pkgs.testers.runNixOSTest (_: {
 
         agent-sandbox = {
           enable = true;
-
-          gates = {
-            filesystem.enable = true;
-            resources.enable = true;
-          };
-
+          gates.resources.enable = true;
           network.enable = true;
 
           packages = [
@@ -136,6 +131,9 @@ pkgs.testers.runNixOSTest (_: {
             };
 
             interactiveApproval = false;
+            # With the D-Bus relay, this puts the sandbox's scope on the outer
+            # launcher.
+            pauseClockWhileFrozen = true;
             uiBackend = "none";
           };
         };
@@ -262,5 +260,18 @@ pkgs.testers.runNixOSTest (_: {
     oauth.succeed(f"grep -Fq 'GET /callback?code=e2e-code&state=e2e-state HTTP/' {client_log}")
 
     oauth.succeed("journalctl -u agent-sandbox-policy.service --no-pager | grep -q 'bridging host loopback port'")
+
+    # A launcher under NoNewPrivileges joins the namespace through a systemd
+    # user service, and the sandbox it starts is in an agent scope all the same.
+    nnp_launch = "cd /home/user && " + shlex.join(["sandbox-oauth-bash", "-c", "exec sleep 3004"])
+    oauth.succeed(
+        "nohup " + as_sandbox_user("${pkgs.util-linux}/bin/setpriv", "--no-new-privs", "sh", "-c", nnp_launch)
+        + " </dev/null >/tmp/nnp.out 2>&1 &"
+    )
+    nnp_pid = oauth.wait_until_succeeds("pgrep -f '^[^ ]*sleep 3004$'", timeout=60).strip()
+    oauth.succeed("grep -q 'joining namespace via systemd user service' /tmp/nnp.out")
+    nnp_cgroup = oauth.succeed(f"cat /proc/{nnp_pid}/cgroup")
+    assert "/agent-sandbox-" in nnp_cgroup, nnp_cgroup
+    oauth.succeed(f"kill {nnp_pid}")
   '';
 })

@@ -1,0 +1,20 @@
+{
+  lib,
+  pkgs,
+  inputs,
+  ...
+}:
+(import ../e2e/approval-scope.nix { inherit inputs lib pkgs; }).mkCheck "rules" [
+  "once"
+  "session"
+  "global"
+  "denies"
+  "broken"
+  "layers"
+  "session-deny"
+  "files"
+  "edited"
+  "keep"
+  "migrate"
+  "cwd"
+]

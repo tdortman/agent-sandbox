@@ -14,20 +14,33 @@ let
     observerScript
     tlsFixture
     ;
-  # One DNS-over-TCP A query through the forwarder, printing the response
-  # code and the answered address.
-  dnsTcpQuery = pkgs.writeScriptBin "dns-tcp-query" ''
-    #!${pkgs.python3}/bin/python3
-    import socket
-    import struct
-    import sys
+  # Sends the upstream names whose replies do not parse, all at once, and
+  # prints each name's response code and answer count.
+  badRepliesPy = pkgs.writeText "bad-replies.py" ''
+    import socket, struct
 
-    name = sys.argv[1]
-    labels = [bytes([len(label)]) + label.encode() for label in name.split(".")]
-    question = b"".join(labels) + b"\x00"
-    header = struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0)
-    query = header + question + struct.pack("!HH", 1, 1)
+    NAMES = ["garbage.test", "loop.test", "cut.test", "overcount.test"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(9)
+        for qid, name in enumerate(NAMES):
+            labels = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+            query = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!HH", 1, 1)
+            sock.sendto(query, ("169.254.100.1", 53))
+        for _ in NAMES:
+            reply = sock.recv(4096)
+            qid, flags, _, answers = struct.unpack("!HHHH", reply[:8])
+            print(f"{NAMES[qid]} rcode={flags & 0xF} answers={answers}")
+  '';
+  # Shared DNS query helper: over TCP sends one A query and prints rcode and
+  # answered address; over UDP sends one A query per name argument as given (so
+  # a name can carry bytes no resolver library would put in a query) and prints
+  # each name with its response code.
+  dnsQueryPy = pkgs.writeText "dns-query.py" ''
+    import socket, struct, sys
 
+    def encode_query(qid, name):
+        labels = [bytes([len(label)]) + label.encode() for label in name.split(".")]
+        return struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + b"".join(labels) + b"\x00" + struct.pack("!HH", 1, 1)
 
     def read_exact(sock, count):
         data = b""
@@ -38,36 +51,24 @@ let
             data += chunk
         return data
 
-
-    with socket.create_connection(("169.254.100.1", 53), timeout=10) as sock:
-        sock.sendall(struct.pack("!H", len(query)) + query)
-        size = struct.unpack("!H", read_exact(sock, 2))[0]
-        response = read_exact(sock, size)
-
-    rcode = response[3] & 0xF
-    answers = struct.unpack("!H", response[6:8])[0]
-    address = socket.inet_ntoa(response[-4:]) if answers else "none"
-    print(f"rcode={rcode} address={address}")
+    mode, names = sys.argv[1], sys.argv[2:]
+    if mode == "tcp":
+        query = encode_query(0x4242, names[0])
+        with socket.create_connection(("169.254.100.1", 53), timeout=10) as sock:
+            sock.sendall(struct.pack("!H", len(query)) + query)
+            response = read_exact(sock, struct.unpack("!H", read_exact(sock, 2))[0])
+        answers = struct.unpack("!H", response[6:8])[0]
+        address = socket.inet_ntoa(response[-4:]) if answers else "none"
+        print(f"rcode={response[3] & 0xF} address={address}")
+    else:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(10)
+            for name in names:
+                sock.sendto(encode_query(0x4343, name), ("169.254.100.1", 53))
+                print(f"{name} rcode={sock.recv(4096)[3] & 0xF}")
   '';
-  # One DNS-over-UDP A query per name argument, through the forwarder. Labels
-  # are sent as given, so a name can carry bytes no resolver library would
-  # put in a query. Prints each name with its response code.
-  dnsUdpQuery = pkgs.writeScriptBin "dns-udp-query" ''
-    #!${pkgs.python3}/bin/python3
-    import socket
-    import struct
-    import sys
-
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(10)
-        for name in sys.argv[1:]:
-            labels = [bytes([len(label)]) + label.encode() for label in name.split(".")]
-            question = b"".join(labels) + b"\x00"
-            header = struct.pack("!HHHHHH", 0x4343, 0x0100, 1, 0, 0, 0)
-            sock.sendto(header + question + struct.pack("!HH", 1, 1), ("169.254.100.1", 53))
-            response = sock.recv(4096)
-            print(f"{name} rcode={response[3] & 0xF}")
-  '';
+  dnsTcpQuery = pkgs.writeShellScriptBin "dns-tcp-query" "exec ${pkgs.python3}/bin/python3 ${dnsQueryPy} tcp \"$@\"";
+  dnsUdpQuery = pkgs.writeShellScriptBin "dns-udp-query" "exec ${pkgs.python3}/bin/python3 ${dnsQueryPy} udp \"$@\"";
   e2e = import ./common.nix {
     inherit inputs lib pkgs;
   };
@@ -80,8 +81,58 @@ let
 
     wantedBy = [ "multi-user.target" ];
   };
+  # Unparseable datagrams and TCP frames for the forwarder. Prints the replies
+  # the datagrams drew and whether the junked connection still answers.
+  hostileQueriesPy = pkgs.writeText "hostile-queries.py" ''
+    import socket, struct, time
+
+    SERVER = ("169.254.100.1", 53)
+
+    def header(questions):
+        return struct.pack("!HHHHHH", 0x6666, 0x0100, questions, 0, 0, 0)
+
+    datagrams = [
+        b"",
+        b"\x01",
+        header(1)[:11],
+        header(65535),
+        header(1) + b"\xc0\x0c" + struct.pack("!HH", 1, 1),
+        header(1) + b"\x3f" + b"a" * 10,
+        header(1) + b"\x07example",
+        bytes(range(256)) * 200,
+        header(1) + b"\xff" * 60000,
+    ]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(7)
+        for datagram in datagrams:
+            sock.sendto(datagram, SERVER)
+        replies = []
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            try:
+                replies.append(sock.recv(4096).hex())
+            except TimeoutError:
+                break
+        print(f"udp-replies={replies}")
+
+    # A frame length longer than what follows, and half a length prefix.
+    for junk in (b"\xff\xff" + b"x" * 10, b"\x00"):
+        with socket.create_connection(SERVER, timeout=10) as sock:
+            sock.sendall(junk)
+
+    with socket.create_connection(SERVER, timeout=10) as sock:
+        sock.sendall(b"\x00\x00" * 200)
+        sock.sendall(struct.pack("!H", 5) + b"\xc0" * 5)
+        query = header(1) + b"\x06tcp-ok\x04test\x00" + struct.pack("!HH", 1, 1)
+        sock.sendall(struct.pack("!H", len(query)) + query)
+        reply = sock.makefile("rb").read(6)
+        print(f"tcp-after-junk rcode={reply[5] & 0xF}")
+  '';
   node = lib.recursiveUpdate baseNode {
-    imports = [ module ];
+    imports = [
+      module
+      e2e.nfqueueOnly
+    ];
 
     agent-sandbox = {
       enable = true;
@@ -90,8 +141,12 @@ let
         enable = true;
 
         # Allowed destinations the second sandbox reaches while the first
-        # sandbox's prompt is pending.
+        # sandbox's prompt is pending. `short.test` is allowed by name only.
         declarativeAllow = [
+          {
+            host = "short.test";
+            port = 9701;
+          }
           {
             host = "169.254.100.1";
             port = 18084;
@@ -119,7 +174,10 @@ let
 
       # Pending requests are recorded but no UI is spawned; the scenario
       # answers them with agent-sandbox-approve.
-      policy.uiBackend = "none";
+      policy = {
+        filesystem.declarativeAllow = e2e.allFiles;
+        uiBackend = "none";
+      };
     };
 
     networking.firewall.interfaces.asbx-test-host = {
@@ -161,14 +219,10 @@ let
 
     start_all()
     attribution.wait_for_unit("multi-user.target")
-    attribution.wait_for_unit("agent-sandbox-dns.service", timeout=120)
-    attribution.wait_for_unit("agent-sandbox-proxy.service", timeout=120)
-    attribution.wait_for_unit("agent-sandbox-proxy-route.service", timeout=120)
-    attribution.wait_for_unit("agent-sandbox-nfq.service", timeout=120)
-    attribution.wait_for_unit("agent-sandbox-policy.service")
-    attribution.wait_for_unit("agent-sandbox-vm-dns-upstream.service")
-    attribution.wait_for_unit("agent-sandbox-vm-tcp-18084.service")
-    attribution.wait_for_unit("agent-sandbox-vm-udp-18086.service")
+    for unit in ("dns", "proxy", "proxy-route", "nfq"):
+        attribution.wait_for_unit(f"agent-sandbox-{unit}.service", timeout=120)
+    for unit in ("policy", "vm-dns-upstream", "vm-tcp-18084", "vm-udp-18086"):
+        attribution.wait_for_unit(f"agent-sandbox-{unit}.service")
     attribution.wait_for_open_port(5353, "169.254.100.1")
 
     # Raw flows are judged per destination in the kernel verdict cache; the
@@ -204,37 +258,45 @@ let
     def exit_status(tag, timeout=60):
         attribution.wait_until_succeeds(f"test -s /tmp/{tag}.status", timeout=timeout)
         return int(attribution.succeed(f"cat /tmp/{tag}.status").strip())
+    def journal_count(unit, *filters):
+        pipeline = "".join(f" | grep -F {shlex.quote(f)}" for f in filters[:-1])
+        return f"journalctl --no-pager -b -u agent-sandbox-{unit}.service{pipeline} | grep -c -F {shlex.quote(filters[-1])}"
+
+
     def denied(tag, destination, count=1, timeout=60):
         # A denied raw flow is closed by the proxy after the connection was
         # accepted, so the client exits cleanly; the proxy's denial is the
         # observable.
         exit_status(tag, timeout=timeout)
-        attribution.wait_until_succeeds(
-            "test \"$(journalctl --no-pager -b -u agent-sandbox-proxy.service "
-            f"| grep -c -F 'denied by policy destination={destination}')\" -ge {count}",
-            timeout=timeout,
-        )
-
+        check = journal_count("proxy", f"denied by policy destination={destination}")
+        attribution.wait_until_succeeds(f'test "$({check})" -ge {count}', timeout=timeout)
 
 
     def pending_rows():
-        rows = []
-        for line in attribution.succeed(f"{approve} pending").splitlines():
-            fields = line.split("\t")
-            if len(fields) >= 5 and fields[1] == "network":
-                rows.append((fields[0], fields[4]))
-        return rows
+        return [
+            (fields[0], fields[4])
+            for line in attribution.succeed(f"{approve} pending").splitlines()
+            if len(fields := line.split("\t")) >= 5 and fields[1] == "network"
+        ]
+
+
+    def wait_for(probe, message, timeout=60):
+        deadline = time.monotonic() + timeout
+        while True:
+            value = probe()
+            if value is not None:
+                return value
+            if time.monotonic() > deadline:
+                raise Exception(message())
+            time.sleep(1)
 
 
     def wait_pending(port, timeout=60):
-        deadline = time.monotonic() + timeout
-        while True:
-            rows = [row for row in pending_rows() if row[1].endswith(f":{port}")]
-            if rows:
-                return rows[0]
-            if time.monotonic() > deadline:
-                raise Exception(f"no pending prompt on port {port}; pending: {pending_rows()}")
-            time.sleep(1)
+        return wait_for(
+            lambda: next((row for row in pending_rows() if row[1].endswith(f":{port}")), None),
+            lambda: f"no pending prompt on port {port}; pending: {pending_rows()}",
+            timeout=timeout,
+        )
 
 
     def assert_no_pending(port, settle=4):
@@ -262,18 +324,54 @@ let
 
 
     def wait_push(session, port, timeout=60):
-        deadline = time.monotonic() + timeout
-        while True:
+        def find_push():
             out = attribution.succeed(f"cat /tmp/ui-{session}.log")
             for line in out.splitlines():
-                if not line.startswith("push "):
-                    continue
-                push = json.loads(line[len("push "):])
-                if push.get("type") == "network_request" and push.get("port") == port:
-                    return push
-            if time.monotonic() > deadline:
-                raise Exception(f"no UI push for port {port}:\n{out}")
-            time.sleep(1)
+                if line.startswith("push "):
+                    push = json.loads(line[5:])
+                    if push.get("type") == "network_request" and push.get("port") == port:
+                        return push
+            return None
+
+        return wait_for(
+            find_push,
+            lambda: f"no UI push for port {port}:\n{attribution.succeed(f'cat /tmp/ui-{session}.log')}",
+            timeout=timeout,
+        )
+
+
+    def check_hostile(tag, port, send_cmd, scheme, unit, check_upstream=False):
+        HOSTILE = "198.51.100.90"
+        names = ["benign-h2.test", "benign-h.test", "evil?.test", "two words.test", "frag#x.test"]
+        session = f"dns-{tag}"
+        start_observer(session)
+        script = "dns-udp-query " + " ".join(shlex.quote(n) for n in names) + "; " + send_cmd(port, HOSTILE)
+        start_sandbox(tag, "dns-a-bash", session, script)
+        prompt_id, destination = wait_pending(port)
+        assert destination == f"benign-h.test:{port}", f"{tag} prompt named {destination!r}"
+        push = wait_push(session, port)
+        assert push["host"] == "benign-h.test", push
+        if scheme == "udp":
+            assert push["url"] == f"udp://{HOSTILE}:{port}", push
+        else:
+            assert push["scheme"] == scheme, push
+        assert push["aliases"] == ["benign-h2.test"], push
+        if check_upstream:
+            for name in names[2:]:
+                attribution.succeed(f"grep -qF {shlex.quote('query ' + name)} /var/log/dns-upstream.log")
+        extra_files = " /run/agent-sandbox/dns-cache.json" if check_upstream else ""
+        extra_units = " -u agent-sandbox-dns.service" if check_upstream else ""
+        surfaces = attribution.succeed(
+            f"{approve} pending; cat /tmp/ui-{session}.log{extra_files}; "
+            f"journalctl --no-pager -b -u agent-sandbox-{unit}.service{extra_units} -u agent-sandbox-policy.service"
+        )
+        for needle in ("evil?", "two words", "two\\032words", "frag#x"):
+            assert needle not in surfaces, f"hostile name fragment {needle!r} reached a surface"
+        deny(prompt_id)
+        if scheme == "udp":
+            udp_denied(tag, "benign-h.test", port)
+        else:
+            denied(tag, f"{HOSTILE}:{port}")
 
 
     def raw_connect(port, address):
@@ -289,11 +387,8 @@ let
 
     def udp_denied(tag, host, port, count=1, timeout=60):
         exit_status(tag, timeout=timeout)
-        attribution.wait_until_succeeds(
-            "test \"$(journalctl --no-pager -b -u agent-sandbox-nfq.service "
-            f"| grep -F 'reject (policy)' | grep -F 'host={host} ' | grep -c -F 'port={port}')\" -ge {count}",
-            timeout=timeout,
-        )
+        check = journal_count("nfq", "reject (policy)", f"host={host} ", f"port={port}")
+        attribution.wait_until_succeeds(f'test "$({check})" -ge {count}', timeout=timeout)
   '';
   sandboxTools = commonExtraPkgs ++ [
     dnsTcpQuery
@@ -329,10 +424,8 @@ let
           "os.waitpid(child, 0)\n"
       )
       # Earlier scenarios on this boot may have logged ambiguity rejects.
-      rejects_before = int(attribution.succeed(
-          "journalctl --no-pager -b -u agent-sandbox-nfq.service "
-          "| grep -c -F 'rejecting ambiguous socket ownership' || true"
-      ).strip())
+      ambiguity_cmd = journal_count("nfq", "rejecting ambiguous socket ownership") + " || true"
+      rejects_before = int(attribution.succeed(ambiguity_cmd).strip())
       answer = run_sandbox(
           "dns-a-bash", "dns-ambiguous",
           f"python3 -c {shlex.quote(AMBIGUOUS_SCRIPT)}",
@@ -340,10 +433,7 @@ let
       assert "outcome=refused" in answer, answer
       elapsed = int(answer.split("elapsed=")[1].split()[0])
       assert elapsed < 5, f"ambiguous flow took {elapsed}s to fail: {answer}"
-      rejects = int(attribution.succeed(
-          "journalctl --no-pager -b -u agent-sandbox-nfq.service "
-          "| grep -c -F 'rejecting ambiguous socket ownership' || true"
-      ).strip()) - rejects_before
+      rejects = int(attribution.succeed(ambiguity_cmd).strip()) - rejects_before
       assert 1 <= rejects <= 3, f"nfq rejected the ambiguous flow {rejects} times"
 
       # With the second holder gone the same destination works again.
@@ -352,6 +442,104 @@ let
           "printf tcp-ok | socat -T 5 - TCP4:169.254.100.1:18084",
       )
       assert "tcp-ok" in answer, answer
+    '';
+
+    bypass = ''
+      # Only the configured resolver endpoint skips policy. Another resolver
+      # on port 53, and the configured address on another port, receive nothing
+      # from the sandbox until allowed.
+      ROGUE = "198.51.100.53"
+      attribution.succeed(f"ip addr add {ROGUE}/32 dev lo")
+      attribution.succeed(
+          f"systemd-run --unit=rogue-udp ${pkgs.socat}/bin/socat -u "
+          f"UDP4-RECV:53,bind={ROGUE} OPEN:/tmp/rogue-udp.log,creat,append"
+      )
+      attribution.succeed(
+          f"systemd-run --unit=rogue-tcp ${pkgs.socat}/bin/socat -u "
+          f"TCP4-LISTEN:53,bind={ROGUE},fork,reuseaddr OPEN:/tmp/rogue-tcp.log,creat,append"
+      )
+      # The listeners work: the host reaches both.
+      attribution.wait_until_succeeds(
+          f"printf host-udp | ${pkgs.socat}/bin/socat -u - UDP4:{ROGUE}:53 && grep -q host-udp /tmp/rogue-udp.log"
+      )
+      attribution.wait_until_succeeds(
+          f"printf host-tcp | ${pkgs.socat}/bin/socat -u - TCP4:{ROGUE}:53 && grep -q host-tcp /tmp/rogue-tcp.log"
+      )
+
+      start_sandbox(
+          "rogue-udp", "dns-a-bash", "dns-rogue-udp",
+          f"printf sandbox-udp | socat -T 30 - UDP4:{ROGUE}:53",
+      )
+      prompt_id, destination = wait_pending(53)
+      assert destination == f"{ROGUE}:53", destination
+      deny(prompt_id)
+      udp_denied("rogue-udp", ROGUE, 53)
+      assert_no_pending(53)
+
+      # TCP to port 53 elsewhere is never steered to the proxy, so it is
+      # dropped outright: no connection and no prompt.
+      output = run_sandbox(
+          "dns-a-bash", "dns-rogue-tcp",
+          f"printf sandbox-tcp | socat -T 5 - TCP4:{ROGUE}:53,connect-timeout=5; echo exit=$?",
+      )
+      assert "exit=1" in output, output
+      attribution.fail("grep -q sandbox- /tmp/rogue-udp.log /tmp/rogue-tcp.log")
+      assert_no_pending(53)
+
+      # An approved datagram arrives, so the path itself was open.
+      start_sandbox(
+          "rogue-ok", "dns-a-bash", "dns-rogue-ok",
+          f"printf sandbox-ok | socat -T 5 - UDP4:{ROGUE}:53",
+      )
+      prompt_id, destination = wait_pending(53)
+      attribution.succeed(f"{approve} approve {prompt_id} once")
+      attribution.wait_until_succeeds("grep -q sandbox-ok /tmp/rogue-udp.log", timeout=30)
+      exit_status("rogue-ok")
+      attribution.succeed(f"systemctl stop rogue-udp rogue-tcp; ip addr del {ROGUE}/32 dev lo")
+
+      # Ports other than 53 on the configured address reach the host's loopback
+      # once allowed, and only then.
+      attribution.succeed(
+          "systemd-run --unit=port-udp ${pkgs.socat}/bin/socat -u "
+          "UDP4-RECV:5454,bind=127.0.0.1 OPEN:/tmp/port-udp.log,creat,append"
+      )
+      attribution.succeed(
+          "systemd-run --unit=port-tcp ${pkgs.socat}/bin/socat -u "
+          "TCP4-LISTEN:5454,bind=127.0.0.1,fork,reuseaddr OPEN:/tmp/port-tcp.log,creat,append"
+      )
+      attribution.wait_until_succeeds("ss -Huln | grep -F 127.0.0.1:5454 && ss -Htln | grep -F 127.0.0.1:5454")
+
+      start_sandbox(
+          "port-udp", "dns-a-bash", "dns-port-udp",
+          "dns-udp-query tcp-ok.test; printf sandbox-udp | socat -T 30 - UDP4:169.254.100.1:5454",
+      )
+      prompt_id, destination = wait_pending(5454)
+      assert destination == "169.254.100.1:5454", destination
+      # The query to the configured endpoint was answered without a prompt.
+      attribution.succeed("grep -qx 'tcp-ok.test rcode=0' /tmp/port-udp.out")
+      deny(prompt_id)
+      udp_denied("port-udp", "169.254.100.1", 5454)
+      assert_no_pending(5454)
+
+      start_sandbox(
+          "port-tcp", "dns-a-bash", "dns-port-tcp",
+          "printf sandbox-tcp | socat -T 30 - TCP4:169.254.100.1:5454",
+      )
+      prompt_id, destination = wait_pending(5454)
+      assert destination == "169.254.100.1:5454", destination
+      deny(prompt_id)
+      denied("port-tcp", "169.254.100.1:5454")
+      attribution.fail("grep -q sandbox- /tmp/port-udp.log /tmp/port-tcp.log")
+
+      start_sandbox(
+          "port-ok", "dns-a-bash", "dns-port-ok",
+          "printf sandbox-ok | socat -T 5 - UDP4:169.254.100.1:5454",
+      )
+      prompt_id, destination = wait_pending(5454)
+      attribution.succeed(f"{approve} approve {prompt_id} once")
+      attribution.wait_until_succeeds("grep -q sandbox-ok /tmp/port-udp.log", timeout=30)
+      exit_status("port-ok")
+      attribution.succeed("systemctl stop port-udp port-tcp")
     '';
 
     cross = ''
@@ -383,10 +571,50 @@ let
       assert destination == "x-a.test:9405", f"first sandbox's prompt named {destination!r}"
       push = wait_push("dns-cross-a", 9405)
       assert push["host"] == "x-a.test", push
-      assert json.loads(push["url"].partition("#agent-sandbox-aliases=")[2]) == ["x-b.test"], push
+      assert push["aliases"] == ["x-b.test"], push
       deny(prompt_id)
       udp_denied("cross-a", "x-a.test", 9405)
       assert_no_pending(9405)
+    '';
+
+    expiry = ''
+      # A rule naming a host allows its address only while the DNS answer is
+      # live, and only while that is the name the address is known by.
+      NAMED = "198.51.100.120"
+      attribution.succeed(f"ip addr add {NAMED}/32 dev lo")
+      attribution.succeed(
+          f"systemd-run --unit=named-echo ${pkgs.socat}/bin/socat UDP4-RECVFROM:9701,bind={NAMED},fork EXEC:${pkgs.coreutils}/bin/cat"
+      )
+      attribution.wait_until_succeeds(f"ss -Huln | grep -F {NAMED}:9701")
+
+      # short.test has a TTL of six seconds.
+      start_sandbox(
+          "expiry", "dns-a-bash", "dns-expiry",
+          "getent ahostsv4 short.test >/dev/null; "
+          f'echo "first=$(printf named | socat -t 3 - UDP4:{NAMED}:9701)"; '
+          f"sleep 9; printf expired | socat -T 30 - UDP4:{NAMED}:9701",
+      )
+      prompt_id, destination = wait_pending(9701)
+      assert destination == f"{NAMED}:9701", f"expired mapping still named the flow {destination!r}"
+      attribution.succeed("grep -qx first=named /tmp/expiry.out")
+      deny(prompt_id)
+      udp_denied("expiry", NAMED, 9701)
+      attribution.fail("grep -q expired /tmp/expiry.out")
+      assert_no_pending(9701)
+
+      # A second name now answers with the same address: the allow for the
+      # first name does not cover a sandbox that resolved the second last.
+      start_sandbox(
+          "remap", "dns-b-bash", "dns-remap",
+          "getent ahostsv4 short.test >/dev/null; getent ahostsv4 short-other.test >/dev/null; "
+          f"printf remapped | socat -T 30 - UDP4:{NAMED}:9701",
+      )
+      prompt_id, destination = wait_pending(9701)
+      assert destination == "short-other.test:9701", destination
+      deny(prompt_id)
+      udp_denied("remap", "short-other.test", 9701)
+      attribution.fail("grep -q remapped /tmp/remap.out")
+      attribution.succeed(f"systemctl stop named-echo; ip addr del {NAMED}/32 dev lo")
     '';
 
     forged = ''
@@ -433,36 +661,7 @@ let
       # an attacker-run zone answers them. None may reach the cache, a prompt,
       # the pending list or a daemon log; the valid names on the same address
       # still do.
-      HOSTILE = "198.51.100.90"
-      hostile_names = [
-          "benign-h2.test", "benign-h.test", "evil?.test", "two words.test", "frag#x.test",
-      ]
-      start_observer("dns-hostile")
-      hostile_script = (
-          "dns-udp-query " + " ".join(shlex.quote(name) for name in hostile_names)
-          + "; " + raw_udp(9401, HOSTILE)
-      )
-      start_sandbox("hostile", "dns-a-bash", "dns-hostile", hostile_script)
-      prompt_id, destination = wait_pending(9401)
-      assert destination == "benign-h.test:9401", f"hostile prompt named {destination!r}"
-      push = wait_push("dns-hostile", 9401)
-      base, marker, fragment = push["url"].partition("#agent-sandbox-aliases=")
-      assert push["host"] == "benign-h.test", push
-      assert base == f"udp://{HOSTILE}:9401", push
-      assert marker and json.loads(fragment) == ["benign-h2.test"], push
-      for name in hostile_names[2:]:
-          attribution.succeed(
-              f"grep -qF {shlex.quote('query ' + name)} /var/log/dns-upstream.log"
-          )
-      surfaces = attribution.succeed(
-          f"{approve} pending; cat /tmp/ui-dns-hostile.log /run/agent-sandbox/dns-cache.json; "
-          "journalctl --no-pager -b -u agent-sandbox-nfq.service -u agent-sandbox-dns.service "
-          "-u agent-sandbox-policy.service"
-      )
-      for needle in ("evil?", "two words", "two\\032words", "frag#x"):
-          assert needle not in surfaces, f"hostile name fragment {needle!r} reached a surface"
-      deny(prompt_id)
-      udp_denied("hostile", "benign-h.test", 9401)
+      check_hostile("hostile", 9401, raw_udp, "udp", "nfq", check_upstream=True)
     '';
 
     many = ''
@@ -476,7 +675,7 @@ let
       prompt_id, destination = wait_pending(9402)
       assert destination == "many-59.test:9402", destination
       push = wait_push("dns-many", 9402)
-      aliases = json.loads(push["url"].partition("#agent-sandbox-aliases=")[2])
+      aliases = push["aliases"]
       assert aliases == [f"many-{index}.test" for index in range(58, 50, -1)], aliases
       cached = int(attribution.succeed(
           f"${pkgs.jq}/bin/jq '.entries[\"{MANY}\"] | length' /run/agent-sandbox/dns-cache.json"
@@ -503,36 +702,43 @@ let
       udp_denied("multi", "multi.test", 9601)
     '';
 
+    outage = ''
+      # A stalled or stopped upstream yields SERVFAIL within the forwarder's
+      # five second timeout, over UDP and TCP, and lookups work again after.
+      def timed_lookup(tag, lookup):
+          output = run_sandbox(
+              "dns-a-bash", tag,
+              f"start=$(date +%s); {lookup}; echo elapsed=$(( $(date +%s) - start ))",
+          )
+          return output, int(output.split("elapsed=")[1].split()[0])
+
+      output, _ = timed_lookup("dns-before-outage", "dns-udp-query tcp-ok.test")
+      assert "tcp-ok.test rcode=0" in output, output
+
+      output, elapsed = timed_lookup("dns-stall-udp", "dns-udp-query stall.test")
+      assert "stall.test rcode=2" in output, output
+      assert 4 <= elapsed <= 8, f"stalled udp lookup took {elapsed}s"
+      output, elapsed = timed_lookup("dns-stall-tcp", "dns-tcp-query stall.test")
+      assert "rcode=2 address=none" in output, output
+      assert 4 <= elapsed <= 8, f"stalled tcp lookup took {elapsed}s"
+
+      attribution.succeed("systemctl stop agent-sandbox-vm-dns-upstream.service")
+      output, elapsed = timed_lookup("dns-down", "dns-udp-query tcp-ok.test; dns-tcp-query tcp-ok.test")
+      assert "tcp-ok.test rcode=2" in output and "rcode=2 address=none" in output, output
+      assert elapsed <= 12, f"lookups with the upstream down took {elapsed}s"
+
+      attribution.succeed("systemctl start agent-sandbox-vm-dns-upstream.service")
+      attribution.wait_for_open_port(5353, "169.254.100.1")
+      output, _ = timed_lookup("dns-after-outage", "dns-udp-query tcp-ok.test")
+      assert "tcp-ok.test rcode=0" in output, output
+    '';
+
     rawtcp = ''
       # Raw TCP in proxy mode goes through the proxy, not the NFQUEUE transport
       # check. Its prompt still names the host the DNS cache gave the address
       # and lists the other names the address is known by. The sandbox also
       # resolves three names no hostname can be spelled as; none may appear.
-      HOSTILE = "198.51.100.90"
-      tcp_names = [
-          "benign-h2.test", "benign-h.test", "evil?.test", "two words.test", "frag#x.test",
-      ]
-      start_observer("dns-rawtcp")
-      rawtcp_script = (
-          "dns-udp-query " + " ".join(shlex.quote(name) for name in tcp_names)
-          + "; " + raw_connect(9501, HOSTILE)
-      )
-      start_sandbox("rawtcp", "dns-a-bash", "dns-rawtcp", rawtcp_script)
-      prompt_id, destination = wait_pending(9501)
-      assert destination == "benign-h.test:9501", f"raw TCP prompt named {destination!r}"
-      push = wait_push("dns-rawtcp", 9501)
-      base, marker, fragment = push["url"].partition("#agent-sandbox-aliases=")
-      assert push["host"] == "benign-h.test", push
-      assert push["scheme"] == "tcp", push
-      assert marker and json.loads(fragment) == ["benign-h2.test"], f"alias fragment {fragment!r}: {push}"
-      surfaces = attribution.succeed(
-          f"{approve} pending; cat /tmp/ui-dns-rawtcp.log; "
-          "journalctl --no-pager -b -u agent-sandbox-proxy.service -u agent-sandbox-policy.service"
-      )
-      for needle in ("evil?", "two words", "two\\032words", "frag#x"):
-          assert needle not in surfaces, f"hostile name fragment {needle!r} reached a surface"
-      deny(prompt_id)
-      denied("rawtcp", f"{HOSTILE}:9501")
+      check_hostile("rawtcp", 9501, raw_connect, "tcp", "proxy")
     '';
 
     sched = ''
@@ -574,10 +780,9 @@ let
       assert chosen in ("shared-a.test", "shared-b.test"), f"shared-IP prompt named {destination!r}"
       other = ({"shared-a.test", "shared-b.test"} - {chosen}).pop()
       push = wait_push("dns-shared", 9201)
-      base, marker, fragment = push["url"].partition("#agent-sandbox-aliases=")
       assert push["host"] == chosen, f"push host {push['host']!r}, pending host {chosen!r}: {push}"
-      assert base == f"udp://{SHARED}:9201", f"push url base {base!r}: {push}"
-      assert marker and json.loads(fragment) == [other], f"alias fragment {fragment!r}, want [{other!r}]: {push}"
+      assert push["url"] == f"udp://{SHARED}:9201", push
+      assert push["aliases"] == [other], f"want [{other!r}]: {push}"
       deny(prompt_id)
       udp_denied("shared", chosen, 9201)
     '';
@@ -621,6 +826,46 @@ let
       udp_denied("deny-b", "shared-a.test", 9302)
     '';
 
+    wire = ''
+      # Malformed queries from a sandbox get no answer and are not forwarded;
+      # malformed upstream replies become SERVFAIL and attribute nothing. No
+      # daemon restarts.
+      def daemon_state():
+          return [
+              attribution.succeed(f"systemctl show -p MainPID -p NRestarts agent-sandbox-{unit}.service")
+              for unit in ("dns", "nfq", "policy", "proxy")
+          ]
+
+      def upstream_queries():
+          return attribution.succeed("grep '^query ' /var/log/dns-upstream.log || true").splitlines()
+
+      before = daemon_state()
+      seen = len(upstream_queries())
+      output = run_sandbox("dns-a-bash", "dns-wire", "python3 ${hostileQueriesPy}")
+      assert "udp-replies=[]" in output, output
+      # The connection that carried zero-length and unparseable frames still
+      # answers a good query.
+      assert "tcp-after-junk rcode=0" in output, output
+      output = run_sandbox("dns-a-bash", "dns-wire-ok", "dns-udp-query tcp-ok.test")
+      assert "tcp-ok.test rcode=0" in output, output
+      forwarded = upstream_queries()[seen:]
+      assert forwarded == ["query tcp-ok.test"] * 2, f"malformed queries reached the upstream: {forwarded}"
+
+      output = run_sandbox("dns-a-bash", "dns-bad-replies", "python3 ${badRepliesPy}; dns-tcp-query loop.test")
+      for name in ("garbage.test", "loop.test", "cut.test", "overcount.test"):
+          assert f"{name} rcode=2 answers=0" in output, output
+          attribution.succeed(f"grep -qx 'query {name}' /var/log/dns-upstream.log")
+      assert "rcode=2 address=none" in output, output
+      output = run_sandbox("dns-a-bash", "dns-good-reply", "dns-udp-query wellformed.test")
+      assert "wellformed.test rcode=0" in output, output
+      cache = attribution.succeed("cat /run/agent-sandbox/dns-cache.json")
+      assert "198.51.100.131" in cache, cache
+      assert "198.51.100.130" not in cache, cache
+
+      after = daemon_state()
+      assert after == before, f"a daemon restarted: {before} -> {after}"
+    '';
+
   };
   # DNS upstream behind the forwarder. Answers are fixed per name; two names
   # share one address, and the forged names make it send datagrams the
@@ -650,6 +895,9 @@ let
         "x-a.test": "198.51.100.95",
         "x-b.test": "198.51.100.95",
         "multi.test": ["198.51.100.101", "198.51.100.102", "198.51.100.103"],
+        "short.test": "198.51.100.120",
+        "short-other.test": "198.51.100.120",
+        "wellformed.test": "198.51.100.131",
     }
 
 
@@ -678,15 +926,28 @@ let
         return query_id, ".".join(labels), qtype, data[12 : index + 5]
 
 
-    def reply(query_id, question, addresses):
+    def reply(query_id, question, addresses, ttl=300):
         if isinstance(addresses, str):
             addresses = [addresses]
         answer = b"".join(
-            b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + socket.inet_aton(address)
+            b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, ttl, 4) + socket.inet_aton(address)
             for address in addresses or []
         )
         header = struct.pack("!HHHHHH", query_id, 0x8180, 1, len(addresses or []), 0, 0)
         return header + question + answer
+
+
+    def malformed(name, query_id, question):
+        # The header and question answer the query; the record does not parse.
+        header = struct.pack("!HHHHHH", query_id, 0x8180, 1, 1, 0, 0) + question
+        record = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + socket.inet_aton("198.51.100.130")
+        if name == "garbage.test":
+            return header + b"\xff" * 40
+        if name == "loop.test":
+            return header + struct.pack("!H", 0xC000 | len(header)) + record[2:]
+        if name == "cut.test":
+            return header + record[:-2]
+        return struct.pack("!HHHHHH", query_id, 0x8180, 1, 5, 0, 0) + question + record
 
 
     def replies(data, tcp):
@@ -695,6 +956,10 @@ let
         if name.startswith("many-") and name.endswith(".test") and qtype == 1:
             address = "198.51.100.91"
         log("query " + name)
+        if name == "stall.test":
+            return []
+        if name in ("garbage.test", "loop.test", "cut.test", "overcount.test"):
+            return [malformed(name, query_id, question)]
         if name == "forged.test" and qtype == 1 and not tcp:
             log("forged-udp " + name)
             return [
@@ -705,7 +970,7 @@ let
         if name == "tcp-forged.test" and qtype == 1 and tcp:
             log("forged-tcp " + name)
             return [reply(query_id ^ 0xFFFF, question, DECOY_TCP)]
-        return [reply(query_id, question, address)]
+        return [reply(query_id, question, address, 6 if name == "short.test" else 300)]
 
 
     def read_exact(conn, count):

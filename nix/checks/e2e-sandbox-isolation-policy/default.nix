@@ -8,4 +8,5 @@
   "project"
   "replay"
   "session"
+  "pid"
 ]

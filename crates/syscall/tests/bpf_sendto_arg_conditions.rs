@@ -13,7 +13,7 @@
 )]
 #![cfg(target_os = "linux")]
 
-use agent_sandbox_syscall::{build_filter, default_syscalls};
+use agent_sandbox_syscall::{build_filter, default_syscalls, floor::FileCreation};
 
 #[test]
 fn sendto_traps_only_when_a_destination_is_named() {
@@ -21,7 +21,7 @@ fn sendto_traps_only_when_a_destination_is_named() {
     // SAFETY: `pair` is a live two-element array, as `socketpair` requires.
     let made = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) };
     assert_eq!(made, 0, "socketpair failed");
-    let filter = build_filter(&default_syscalls());
+    let filter = build_filter(&default_syscalls(), FileCreation::Broker);
 
     // SAFETY: `fork` is called with no locks held by this test thread, and the
     // child only issues async-signal-safe syscalls before `_exit`.

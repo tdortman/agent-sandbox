@@ -6,13 +6,11 @@
 {
   lib,
   pkgs,
-  inputs,
   ...
 }:
 let
   agentSandboxLib = import ../../modules/nixos/agent-sandbox/lib.nix {
     inherit lib;
-    inherit (inputs) jail-nix;
   };
 
   sampleWrapper = agentSandboxLib.mkWrapPackage pkgs {

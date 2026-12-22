@@ -1,19 +1,15 @@
 {
   lib,
   pkgs,
-  inputs,
   ...
 }:
 let
   agentSandboxLib = import ../../modules/nixos/agent-sandbox/lib.nix {
     inherit lib;
-    inherit (inputs) jail-nix;
   };
   contract =
-    assert runtime.policyContext;
     assert runtime.policySocket == "/run/test/policyd.sock";
     assert runtime.exportedJson == "/var/lib/test/policy.json";
-    assert runtime.exportedNix == "/var/lib/test/policy.nix";
     assert runtime.interactiveApproval == false;
     assert runtime.approvalTimeout == 47.5;
     assert runtime.pauseClockWhileFrozen == false;
@@ -34,16 +30,11 @@ let
     assert runtime.policyTimeout == 100.0;
     assert runtime.dnsForwardTarget == "192.0.2.53:53";
     true;
-  # Static (jail.nix) and dynamic-FS wrappers both go through the netns
-  # enter prefix.
   mkWrapper =
-    {
-      dynamic,
-      pause,
-    }:
+    pause:
     agentSandboxLib.mkWrapPackage pkgs {
       package = pkgs.hello;
-      fsArmPkg = if dynamic then pkgs.hello else null;
+      fsArmPkg = pkgs.hello;
 
       network = {
         netnsEnter = "/run/test/netns-enter";
@@ -55,7 +46,6 @@ let
         httpProxy.enable = false;
         network = { };
         pauseClockWhileFrozen = pause;
-        policyContext = false;
       };
 
       syscallArmPkg = pkgs.hello;
@@ -70,8 +60,6 @@ let
     };
   };
   rootCfg = {
-    gates.filesystem.enable = false;
-
     network = {
       enable = true;
       dnsForwardTarget = "192.0.2.53:53";
@@ -91,7 +79,6 @@ let
       approvalTimeout = 47.5;
       autoSpawnPolicyUi = true;
       exportedJson = "/var/lib/test/policy.json";
-      exportedNix = "/var/lib/test/policy.nix";
       interactiveApproval = false;
       pauseClockWhileFrozen = false;
       socketPath = "/run/test/policyd.sock";
@@ -122,24 +109,9 @@ pkgs.runCommand "host-runtime-contract" { } ''
     return 1
   }
 
-  ${lib.concatMapStrings
-    (
-      dynamic:
-      let
-        mode = "(dynamic=${lib.boolToString dynamic})";
-        wrapper = pause: mkWrapper { inherit dynamic pause; };
-      in
-      ''
-        # The netns enter helper runs with exactly the expected flags.
-        chain_has ${wrapper true} '/run/test/netns-enter --new-time-namespace agent-sandbox' || fail "pause on ${mode}: no launcher runs the enter helper with a time namespace"
-        chain_has ${wrapper false} '/run/test/netns-enter agent-sandbox' || fail "pause off ${mode}: no launcher runs the enter helper"
-        ! chain_has ${wrapper false} '--new-time-namespace' || fail "pause off ${mode}: wrapper requests a time namespace"
-      ''
-    )
-    [
-      true
-      false
-    ]
-  }
+  # The netns enter helper runs with exactly the expected flags.
+  chain_has ${mkWrapper true} '/run/test/netns-enter --new-time-namespace agent-sandbox' || fail "pause on: no launcher runs the enter helper with a time namespace"
+  chain_has ${mkWrapper false} '/run/test/netns-enter agent-sandbox' || fail "pause off: no launcher runs the enter helper"
+  ! chain_has ${mkWrapper false} '--new-time-namespace' || fail "pause off: wrapper requests a time namespace"
   touch $out
 ''

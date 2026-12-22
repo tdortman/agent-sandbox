@@ -1,11 +1,11 @@
-//! The open/openat BPF conditions allow provably device-free opens in-kernel.
+//! The open/openat BPF conditions of a filesystem-mediating filter allow only
+//! directory opens in-kernel.
 //!
 //! A child installs the default filter with no notification listener, so any
-//! trapped syscall fails with `ENOSYS` instead of reaching a broker. Opens
-//! whose flags prove no device node is reachable must succeed; every other
-//! open-family shape must trap. This pins the exact predicate the broker's
-//! `open_flags_prove_not_a_device` check implements, so the two layers can
-//! never disagree about what reaches userspace.
+//! trapped syscall fails with `ENOSYS` instead of reaching a broker. Directory
+//! opens decide nothing and must succeed; every other open-family shape must
+//! trap, `O_CREAT|O_EXCL` included, because the broker is the one that creates
+//! files.
 //!
 //! Raw `fork`/`seccomp` oracle: no safe wrapper exists in this crate's
 //! dependency closure for installing a filter in a child, so the test uses
@@ -18,7 +18,7 @@
 
 use std::{ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
 
-use agent_sandbox_syscall::{build_filter, default_syscalls};
+use agent_sandbox_syscall::{build_filter, default_syscalls, floor::FileCreation};
 
 fn c(s: &std::ffi::OsStr) -> CString {
     CString::new(s.as_bytes()).expect("probe path has no interior nul")
@@ -35,7 +35,7 @@ fn open_flag_conditions_match_the_broker_predicate() {
     let exists = c(base.join("exists.txt").as_os_str());
     let fresh = c(base.join("fresh.txt").as_os_str());
     let fresh_creat = c(base.join("fresh-creat.txt").as_os_str());
-    let filter = build_filter(&default_syscalls());
+    let filter = build_filter(&default_syscalls(), FileCreation::Broker);
 
     // Everything the child touches is built before `fork`: after forking a
     // multithreaded test runner only async-signal-safe calls are allowed.
@@ -111,13 +111,14 @@ unsafe fn child(
         {
             libc::_exit(3);
         }
-        // 4: O_CREAT|O_EXCL fails EEXIST on anything existing, so it creates.
+        // 4: O_CREAT|O_EXCL creates a file, which only the broker may do.
         if libc::openat(
             libc::AT_FDCWD,
             fresh.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
-        ) < 0
+        ) >= 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
         {
             libc::_exit(4);
         }

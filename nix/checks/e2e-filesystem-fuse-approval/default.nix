@@ -54,7 +54,6 @@ pkgs.testers.runNixOSTest (_: {
 
       agent-sandbox = {
         enable = true;
-        gates.filesystem.enable = true;
 
         packages = [
           (mkBash "sandbox-fuse-bash" {
@@ -76,9 +75,24 @@ pkgs.testers.runNixOSTest (_: {
   testScript = ''
     import shlex
     import time
+    import json
 
     approve = "runuser -u sandbox -- agent-sandbox-approve"
     mountpoint = "/var/lib/agent-sandbox-test/fuse-prompt"
+
+    def prompt_for(path, on_missing=None):
+        for _ in range(120):
+            for line in fuse.succeed(f"{approve} pending").splitlines():
+                fields = line.split("\t")
+                if len(fields) < 5 or fields[1] != "filesystem":
+                    continue
+                if fields[4] == path:
+                    return fields[0]
+                fuse.succeed(f"{approve} approve {fields[0]} once")
+            time.sleep(0.5)
+        if on_missing is not None:
+            raise AssertionError(on_missing())
+        raise Exception(f"no filesystem prompt for {path}")
 
     start_all()
     fuse.wait_for_unit("multi-user.target")
@@ -94,20 +108,7 @@ pkgs.testers.runNixOSTest (_: {
     # The mount waits on a filesystem prompt for its mountpoint, which froze
     # the sandbox while the shim waits for policyd's reply. Reads outside the
     # policy before it, such as /etc/passwd, prompt too and are approved once.
-    prompt = None
-    for _ in range(120):
-        for line in fuse.succeed(f"{approve} pending").splitlines():
-            fields = line.split("\t")
-            if len(fields) < 5 or fields[1] != "filesystem":
-                continue
-            if fields[4] == mountpoint:
-                prompt = fields[0]
-                break
-            fuse.succeed(f"{approve} approve {fields[0]} once")
-        if prompt:
-            break
-        time.sleep(0.5)
-    assert prompt, fuse.succeed("journalctl -u fuse-prompt.service --no-pager")
+    prompt = prompt_for(mountpoint, lambda: fuse.succeed("journalctl -u fuse-prompt.service --no-pager"))
     fuse.succeed(
         "pid=$(pgrep -u sandbox -f '^[^ ]*python3 -I [^ ]*fuse-approval-probe\\.py' | head -1); "
         + "scope=$(awk -F: '$1 == 0 {print $3}' /proc/$pid/cgroup); "
@@ -161,18 +162,6 @@ pkgs.testers.runNixOSTest (_: {
     def step(fifo):
         fuse.succeed(f"printf 'step\\n' > {fifo}")
 
-    def prompt_for(path):
-        for _ in range(120):
-            for line in fuse.succeed(f"{approve} pending").splitlines():
-                fields = line.split("\t")
-                if len(fields) < 5 or fields[1] != "filesystem":
-                    continue
-                if fields[4] == path:
-                    return fields[0]
-                fuse.succeed(f"{approve} approve {fields[0]} once")
-            time.sleep(0.5)
-        raise Exception(f"no filesystem prompt for {path}")
-
     def policyd_checks(path):
         line = f"journalctl -u agent-sandbox-policy.service --no-pager | grep -c 'filesystem check path={path} ' || true"
         return int(fuse.succeed(line).strip())
@@ -205,5 +194,44 @@ pkgs.testers.runNixOSTest (_: {
 
     for fifo in (fifo_a, fifo_b):
         step(fifo)
+
+    # A session deny holds in the sandbox's own answers once a static rule
+    # would allow the path. It is for a read-write open, so it covers both the
+    # later read and the truncate.
+    tree = "/var/lib/agent-sandbox-test/session-deny"
+    target, sibling = f"{tree}/target", f"{tree}/sibling"
+    fuse.succeed(f"install -d -m 0755 -o sandbox -g users {tree}")
+    for path in (target, sibling):
+        fuse.succeed(f"printf kept >{path} && chown sandbox:users {path}")
+    ui_c = start_observer("vm-fs-session-deny")
+    fifo_c, out_c = start_sandbox(
+        "fs-session-deny", "vm-fs-session-deny",
+        f": <>{target} || echo first-refused; read -r _; "
+        f"for f in {sibling} {target}; do "
+        "if cat $f >/dev/null; then echo read $f; else echo refused $f; fi; "
+        "if truncate -s 0 $f; then echo cut $f; else echo uncut $f; fi; "
+        "done; echo finished; read -r _",
+    )
+    fuse.succeed(f"{approve} deny {prompt_for(target)} session --session-id {ui_c}")
+    fuse.wait_until_succeeds(f"grep -q '^first-refused' {out_c}", timeout=30)
+
+    config = "/home/user/.config/agent-sandbox"
+    allow_tree = json.dumps({"filesystem": {"allow": [{"path": tree, "access": "all"}], "deny": []}})
+    fuse.fail(f"test -e {config}/policy.json")
+    fuse.succeed(command("runuser", "-u", "sandbox", "--", "mkdir", "-p", config))
+    fuse.succeed(command("runuser", "-u", "sandbox", "--", "sh", "-c", command("printf", "%s", allow_tree) + f" >{config}/policy.json"))
+    # The monitor refetches its policy every second.
+    time.sleep(3)
+    step(fifo_c)
+    fuse.wait_until_succeeds(f"grep -q '^finished' {out_c}", timeout=60)
+    outcome = fuse.succeed(f"cat {out_c}")
+    for line in [f"read {sibling}", f"cut {sibling}", f"refused {target}", f"uncut {target}"]:
+        assert line in outcome.splitlines(), (line, outcome)
+    assert fuse.succeed(f"cat {target}") == "kept"
+    # The sibling was answered without policyd, so the rule had reached the
+    # sandbox's own copy, which therefore also held the deny.
+    assert policyd_checks(sibling) == 0, "the static rule was not answered locally"
+    fuse.succeed(f"rm {config}/policy.json")
+    step(fifo_c)
   '';
 })

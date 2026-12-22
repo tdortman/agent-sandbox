@@ -38,11 +38,6 @@ pkgs.testers.runNixOSTest (_: {
         agent-sandbox = {
           enable = true;
 
-          gates = {
-            filesystem.enable = true;
-            syscalls.enable = true;
-          };
-
           network = {
             enable = true;
 
@@ -102,22 +97,45 @@ pkgs.testers.runNixOSTest (_: {
     import json
     import re
     import shlex
+    import time
 
     def command(*args):
         return shlex.join(str(arg) for arg in args)
 
+    def as_sandbox_user(*args):
+        return command("runuser", "-u", "sandbox", "--", *args)
+
+    def launch_unit(unit, body):
+        dynamic.succeed(command(
+            "systemd-run", f"--unit={unit}", "--service-type=exec",
+            "--setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin",
+            "sh", "-c", body,
+        ))
+
+    def scope_of(pid):
+        cgroup = dynamic.succeed(f"sed -n 's/^0:://p' /proc/{pid}/cgroup").strip()
+        return cgroup, re.fullmatch(r".*/agent-sandbox-(\d+)_\d+\.scope", cgroup)
+
+    def wait_unit(*names):
+        for name in names:
+            dynamic.wait_for_unit(name)
+
+    session_env = (
+        "env",
+        "XDG_RUNTIME_DIR=/run/user/1000",
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+    )
     mutations = "/var/lib/agent-sandbox-test/dynamic-mutations"
     fsmon_pattern = "^/nix/store/[^ ]*/bin/agent-sandbox-fsmon"
     shared_dir = "/run/agent-sandbox/shared"
     sandbox_socket = shared_dir + "/sandbox-policy.sock"
 
+    ${e2e.pyTrustHelper}
+
     start_all()
-    dynamic.wait_for_unit("multi-user.target")
-    dynamic.wait_for_unit("agent-sandbox-policy.socket")
-    dynamic.wait_for_unit("agent-sandbox-policy.service")
     # The live sandbox must start in its own scope, so the lingering user
     # manager has to be up first.
-    dynamic.wait_for_unit("user@1000.service")
+    wait_unit("multi-user.target", "agent-sandbox-policy.socket", "agent-sandbox-policy.service", "user@1000.service")
 
     # One long-lived sandbox, driven through a fifo so every probe runs in the
     # same sandbox before and after the restart.
@@ -136,12 +154,8 @@ pkgs.testers.runNixOSTest (_: {
         "esac; "
         "status=$?; printf '%s %s\\n' \"$token\" \"$status\"; done"
     )
-    launch = command("runuser", "-u", "sandbox", "--", "sandbox-dynamic-bash", "-c", script)
-    dynamic.succeed(command(
-        "systemd-run", "--unit=restart-live", "--service-type=exec",
-        "--setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin",
-        "sh", "-c", "exec " + launch + " < /tmp/restart-input > /tmp/restart-output 2>/tmp/restart-errors",
-    ))
+    launch = as_sandbox_user("sandbox-dynamic-bash", "-c", script)
+    launch_unit("restart-live", f"exec {launch} < /tmp/restart-input > /tmp/restart-output 2>/tmp/restart-errors")
     # Keep the pipe open across probes.
     dynamic.succeed("sh -c 'exec 3>/tmp/restart-input; sleep 600' >/dev/null 2>&1 &")
     tokens = iter(range(1000))
@@ -200,30 +214,25 @@ pkgs.testers.runNixOSTest (_: {
         return dynamic.succeed(command("systemctl", "show", "-p", prop, "--value", name)).strip()
 
     netns_path = "/run/netns/agent-sandbox"
-    dynamic.wait_for_unit("agent-sandbox-loopback.service")
-    dynamic.wait_for_unit("agent-sandbox-vm-loopback-host.service")
-    dynamic.wait_for_unit("agent-sandbox-vm-echo.service")
+    wait_unit("agent-sandbox-loopback.service", "agent-sandbox-vm-loopback-host.service", "agent-sandbox-vm-echo.service")
     probe("net", "127.0.0.1", "18089")
     probe("connect", "169.254.100.1", "18095")
     probe("echo", "before-switch")
 
-    before = {
-        "netns": dynamic.succeed(command("stat", "-L", "-c", "%i", netns_path)).strip(),
-        "netns_invocation": unit("InvocationID", "agent-sandbox-netns.service"),
-        "loopback_invocation": unit("InvocationID", "agent-sandbox-loopback.service"),
-        "nfq": unit("MainPID", "agent-sandbox-nfq.service"),
-        "dns": unit("MainPID", "agent-sandbox-dns.service"),
-        "policyd": unit("MainPID", "agent-sandbox-policy.service"),
-    }
+    checks = [
+        ("MainPID", "agent-sandbox-policy.service", True, ""),
+        ("MainPID", "agent-sandbox-dns.service", True, ""),
+        ("MainPID", "agent-sandbox-nfq.service", False, "nfq restarted"),
+        ("InvocationID", "agent-sandbox-netns.service", False, "netns restarted"),
+        ("InvocationID", "agent-sandbox-loopback.service", False, "loopback restarted"),
+    ]
+    netns_inode = dynamic.succeed(command("stat", "-L", "-c", "%i", netns_path)).strip()
+    before = {name: unit(prop, name) for prop, name, _, _ in checks}
     dynamic.succeed("/run/booted-system/specialisation/changed-policyd/bin/switch-to-configuration test")
-    dynamic.wait_for_unit("agent-sandbox-policy.service")
-    dynamic.wait_for_unit("agent-sandbox-dns.service")
-    assert unit("MainPID", "agent-sandbox-policy.service") != before["policyd"]
-    assert unit("MainPID", "agent-sandbox-dns.service") != before["dns"]
-    assert unit("MainPID", "agent-sandbox-nfq.service") == before["nfq"], "nfq restarted"
-    assert unit("InvocationID", "agent-sandbox-netns.service") == before["netns_invocation"], "netns restarted"
-    assert unit("InvocationID", "agent-sandbox-loopback.service") == before["loopback_invocation"], "loopback restarted"
-    assert dynamic.succeed(command("stat", "-L", "-c", "%i", netns_path)).strip() == before["netns"]
+    wait_unit("agent-sandbox-policy.service", "agent-sandbox-dns.service")
+    for prop, name, should_change, msg in checks:
+        assert (unit(prop, name) != before[name]) == should_change, msg
+    assert dynamic.succeed(command("stat", "-L", "-c", "%i", netns_path)).strip() == netns_inode
     assert dynamic.succeed(command("stat", "-c", "%i", sandbox_socket)).strip() == socket_inode
 
     probe("echo", "after-switch")
@@ -265,11 +274,13 @@ pkgs.testers.runNixOSTest (_: {
         "sandbox-dynamic-curl --version >/dev/null",
     ))
 
-    # The sandbox shares the host PID namespace, so a same-uid host process is
-    # visible in /proc. Its root, its environment and the host policy socket
-    # behind its root are out of reach: the sandbox's Landlock domain denies
-    # ptrace-mode access to processes outside it. The sandbox's own root and
-    # the sandbox policy socket stay reachable.
+    # The sandbox has its own PID namespace, so a same-uid host process is
+    # not in its /proc, and neither is the host policy socket behind that
+    # process's root. The bwrap init and the syscall broker share the
+    # namespace and the sandbox's uid: their roots and environments are out of
+    # reach because the sandbox's Landlock domain denies ptrace-mode access to
+    # processes outside it. The sandbox's own root and the sandbox policy
+    # socket stay reachable.
     peer_unit = "host-peer.service"
     dynamic.succeed(command(
         "systemd-run", "--unit=host-peer", "--service-type=exec", "--uid=sandbox",
@@ -282,25 +293,35 @@ pkgs.testers.runNixOSTest (_: {
     peer = sys.argv[1]
     sandbox_socket = sys.argv[2]
     host_socket = sys.argv[3]
-    assert peer in os.listdir('/proc'), 'the host process is not visible'
+    assert peer not in os.listdir('/proc'), 'the host process is visible'
     os.listdir('/proc/self/root')
     open('/proc/self/environ', 'rb').close()
     reached = socket.socket(socket.AF_UNIX)
     reached.connect(sandbox_socket)
     reached.close()
 
+    def program(pid):
+        with open(f'/proc/{pid}/cmdline', 'rb') as handle:
+            return handle.read().split(bytes(1))[0]
+
+    brokers = [pid for pid in os.listdir('/proc') if pid.isdigit() and program(pid).endswith(b'agent-sandbox-syscall-broker')]
+    assert len(brokers) == 1, brokers
+
     def connect(path):
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(path)
 
-    def read_environ():
-        with open(f'/proc/{peer}/environ', 'rb') as handle:
+    def read_environ(pid):
+        with open(f'/proc/{pid}/environ', 'rb') as handle:
             handle.read()
 
     attempts = {
         'peer root': lambda: os.listdir(f'/proc/{peer}/root'),
-        'peer environ': read_environ,
+        'peer environ': lambda: read_environ(peer),
         'host socket through peer root': lambda: connect(f'/proc/{peer}/root{host_socket}'),
+        'broker root': lambda: os.listdir(f'/proc/{brokers[0]}/root'),
+        'broker environ': lambda: read_environ(brokers[0]),
+        'init environ': lambda: read_environ(1),
         'host socket directly': lambda: connect(host_socket),
     }
     for name, attempt in attempts.items():
@@ -317,25 +338,15 @@ pkgs.testers.runNixOSTest (_: {
     ))
     dynamic.succeed(command("systemctl", "stop", peer_unit))
 
-    # The node runs the network-mode launcher: no PID namespace, so only
-    # policyd's scope kill stops what a finished sandbox leaves behind.
-    session_wrapper = (
-        "env",
-        "XDG_RUNTIME_DIR=/run/user/1000",
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
-    )
-
+    # A finished sandbox leaves no process, scope or monitor behind, the
+    # processes of its scope outside its PID namespace included.
     def fsmon_pids():
         return set(dynamic.succeed("pgrep -f '" + fsmon_pattern + "' || true").split())
 
     def start_lifetime_sandbox(tag, duration, script):
         before = fsmon_pids()
-        launch = command("runuser", "-u", "sandbox", "--", *session_wrapper, "sandbox-dynamic-bash", "-c", script)
-        dynamic.succeed(command(
-            "systemd-run", "--unit=lifetime-" + tag, "--service-type=exec",
-            "--setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin",
-            "sh", "-c", "exec " + launch + " </dev/null >/dev/null 2>/tmp/lifetime-" + tag + "-errors",
-        ))
+        launch = as_sandbox_user(*session_env, "sandbox-dynamic-bash", "-c", script)
+        launch_unit(f"lifetime-{tag}", f"exec {launch} </dev/null >/dev/null 2>/tmp/lifetime-{tag}-errors")
         match = "'^sleep " + str(duration) + "$'"
         try:
             dynamic.wait_until_succeeds("pgrep -u sandbox -f " + match, timeout=60)
@@ -343,17 +354,22 @@ pkgs.testers.runNixOSTest (_: {
             print(dynamic.succeed("cat /tmp/lifetime-" + tag + "-errors"))
             raise
         grandchild = dynamic.succeed("pgrep -u sandbox -f " + match).split()[0]
-        cgroup = dynamic.succeed("sed -n 's/^0:://p' /proc/" + grandchild + "/cgroup").strip()
-        scope = re.fullmatch(r".*/agent-sandbox-(\d+)_\d+\.scope", cgroup)
+        cgroup, scope = scope_of(grandchild)
         assert scope, f"sandbox is not in its own scope: {cgroup}"
         launcher = scope.group(1)
-        bwrap = dynamic.succeed("pgrep -P " + launcher + " -x bwrap").split()[0]
-        argv = dynamic.succeed("tr '\\0' '\\n' < /proc/" + bwrap + "/cmdline").split()
-        assert "--unshare-user" in argv and "--unshare-pid" not in argv, f"not the network-mode launcher: {argv}"
+        # Without a D-Bus relay to clean up, the wrapper execs bwrap, so the
+        # registered launcher is the outer bwrap itself.
+        argv = dynamic.succeed("tr '\\0' '\\n' < /proc/" + launcher + "/cmdline").split()
+        assert "--unshare-pid" in argv and "--unshare-net" not in argv, f"not the network-mode launcher: {argv}"
         started = fsmon_pids() - before
         assert len(started) == 1, f"expected one new fsmon, got {started}"
+        # A process of the scope that the sandbox's PID namespace does not
+        # hold, so only the scope kill ends it.
+        bystander = dynamic.succeed(f"sh -c 'sleep {duration + 100} </dev/null >/dev/null 2>&1 & echo $!'").strip()
+        dynamic.succeed(f"echo {bystander} > /sys/fs/cgroup{cgroup}/cgroup.procs")
         return {
             "grandchild": grandchild,
+            "bystander": bystander,
             "cgroup": cgroup,
             "launcher": launcher,
             "fsmon": started.pop(),
@@ -362,11 +378,11 @@ pkgs.testers.runNixOSTest (_: {
     def assert_sandbox_gone(sandbox):
         # Reaping fsmon is policyd's job, so a zombie fsmon fails this too.
         dynamic.wait_until_fails("test -e /proc/" + sandbox["grandchild"], timeout=5)
+        dynamic.wait_until_fails("test -e /proc/" + sandbox["bystander"], timeout=5)
         dynamic.wait_until_fails("test -e /proc/" + sandbox["fsmon"], timeout=5)
         dynamic.wait_until_fails("test -e /sys/fs/cgroup" + sandbox["cgroup"], timeout=10)
 
-    # The launcher is killed: the broker dies with bwrap and the agent keeps a
-    # seccomp filter without a listener.
+    # The launcher is killed.
     killed = start_lifetime_sandbox("kill", 7001, "setsid sleep 7001 & exec sleep 7000")
     dynamic.succeed("kill -KILL " + killed["launcher"])
     assert_sandbox_gone(killed)
@@ -387,6 +403,22 @@ pkgs.testers.runNixOSTest (_: {
     assert status == "7", f"agent exit status lost: {status}"
     dynamic.succeed("rm -f " + go_file)
 
+    # A sandbox never runs without its filesystem monitor: when the monitor
+    # dies under a running sandbox, policyd kills the sandbox's whole scope,
+    # the detached grandchild included.
+    def policyd_logged(message):
+        return int(dynamic.succeed(
+            "journalctl -u agent-sandbox-policy.service --no-pager | grep -c " + shlex.quote(message) + " || true"
+        ).strip())
+
+    monitor_message = "filesystem monitor exited while its sandbox was running; killing the sandbox"
+    monitor_kills = policyd_logged(monitor_message)
+    unmonitored = start_lifetime_sandbox("monitor", 7008, "setsid sleep 7008 & exec sleep 7009")
+    dynamic.succeed("kill -KILL " + unmonitored["fsmon"])
+    assert_sandbox_gone(unmonitored)
+    dynamic.fail("pgrep -u sandbox -f '^sleep 700[89]$'")
+    assert policyd_logged(monitor_message) == monitor_kills + 1, "policyd did not kill the unmonitored sandbox"
+
     # The long-lived sandbox registered with a policyd that has been
     # restarted since. policyd restored the registration and armed its
     # launcher watch again, so killing the launcher still takes the whole
@@ -395,8 +427,7 @@ pkgs.testers.runNixOSTest (_: {
     # restart-live service unit; only the sandboxed processes are in the scope.
     live_scope = None
     for pid in dynamic.succeed("pgrep -u sandbox -f 'while read -r token'").split():
-        cgroup = dynamic.succeed("sed -n 's/^0:://p' /proc/" + pid + "/cgroup").strip()
-        match = re.fullmatch(r".*/agent-sandbox-(\d+)_\d+\.scope", cgroup)
+        cgroup, match = scope_of(pid)
         if match:
             live, live_cgroup, live_scope = pid, cgroup, match
             break
@@ -413,13 +444,8 @@ pkgs.testers.runNixOSTest (_: {
     MARKER = mutations + "/second-ran"
 
     def sandbox(package, session, script):
-        env = [
-            "XDG_RUNTIME_DIR=/run/user/1000",
-            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
-            f"AGENT_SANDBOX_SESSION_ID={session}",
-        ]
-        inner = f"cd /home/user && {shlex.join([package, '-c', script])}"
-        return shlex.join(["runuser", "-u", "sandbox", "--", "env", *env, "sh", "-c", inner])
+        inner = f"cd /home/user && {command(package, '-c', script)}"
+        return as_sandbox_user(*session_env, f"AGENT_SANDBOX_SESSION_ID={session}", "sh", "-c", inner)
 
     # A first sandbox registers the session for its package and keeps running.
     dynamic.succeed(
@@ -450,9 +476,6 @@ pkgs.testers.runNixOSTest (_: {
     project = "/home/user/sandbox-cwd"
     policy = project + "/.agent-sandbox/policy.json"
 
-    def as_sandbox_user(*args):
-        return shlex.join(["runuser", "-u", "sandbox", "--", *args])
-
     def project_policy(*paths):
         return json.dumps({"filesystem": {"allow": [{"path": path, "access": "read"} for path in paths]}})
 
@@ -467,6 +490,7 @@ pkgs.testers.runNixOSTest (_: {
     dynamic.succeed(f"printf early > {early} && printf late > {late}")
     dynamic.succeed(as_sandbox_user("mkdir", "-p", project + "/.agent-sandbox"))
     write_policy(early)
+    trust_project(dynamic, project)
 
     # A long-lived sandbox of that project tries both files every moment.
     probe_loop = (
@@ -474,18 +498,8 @@ pkgs.testers.runNixOSTest (_: {
         f"if cat {base}/project-$name >/dev/null 2>&1; then echo \"$name ok\"; else echo \"$name denied\"; fi; "
         f"done >> {probe_log}; sleep 0.3; done"
     )
-    project_launch = (
-        f"cd {project} && exec "
-        + as_sandbox_user(
-            "env", "XDG_RUNTIME_DIR=/run/user/1000", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
-            "sandbox-dynamic-bash", "-c", probe_loop,
-        )
-    )
-    dynamic.succeed(shlex.join([
-        "systemd-run", "--unit=project-probe", "--service-type=exec",
-        "--setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin",
-        "sh", "-c", project_launch + " </dev/null >/dev/null 2>/tmp/project-probe-errors",
-    ]))
+    project_launch = f"cd {project} && exec {as_sandbox_user(*session_env, 'sandbox-dynamic-bash', '-c', probe_loop)}"
+    launch_unit("project-probe", f"{project_launch} </dev/null >/dev/null 2>/tmp/project-probe-errors")
 
     try:
         wait_latest("early", "ok")
@@ -514,5 +528,211 @@ pkgs.testers.runNixOSTest (_: {
         print(dynamic.succeed("tail -n 20 " + probe_log + "; journalctl -u agent-sandbox-policy.service --no-pager | tail -n 40"))
         raise
     wait_latest("early", "ok")
+
+    # The filesystem monitor answers every permission event while policyd
+    # restarts under a storm of concurrent opens: no open hangs, and none that
+    # a rule or the missing approval refuses ever succeeds.
+    flood = """
+    import json, os, threading, time
+    base = "/var/lib/agent-sandbox-test"
+    allowed = base + "/dynamic-read"
+    refused = [base + "/dynamic-denied", base + "/dynamic-unlisted"]
+    stop = base + "/dynamic-mutations/flood-stop"
+    counts = {"allowed": 0, "allowed_failed": 0, "refused": 0, "leaked": 0, "slowest": 0.0}
+    lock = threading.Lock()
+
+    def worker(index):
+        path = allowed if index % 4 == 0 else refused[index % 2]
+        while not os.path.exists(stop):
+            begun = time.monotonic()
+            try:
+                os.close(os.open(path, os.O_RDONLY))
+                opened = True
+            except PermissionError:
+                opened = False
+            took = time.monotonic() - begun
+            with lock:
+                if path == allowed:
+                    counts["allowed" if opened else "allowed_failed"] += 1
+                else:
+                    counts["leaked" if opened else "refused"] += 1
+                counts["slowest"] = max(counts["slowest"], took)
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(32)]
+    for thread in threads:
+        thread.start()
+    while any(thread.is_alive() for thread in threads):
+        with lock:
+            print(json.dumps(counts), flush=True)
+        time.sleep(0.2)
+    print(json.dumps(dict(counts, done=True)), flush=True)
+    """
+    flood_stop = mutations + "/flood-stop"
+    flood_launch = as_sandbox_user(
+        "sandbox-dynamic-bash", "-c", command("python3", "-c", flood),
+    )
+    launch_unit("open-flood", f"exec {flood_launch} </dev/null >/tmp/flood-output 2>/tmp/flood-errors")
+
+    def flood_counts():
+        return json.loads(dynamic.succeed("tail -n 1 /tmp/flood-output"))
+
+    def wait_flood(predicate):
+        for _ in range(600):
+            status, line = dynamic.execute("tail -n 1 /tmp/flood-output")
+            if status == 0 and line.strip():
+                counts = json.loads(line)
+                if predicate(counts):
+                    return counts
+            time.sleep(0.1)
+        print(dynamic.succeed("cat /tmp/flood-errors; tail -n 3 /tmp/flood-output"))
+        raise AssertionError("the open flood stopped making progress")
+
+    wait_flood(lambda counts: counts["allowed"] > 0 and counts["refused"] > 0)
+    flood_monitors = fsmon_pids()
+    for _ in range(3):
+        before = flood_counts()
+        dynamic.succeed("systemctl reset-failed agent-sandbox-policy.service; systemctl restart agent-sandbox-policy.service")
+        dynamic.wait_for_unit("agent-sandbox-policy.service")
+        wait_flood(lambda counts: counts["allowed"] > before["allowed"] and counts["refused"] > before["refused"])
+    assert fsmon_pids() == flood_monitors, "a restart replaced or lost a filesystem monitor"
+    dynamic.succeed("touch " + flood_stop)
+    flooded = wait_flood(lambda counts: counts.get("done"))
+    print("open flood:", flooded)
+    assert flooded["leaked"] == 0, f"refused opens succeeded across the restarts: {flooded}"
+    assert flooded["slowest"] < 20, f"an open hung across the restarts: {flooded}"
+    dynamic.fail("grep -q Traceback /tmp/flood-errors")
+    dynamic.succeed("rm -f " + flood_stop)
+
+    # A sandbox whose launcher dies while policyd is down is killed by the
+    # next policyd; a sandbox whose launcher lives is kept. The sockets are
+    # stopped too, or any request would start policyd again.
+    def stop_policyd():
+        dynamic.succeed("systemctl stop agent-sandbox-policy.socket agent-sandbox-policy.service")
+
+    def start_policyd():
+        dynamic.succeed(
+            "systemctl reset-failed agent-sandbox-policy.service agent-sandbox-policy.socket || true; "
+            "systemctl start agent-sandbox-policy.socket agent-sandbox-policy.service"
+        )
+        dynamic.wait_for_unit("agent-sandbox-policy.service")
+
+    state_file = "/run/agent-sandbox/sandbox-state.json"
+    orphaned = start_lifetime_sandbox("orphaned", 7010, "setsid sleep 7010 & exec sleep 7011")
+    survivor = start_lifetime_sandbox("survivor", 7012, "setsid sleep 7012 & exec sleep 7013")
+    kill_message = "sandbox launcher exited; killed its scope"
+    launcher_kills = policyd_logged(kill_message)
+    stop_policyd()
+    state = json.loads(dynamic.succeed("cat " + state_file))
+    registered = [str(entry["launcher_pid"]) for entry in state["sessions"].values()]
+    assert orphaned["launcher"] in registered and survivor["launcher"] in registered, state
+    dynamic.succeed("kill -KILL " + orphaned["launcher"])
+    dynamic.wait_until_fails("test -e /proc/" + orphaned["launcher"], timeout=10)
+    # The PID namespace ends with its launcher. A process of the scope outside
+    # it is left to policyd.
+    dynamic.wait_until_fails("test -e /proc/" + orphaned["grandchild"], timeout=10)
+    time.sleep(3)
+    dynamic.succeed("test -e /proc/" + orphaned["bystander"])
+    start_policyd()
+    dynamic.wait_until_fails("test -e /proc/" + orphaned["bystander"], timeout=10)
+    dynamic.wait_until_fails("test -e /sys/fs/cgroup" + orphaned["cgroup"], timeout=10)
+    assert policyd_logged(kill_message) > launcher_kills, "the restarted policyd did not report the kill"
+    dynamic.succeed("test -e /proc/" + survivor["grandchild"])
+    dynamic.succeed("test -e /proc/" + survivor["bystander"])
+    dynamic.succeed("kill -KILL " + survivor["launcher"])
+    dynamic.wait_until_fails("test -e /proc/" + survivor["grandchild"], timeout=10)
+    dynamic.wait_until_fails("test -e /proc/" + survivor["bystander"], timeout=10)
+
+    # A restarted policyd watches the monitors of running sandboxes again.
+    exit_message = "filesystem monitor exited with its sandbox"
+    go_file = mutations + "/monitor-go"
+    dynamic.succeed("rm -f " + go_file)
+    adopted = start_lifetime_sandbox("adopted", 7014, "setsid sleep 7014 & exec sleep 7015")
+    ending = start_lifetime_sandbox(
+        "ending", 7016,
+        "setsid sleep 7016 & while [ ! -e " + go_file + " ]; do sleep 0.2; done",
+    )
+    dynamic.succeed("systemctl restart agent-sandbox-policy.service")
+    dynamic.wait_for_unit("agent-sandbox-policy.service")
+    monitor_kills = policyd_logged(monitor_message)
+    dynamic.succeed("kill -KILL " + adopted["fsmon"])
+    assert_sandbox_gone(adopted)
+    dynamic.fail("pgrep -u sandbox -f '^sleep 701[45]$'")
+    assert policyd_logged(monitor_message) == monitor_kills + 1, "the restarted policyd did not watch the monitor"
+
+    # The monitor of a sandbox that ends is no reason to kill anything.
+    exits = policyd_logged(exit_message)
+    dynamic.succeed("touch " + go_file)
+    assert_sandbox_gone(ending)
+    dynamic.wait_until_succeeds(
+        f"test $(journalctl -u agent-sandbox-policy.service --no-pager | grep -c {shlex.quote(exit_message)}) -gt {exits}",
+        timeout=10,
+    )
+    assert policyd_logged(monitor_message) == monitor_kills + 1, "a finished sandbox was taken for an unmonitored one"
+    dynamic.succeed("rm -f " + go_file)
+
+    # A monitor that dies while policyd is down costs its sandbox once policyd
+    # returns; a sandbox that ended meanwhile, and one whose monitor lives,
+    # cost nothing.
+    unwatched = start_lifetime_sandbox("unwatched", 7018, "setsid sleep 7018 & exec sleep 7019")
+    finished = start_lifetime_sandbox(
+        "finished", 7020,
+        "setsid sleep 7020 & while [ ! -e " + go_file + " ]; do sleep 0.2; done",
+    )
+    watched = start_lifetime_sandbox("watched", 7022, "setsid sleep 7022 & exec sleep 7023")
+    monitor_kills = policyd_logged(monitor_message)
+    stop_policyd()
+    dynamic.succeed("kill -KILL " + unwatched["fsmon"])
+    dynamic.succeed("touch " + go_file)
+    dynamic.wait_until_fails("test -e /proc/" + finished["fsmon"], timeout=10)
+    time.sleep(3)
+    dynamic.succeed("test -e /proc/" + unwatched["grandchild"])
+    start_policyd()
+    assert_sandbox_gone(unwatched)
+    dynamic.fail("pgrep -u sandbox -f '^sleep 701[89]$'")
+    assert policyd_logged(monitor_message) == monitor_kills + 1, "policyd did not kill the unmonitored sandbox alone"
+    dynamic.succeed("test -e /proc/" + watched["grandchild"])
+    dynamic.succeed("test -e /proc/" + watched["fsmon"])
+    dynamic.succeed("kill -KILL " + watched["launcher"])
+    assert_sandbox_gone(watched)
+    dynamic.succeed("rm -f " + go_file)
+
+    # Corrupt restart files are ignored: policyd still starts, gates new
+    # sandboxes and writes a sound state file again.
+    handoff_file = "/run/agent-sandbox/policyd-handoff.json"
+    ignored_state = policyd_logged("ignoring corrupt sandbox state")
+    ignored_handoff = policyd_logged("ignoring corrupt policyd handoff")
+    stop_policyd()
+    for path in (state_file, handoff_file):
+        dynamic.succeed("printf '{\"sessions\": [truncated' > " + path)
+    start_policyd()
+    assert policyd_logged("ignoring corrupt sandbox state") == ignored_state + 1
+    assert policyd_logged("ignoring corrupt policyd handoff") == ignored_handoff + 1
+    dynamic.succeed(as_sandbox_user(
+        "sandbox-dynamic-bash", "-c",
+        "cat /var/lib/agent-sandbox-test/dynamic-read >/dev/null && ! cat /var/lib/agent-sandbox-test/dynamic-unlisted",
+    ), timeout=60)
+    json.loads(dynamic.succeed("cat " + state_file))
+
+    # While SSH credential custody cannot be established everything is denied,
+    # and the export the sandbox's broker answers from says the same. Turning
+    # remote hosts on with no SSH broker running is such a state.
+    export = shared_dir + "/sessions/vm-custody/filesystem.json"
+    dynamic.succeed(
+        "nohup " + sandbox("register-first-bash", "vm-custody", "exec sleep 601")
+        + " </dev/null >/tmp/custody.out 2>&1 &"
+    )
+    dynamic.wait_until_succeeds("test -s " + export, timeout=60)
+    drop_in = "/run/systemd/system/agent-sandbox-policy.service.d"
+    dynamic.succeed(
+        f"mkdir -p {drop_in} && printf '[Service]\\nEnvironment=AGENT_SANDBOX_REMOTE_HOSTS=1\\n' > {drop_in}/custody.conf"
+        " && systemctl daemon-reload && systemctl restart agent-sandbox-policy.service"
+    )
+
+    def denies_all(_):
+        rules = json.loads(dynamic.succeed("cat " + export))
+        return not rules["allow"] and [rule["path"] for rule in rules["deny"]] == ["/"]
+
+    with dynamic.nested("waiting for the export to deny everything"):
+        retry(denies_all, timeout_seconds=30)
   '';
 })

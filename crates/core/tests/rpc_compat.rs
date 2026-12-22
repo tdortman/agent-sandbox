@@ -8,18 +8,17 @@
 //! as a newer policyd may send.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
 };
 
 use agent_sandbox_core::{
-    FileAccess, ProxyReplyBody, RequestContext, ResourceKind, RpcMessage, RpcReply, RpcRequest,
-    SandboxPackageReply, SecretAccess, SecretBatchInfo, SecretCheckReply, SecretOperation,
-    SecretPartition, SecretRequest, SimpleOkReply, VerdictSource, parse_rpc_envelope,
+    FileAccess, ProxyReplyBody, ProxySessionToken, ResourceKind, RpcMessage, RpcReply, RpcRequest,
+    SecretAccess, SecretOperation, SecretPartition, SimpleOkReply, parse_rpc_envelope,
     policy::DbusMessageKind,
 };
 
-fn request(line: &str) -> RpcRequest {
+fn request(line: &str) -> RpcRequest<'_> {
     serde_json::from_str(line).unwrap_or_else(|error| panic!("{line}: {error}"))
 }
 
@@ -168,11 +167,11 @@ fn replies_with_unknown_fields_keep_their_meaning() {
 /// The nfq daemon and the transparent proxy outlive policyd restarts too.
 #[test]
 fn requests_from_running_proxy_and_nfq_still_decode() {
-    let proxy_request = |line: &str| {
+    fn proxy_request(line: &str) -> RpcRequest<'_> {
         parse_rpc_envelope(line)
             .unwrap_or_else(|error| panic!("{line}: {error}"))
             .request
-    };
+    }
 
     let RpcRequest::RegisterNetworkFlow {
         registration,
@@ -251,7 +250,7 @@ fn proxy_replies_with_unknown_fields_keep_their_meaning() {
         panic!("frozen cgroups decoded as another reply");
     };
     assert_eq!(
-        cgroups,
+        *cgroups,
         BTreeSet::from([PathBuf::from("/sys/fs/cgroup/agent")])
     );
 
@@ -299,193 +298,6 @@ fn proxy_replies_with_unknown_fields_keep_their_meaning() {
 }
 
 #[test]
-fn secret_and_package_rpc_messages_round_trip_through_json() {
-    let mut attributes = BTreeMap::new();
-    attributes.insert("service".to_owned(), "gh:github.com".to_owned());
-
-    let secret_request = SecretRequest {
-        partition: SecretPartition::Host,
-        collection: "kdewallet".to_owned(),
-        is_default_collection: true,
-        attributes,
-        label: "GitHub token".to_owned(),
-        access: SecretAccess::Write,
-        operation: SecretOperation::CreateItem,
-        replace: true,
-        batch: Some(SecretBatchInfo { index: 2, total: 5 }),
-    };
-
-    let check_req = RpcRequest::CheckSecret {
-        request: secret_request.clone(),
-        ctx: RequestContext {
-            pid: Some(4242),
-            uid: Some(1000),
-            sandbox_session_id: Some("s1".to_owned()),
-            ..RequestContext::default()
-        },
-    };
-    let check_json = serde_json::to_string(&check_req).expect("serialize CheckSecret");
-    let RpcRequest::CheckSecret {
-        request: decoded_req,
-        ctx: decoded_ctx,
-    } = request(&check_json)
-    else {
-        panic!("CheckSecret round-trip decoded as another variant");
-    };
-    assert_eq!(decoded_req, secret_request);
-    assert_eq!(decoded_ctx.sandbox_session_id.as_deref(), Some("s1"));
-
-    let resolve_req = RpcRequest::ResolveSandboxPackage {
-        ctx: RequestContext {
-            sandbox_session_id: Some("s1".to_owned()),
-            ..RequestContext::default()
-        },
-    };
-    let resolve_json =
-        serde_json::to_string(&resolve_req).expect("serialize ResolveSandboxPackage");
-    let RpcRequest::ResolveSandboxPackage { ctx } = request(&resolve_json) else {
-        panic!("ResolveSandboxPackage round-trip decoded as another variant");
-    };
-    assert_eq!(ctx.sandbox_session_id.as_deref(), Some("s1"));
-
-    for pkg in [Some("codex".to_owned()), None] {
-        let encoded = serde_json::to_string(&RpcReply::SandboxPackage(SandboxPackageReply::ok(
-            pkg.clone(),
-        )))
-        .expect("serialize SandboxPackage");
-        let RpcReply::SandboxPackage(decoded) = reply(&encoded) else {
-            panic!("SandboxPackage round-trip decoded as another variant");
-        };
-        assert!(decoded.ok);
-        assert_eq!(decoded.package, pkg);
-    }
-
-    let blocked = RpcReply::SecretCheck(SecretCheckReply::blocked(
-        "secret denied",
-        secret_request.clone(),
-    ));
-    let blocked_json = serde_json::to_string(&blocked).expect("serialize blocked SecretCheck");
-    let RpcReply::SecretCheck(decoded_blocked) = reply(&blocked_json) else {
-        panic!("blocked SecretCheck decoded as another variant");
-    };
-    assert!(!decoded_blocked.verdict.allowed);
-    assert_eq!(decoded_blocked.verdict.source, VerdictSource::Blocked);
-    assert_eq!(decoded_blocked.error.as_deref(), Some("secret denied"));
-    assert_eq!(decoded_blocked.request, secret_request);
-
-    let denied = RpcReply::SecretCheck(SecretCheckReply::denied(
-        VerdictSource::policy(),
-        secret_request.clone(),
-    ));
-    let denied_json = serde_json::to_string(&denied).expect("serialize denied SecretCheck");
-    let RpcReply::SecretCheck(decoded_denied) = reply(&denied_json) else {
-        panic!("denied SecretCheck decoded as another variant");
-    };
-    assert!(!decoded_denied.verdict.allowed);
-    assert_eq!(decoded_denied.verdict.source, VerdictSource::policy());
-    assert_eq!(decoded_denied.request, secret_request);
-
-    let secret_target = agent_sandbox_core::SecretTarget::exact_for_request(&secret_request);
-    let approve_req = RpcRequest::Approve {
-        id: "secret:1".to_owned(),
-        scope: agent_sandbox_core::ApprovalScope::ProjectPackage,
-        session_id: Some("ui-1".to_owned()),
-        target: Some(agent_sandbox_core::ApprovalTarget::Secret {
-            target: secret_target.clone(),
-        }),
-        comment: Some("allow GitHub token".to_owned()),
-        ctx: RequestContext::default(),
-    };
-    let approve_json = serde_json::to_string(&approve_req).expect("serialize Approve Secret");
-    let RpcRequest::Approve {
-        target:
-            Some(agent_sandbox_core::ApprovalTarget::Secret {
-                target: decoded_target,
-            }),
-        ..
-    } = request(&approve_json)
-    else {
-        panic!("Approve with Secret target decoded as another variant");
-    };
-    assert_eq!(decoded_target, secret_target);
-
-    let scope_reply = RpcReply::ScopeAction(agent_sandbox_core::ScopeActionReply::ok_secret(
-        secret_target.clone(),
-        agent_sandbox_core::ApprovalScope::GlobalPackage,
-        Some(Path::new("/home/user/.config/agent-sandbox/packages/codex.json").to_path_buf()),
-    ));
-    let scope_json = serde_json::to_string(&scope_reply).expect("serialize ScopeAction Secret");
-    let RpcReply::ScopeAction(agent_sandbox_core::ScopeActionReply::Secret {
-        ok,
-        target: reply_target,
-        scope,
-        path,
-    }) = reply(&scope_json)
-    else {
-        panic!("ScopeAction Secret decoded as another variant");
-    };
-    assert!(ok);
-    assert_eq!(reply_target, secret_target);
-    assert_eq!(scope, "global_package");
-    assert_eq!(
-        path.as_deref(),
-        Some(Path::new(
-            "/home/user/.config/agent-sandbox/packages/codex.json"
-        ))
-    );
-
-    let pending_summary = agent_sandbox_core::PendingSummary::Secret {
-        id: "secret:1".to_owned(),
-        request: secret_request.clone(),
-        cwd: Some(Path::new("/repo").to_path_buf()),
-        home: Some(Path::new("/home/user").to_path_buf()),
-        project_root: Some(Path::new("/repo").to_path_buf()),
-        sandbox_session_id: Some("s1".to_owned()),
-        package: Some("codex".to_owned()),
-    };
-    let summary_json =
-        serde_json::to_string(&pending_summary).expect("serialize PendingSummary::Secret");
-    let decoded_summary: agent_sandbox_core::PendingSummary =
-        serde_json::from_str(&summary_json).expect("deserialize PendingSummary::Secret");
-    let agent_sandbox_core::PendingSummary::Secret {
-        id: summary_id,
-        request: summary_request,
-        package: summary_pkg,
-        ..
-    } = &decoded_summary
-    else {
-        panic!("PendingSummary::Secret decoded as another variant");
-    };
-    assert_eq!(summary_id, "secret:1");
-    assert_eq!(summary_request, &secret_request);
-    assert_eq!(summary_pkg.as_deref(), Some("codex"));
-
-    let ui_push = agent_sandbox_core::UiPush::SecretRequest {
-        id: "secret:1".to_owned(),
-        request: secret_request.clone(),
-        cwd: Some(Path::new("/repo").to_path_buf()),
-        home: Some(Path::new("/home/user").to_path_buf()),
-        project_root: Some(Path::new("/repo").to_path_buf()),
-        sandbox_session_id: Some("s1".to_owned()),
-        package: Some("codex".to_owned()),
-    };
-    let push_json = serde_json::to_string(&ui_push).expect("serialize UiPush::SecretRequest");
-    let decoded_push: agent_sandbox_core::UiPush =
-        serde_json::from_str(&push_json).expect("deserialize UiPush::SecretRequest");
-    assert!(decoded_push.is_for(&decoded_summary));
-    let agent_sandbox_core::UiPush::SecretRequest {
-        id: push_id,
-        request: push_request,
-        ..
-    } = decoded_push
-    else {
-        panic!("UiPush::SecretRequest decoded as another variant");
-    };
-    assert_eq!(push_id, "secret:1");
-    assert_eq!(push_request, secret_request);
-}
-
-#[test]
 fn ui_registration_from_before_withdrawals_asks_for_none() {
     let RpcRequest::RegisterUi {
         pending_withdrawals,
@@ -509,4 +321,27 @@ fn a_withdrawal_decodes_as_a_push() {
     };
 
     assert_eq!(push.request_id(), None);
+}
+
+#[test]
+fn proxy_wire_forms_encode_what_they_decode() {
+    let token = "0123456789abcdef".repeat(4);
+    let check = format!(
+        r#"{{"op":"check_http","proxy_session":"{token}","request_id":"01890a5d-ac96-774b-bcce-b302099a8057","attribution_token":"{token}","request":{{"method":"GET","url":"https://[2001:db8::1]:8443/a/b"}}}}"#
+    );
+    // The aliases ride beside the flow only when the proxy knows some.
+    let network_check = format!(
+        r#"{{"op":"check_network_flow","proxy_session":"{token}","request_id":"01890a5d-ac96-774b-bcce-b302099a8057","attribution_token":"{token}","aliases":["other.test"]}}"#
+    );
+    let registration = r#"{"op":"register_network_flow","registration":{"flow":{"protocol":"tcp","source_ip":"10.0.0.1","source_port":1234,"destination_ip":"1.2.3.4","destination_port":443},"owner":{"pid":2,"uid":1000,"process_start_time_ticks":5,"socket_inode":7},"policy_host":"example.com","ctx":{"cwd":"/work","sandbox_session_id":"s"}}}"#;
+
+    for line in [check.as_str(), &network_check, registration] {
+        let envelope = parse_rpc_envelope(line).unwrap_or_else(|error| panic!("{line}: {error}"));
+        let encoded = serde_json::to_string(&envelope.request).expect("request encodes");
+        assert_eq!(encoded, line);
+    }
+
+    for invalid in [&token[1..], &token.to_uppercase()] {
+        assert!(ProxySessionToken::parse(invalid).is_err(), "{invalid}");
+    }
 }

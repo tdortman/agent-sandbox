@@ -8,5 +8,7 @@
   "approve"
   "approve-unlisted"
   "approve-freeze"
+  "approve-cwd"
+  "approve-long"
   "fuse"
 ]

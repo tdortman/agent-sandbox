@@ -36,7 +36,10 @@ pkgs.testers.runNixOSTest (_: {
   nodes.reject =
     _:
     lib.recursiveUpdate baseNode {
-      imports = [ module ];
+      imports = [
+        module
+        e2e.nfqueueOnly
+      ];
 
       agent-sandbox = {
         enable = true;
@@ -44,6 +47,7 @@ pkgs.testers.runNixOSTest (_: {
         packages = [ (mkBash "reject-bash" { extraPkgs = commonExtraPkgs; }) ];
 
         policy = {
+          filesystem.declarativeAllow = e2e.allFiles;
           interactiveApproval = false;
           uiBackend = "none";
         };
@@ -93,13 +97,12 @@ pkgs.testers.runNixOSTest (_: {
             f"| grep -F 'reject (policy)' | grep -c -F 'port={port}' || true"
         ).strip())
 
+    ${e2e.pyTrustHelper}
+
     start_all()
     reject.wait_for_unit("multi-user.target")
-    reject.wait_for_unit("agent-sandbox-netns.service")
-    reject.wait_for_unit("agent-sandbox-nfq.service")
-    reject.wait_for_unit("agent-sandbox-policy.service")
-    reject.wait_for_unit("agent-sandbox-vm-tcp-echo.service")
-    reject.wait_for_unit("agent-sandbox-vm-udp-echo.service")
+    for unit in ("netns", "nfq", "policy", "vm-tcp-echo", "vm-udp-echo"):
+        reject.wait_for_unit(f"agent-sandbox-{unit}.service")
     reject.wait_for_open_port(TCP_PORT)
 
     # A denial leaves no per-destination state behind for other flows to hit.
@@ -116,6 +119,7 @@ pkgs.testers.runNixOSTest (_: {
         "mkdir -p /home/user/proj-a /home/user/proj-b/.agent-sandbox && printf %s "
         + shlex.quote(project_policy) + " > /home/user/proj-b/.agent-sandbox/policy.json",
     ]))
+    trust_project(reject, "/home/user/proj-b")
 
     # The second sandbox is up and waiting before the first is denied, so its
     # flows start moments after the denial.

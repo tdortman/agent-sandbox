@@ -141,36 +141,22 @@ let
     print('staged probe ok')
     """
 
-    # Run inside a sandbox: neither the control device nor the enter wrapper
-    # is usable there.
-    sandbox_probe = """
-    import errno, os
-    assert not os.path.exists('/run/wrappers/bin/agent-sandbox-enter'), 'enter wrapper visible'
-    try:
-        os.open('/dev/agent-sandbox-timens', os.O_RDWR)
-    except OSError as error:
-        assert error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT), error
-        print('sandbox open refused', error.errno)
-    else:
-        raise SystemExit('sandbox opened the control device')
-    """
-
-    unprivileged_probe = """
-    import errno, os
-    try:
-        os.open('/dev/agent-sandbox-timens', os.O_RDWR)
-    except OSError as error:
-        assert error.errno == errno.EACCES, error
-        print('open refused')
-    else:
-        raise SystemExit('unprivileged open succeeded')
-    """
+    # Run inside a sandbox or unprivileged on the host: the control device is
+    # unreachable (and inside a sandbox, the enter wrapper is hidden too).
+    def open_refused_probe(allowed_errnos, check_enter=False):
+        enter_check = "assert not os.path.exists('/run/wrappers/bin/agent-sandbox-enter'), 'enter wrapper visible'\n" if check_enter else ""
+        return (
+            "import errno, os\n"
+            + enter_check
+            + "try:\n    os.open('/dev/agent-sandbox-timens', os.O_RDWR)\n"
+            + f"except OSError as error:\n    assert error.errno in {allowed_errnos}, error\n"
+            + "    print('open refused', error.errno)\n"
+            + "else:\n    raise SystemExit('open succeeded')\n"
+        )
 
     clock.succeed("test \"$(stat -c '%a %U:%G' /dev/agent-sandbox-timens)\" = '600 root:root'")
-    clock.succeed(
-        f"runuser -u sandbox -- ${python} -c {python_source(unprivileged_probe)}"
-    )
-    clock.succeed(as_sandbox(f"python3 -c {python_source(sandbox_probe)}"))
+    clock.succeed(f"runuser -u sandbox -- ${python} -c {python_source(open_refused_probe('(errno.EACCES,)'))}")
+    clock.succeed(as_sandbox(f"python3 -c {python_source(open_refused_probe('(errno.EACCES, errno.EPERM, errno.ENOENT)', check_enter=True))}"))
 
     # A time namespace owned by a user namespace cannot be rewound; a
     # sandbox can create one when user namespaces are available to it.
@@ -178,9 +164,7 @@ let
         "nohup runuser -u sandbox -- ${unshare} --user --map-root-user "
         "--time --fork sleep 3003 </dev/null >/dev/null 2>&1 &"
     )
-    userns_pid = clock.wait_until_succeeds(
-        "pid=$(pgrep -f '^[^ ]*sleep 3003$' | head -1); test -n \"$pid\" && echo $pid"
-    ).strip()
+    userns_pid = wait_sleep_pid(3003)
 
     # A fresh time namespace, with its only task in a child of cgroup A.
     clock.succeed("mkdir -p /sys/fs/cgroup/clockprobe-a/sub /sys/fs/cgroup/clockprobe-b")
@@ -188,9 +172,7 @@ let
         "nohup sh -c 'echo $$ > /sys/fs/cgroup/clockprobe-a/sub/cgroup.procs; "
         "exec ${unshare} --time --fork sleep 3002' </dev/null >/dev/null 2>&1 &"
     )
-    member_pid = clock.wait_until_succeeds(
-        "pid=$(pgrep -f '^[^ ]*sleep 3002$' | head -1); test -n \"$pid\" && echo $pid"
-    ).strip()
+    member_pid = wait_sleep_pid(3002)
     clock.succeed(
         f"${python} -c {python_source(staged_probe)} {member_pid} {userns_pid}"
     )
@@ -217,13 +199,9 @@ let
       node.specialArgs = { inherit inputs; };
 
       nodes.clock = lib.recursiveUpdate proxyNode {
-        agent-sandbox = {
-          gates.syscalls.enable = false;
-
-          policy = {
-            interactiveApproval = true;
-            pauseClockWhileFrozen = true;
-          };
+        agent-sandbox.policy = {
+          interactiveApproval = true;
+          pauseClockWhileFrozen = true;
         };
       };
 
@@ -251,23 +229,25 @@ let
             return shlex.quote(textwrap.dedent(source))
 
 
-        def start_sleeper(seconds):
-            """Start `sleep <seconds>` in a sandbox and return its host pid."""
-            clock.succeed(
-                f"nohup {as_sandbox(f'exec sleep {seconds}')} </dev/null >/dev/null 2>&1 &"
-            )
+        def wait_sleep_pid(seconds):
             return clock.wait_until_succeeds(
                 f"pid=$(pgrep -f '^[^ ]*sleep {seconds}$' | head -1); test -n \"$pid\" && echo $pid"
             ).strip()
 
 
+        def start_sleeper(seconds):
+            """Start `sleep <seconds>` in a sandbox and return its host pid."""
+            clock.succeed(
+                f"nohup {as_sandbox(f'exec sleep {seconds}')} </dev/null >/dev/null 2>&1 &"
+            )
+            return wait_sleep_pid(seconds)
+
+
         start_all()
         clock.wait_for_unit("multi-user.target")
-        clock.wait_for_unit("agent-sandbox-proxy.service", timeout=120)
-        clock.wait_for_unit("agent-sandbox-proxy-route.service", timeout=120)
-        clock.wait_for_unit("agent-sandbox-nfq.service", timeout=120)
+        for unit in ("proxy", "proxy-route", "nfq", "vm-h3-http"):
+            clock.wait_for_unit(f"agent-sandbox-{unit}.service", timeout=120)
         clock.wait_for_unit("agent-sandbox-policy.service")
-        clock.wait_for_unit("agent-sandbox-vm-h3-http.service", timeout=120)
         clock.wait_for_open_port(8008)
         clock.succeed("lsmod | grep -q '^agent_sandbox_timens '")
 
@@ -342,7 +322,7 @@ let
     # Longer than the client's 10 s idle timeout and the proxy's 30 s one.
     clock.succeed(f"sleep {prompt_seconds}")
     prompt_id = clock.succeed(
-        f"{approve} pending | awk -F'\\t' '$2 == \"http\" && $5 ~ /unlisted/ {{print $1; exit}}'"
+        f"{approve} pending | awk -F'\\t' '$2 == \"http\" && $5 ~ /unlisted/ && !seen++ {{print $1}}'"
     ).strip()
     assert prompt_id, "no pending approval for /unlisted"
     clock.succeed(f"{approve} approve {prompt_id} once")
@@ -396,12 +376,92 @@ let
   '';
   python = "${pkgs.python3}/bin/python3";
   unshare = "${pkgs.util-linux}/bin/unshare";
+  wtCloseScript = ''
+
+    # A WebTransport association that ends in a connection error cancels the
+    # requests beside its session, so the prompt for one does not outlive it.
+    launch = "cd /home/user && " + shlex.join(
+        ["sandbox-proxy-bash", "-c", "${wtPython}/bin/python3 ${wtCloser}; exec sleep 3005"]
+    )
+    clock.succeed(
+        f"nohup runuser -u sandbox -- env {sandbox_env} "
+        f"sh -c {shlex.quote(launch)} </dev/null >/tmp/wt-close.out 2>&1 &"
+    )
+    pending_delete = f"{approve} pending | grep -F 'h3-allowed.test' | grep -F '/pending'"
+    clock.wait_until_succeeds(pending_delete, timeout=60)
+    closer_pid = clock.wait_until_succeeds("pgrep -f '^[^ ]*python3[^ ]* [^ ]*wt-closer.py$'").strip()
+    freezer = "/sys/fs/cgroup" + clock.succeed(f"awk -F: '$1 == 0 {{print $3}}' /proc/{closer_pid}/cgroup").strip() + "/cgroup.freeze"
+    clock.wait_until_succeeds(f"test \"$(cat {freezer})\" = 1")
+    # Thawed by hand so that the client can close while its prompt is open.
+    clock.succeed(f"echo 0 > {freezer} && kill -USR1 {closer_pid}")
+    wait_sleep_pid(3005)
+    clock.succeed(f"echo 1 > {freezer}")
+    clock.wait_until_fails(pending_delete, timeout=15)
+    clock.succeed(f"echo 0 > {freezer}; pkill -f '^[^ ]*sleep 3005$' || true")
+  '';
+  # A WebTransport session with a plain request beside it, closed with an
+  # error on SIGUSR1.
+  wtCloser = pkgs.writeText "agent-sandbox-vm-wt-closer.py" ''
+    import asyncio
+    import signal
+
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+
+    SERVER = ("169.254.100.1", 443)
+
+    class Client(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.h3 = H3Connection(self._quic, enable_webtransport=True)
+            self.status = asyncio.get_running_loop().create_future()
+
+        def quic_event_received(self, event):
+            for h3_event in self.h3.handle_event(event):
+                if isinstance(h3_event, HeadersReceived) and not self.status.done():
+                    self.status.set_result(dict(h3_event.headers)[b":status"])
+
+        def request(self, method, path, **extra):
+            headers = {":method": method, ":scheme": "https", ":authority": "h3-allowed.test:443", ":path": path, **extra}
+            self.h3.send_headers(
+                self._quic.get_next_available_stream_id(),
+                [(name.encode(), value.encode()) for name, value in headers.items()],
+                end_stream=method != "CONNECT",
+            )
+            self.transmit()
+
+    async def main():
+        close = asyncio.Event()
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, close.set)
+        configuration = QuicConfiguration(
+            alpn_protocols=H3_ALPN, server_name="h3-allowed.test", max_datagram_frame_size=65536
+        )
+        configuration.load_verify_locations("/run/agent-sandbox/shared/proxy-ca-bundle.pem")
+        _, client = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: Client(QuicConnection(configuration=configuration)), remote_addr=SERVER
+        )
+        client.connect(SERVER)
+        await client.wait_connected()
+        client.request("CONNECT", "/webtransport", **{":protocol": "webtransport"})
+        assert await asyncio.wait_for(client.status, 20) == b"200"
+        client.request("DELETE", "/pending")
+        await close.wait()
+        client._quic.close(error_code=0x102, reason_phrase="vm close")
+        client.transmit()
+        await asyncio.sleep(1)
+
+    asyncio.run(main())
+  '';
+  wtPython = pkgs.python3.withPackages (ps: [ ps.aioquic ]);
 in
 {
   # The ioctl probes rewind only namespaces they create themselves, so the
   # sandbox in the pause scenario keeps a fresh, unrewound time namespace.
   pause = mkCheck {
     name = "e2e-approval-clock-pause";
-    testScript = ioctlScript + pauseScript;
+    testScript = ioctlScript + pauseScript + wtCloseScript;
   };
 }

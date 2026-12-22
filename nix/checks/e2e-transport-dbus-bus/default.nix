@@ -11,4 +11,7 @@ dbus.mkCheck "bus" [
   "relay"
   "secrets-isolation"
   "secrets-durable"
+  "secrets-batch"
+  "bus-control"
+  "signals"
 ]

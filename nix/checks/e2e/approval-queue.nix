@@ -15,12 +15,137 @@ let
     resourceApprovalPolicy
     tlsFixture
     ;
+  # A window no scenario waits out: a request that ends was answered.
+  answeringConfig = {
+    agent-sandbox = {
+      policy = {
+        approvalTimeout = 120.0;
+        uiBackend = "qt-dialog";
+      };
+
+      sudoPolicy = "approve";
+    };
+
+    systemd.services.agent-sandbox-policy.environment.AGENT_SANDBOX_QT_DIALOG = "${dialog.stub}";
+  };
+  answersScript = ''
+    # What the dialog answers is what happens. A dialog that is cancelled,
+    # dies or replies with nothing usable denies that request once.
+    def a47_connect(name, run):
+        unix_client(answers, name, f"{name}-ok", f"/tmp/{name}-{run}.out")
+        return f"/tmp/{name}-{run}.out"
+
+    def a47_run(name, run, allowed, *replies):
+        if replies:
+            queue_answer(answers, f"{SOCKET_DIR}/{name}.sock", *replies)
+        out = a47_connect(name, run)
+        if allowed:
+            client_ok(answers, out, f"{name}-ok")
+        else:
+            client_failed(answers, out)
+            answers.fail(f"grep -q {name}-ok {out}")
+        assert pending_count(answers, f"{SOCKET_DIR}/{name}.sock") == 0
+
+    def a47_dialogs(name):
+        return dialog_count(answers, f"{SOCKET_DIR}/{name}.sock")
+
+    # once: allowed, then asked again.
+    a47_run("a47once", 1, True, reply("allow"))
+    time.sleep(3)
+    a47_run("a47once", 2, False, reply("deny"))
+    assert a47_dialogs("a47once") == 2
+
+    # A target that does not cover the request is refused and asked again. The
+    # edited pattern is saved and covers the sockets it names.
+    a47_run(
+        "a47wa", 1, True,
+        reply("allow", "project_package", target=f"{SOCKET_DIR}/a47other.sock"),
+        reply("allow", "project_package", target=f"{SOCKET_DIR}/a47w?.sock"),
+    )
+    verdicts = [json.loads(line.split(" verdict ")[1]) for line in answers.succeed("grep ' verdict ' /tmp/dialog-stub.log").splitlines()]
+    assert [verdict["valid"] for verdict in verdicts[-2:]] == [False, True], verdicts
+    assert "does not match" in verdicts[-2]["error"], verdicts
+    a47_run("a47wb", 1, True)
+    assert a47_dialogs("a47wb") == 0
+    a47_run("a47other", 1, False, reply("cancel"))
+    assert a47_dialogs("a47other") == 1
+    answers.succeed(f"grep -r -F -q '{SOCKET_DIR}/a47w?.sock' /home/user/.agent-sandbox")
+
+    # Every way of not answering denies once: nothing is saved, and the same
+    # request is asked again.
+    failures = {
+        "a47deny": reply("deny"),
+        "a47cancel": reply("cancel", "project_package"),
+        "a47crash": {"exit": 1},
+        "a47empty": {"exit": 0},
+        "a47garbage": {"raw": "not a result"},
+        "a47bogus": reply("allow", "forever"),
+        "a47after": {**reply("allow", "project_package"), "then_exit": 1},
+    }
+    for name, failure in failures.items():
+        a47_run(name, 1, False, failure)
+        assert a47_dialogs(name) == 1, name
+    for name in failures:
+        answers.fail(f"grep -r -F -q {SOCKET_DIR}/{name}.sock /home/user/.agent-sandbox /home/user/.config/agent-sandbox")
+    time.sleep(3)
+    for name in failures:
+        a47_run(name, 2, True, reply("allow"))
+        assert a47_dialogs(name) == 2, name
+  '';
   # Short window: the derived client policy timeout is
   # approvalTimeout + min(approvalTimeout, 60) + 5 = 45 s.
   approvalTimeout = 20.0;
+  dialog = import ./dialog-answer.nix { inherit pkgs; };
   e2e = import ./common.nix {
     inherit inputs lib pkgs;
   };
+  exactScript = ''
+    # A path is saved exactly as offered or typed, spaces included: a typed
+    # "dir/ " is not the whole directory.
+    spaced = f"{SOCKET_DIR}/a49path.sock "
+    answers.succeed(command("mv", spaced.rstrip(), spaced))
+    queue_answer(
+        answers, spaced,
+        reply("allow", "project", target=f"{SOCKET_DIR}/ "),
+        reply("allow", "project"),
+    )
+    socat_client(answers, "sandbox-queue-bash", shlex.quote(f"UNIX-CONNECT:{spaced}"), "a49-ok", "/tmp/a49.out")
+    client_ok(answers, "/tmp/a49.out", "a49-ok")
+    verdicts = [json.loads(line.split(" verdict ")[1])["valid"] for line in answers.succeed("grep ' verdict ' /tmp/dialog-stub.log | tail -n 2").splitlines()]
+    assert verdicts == [False, True], verdicts
+    saved = json.loads(answers.succeed("cat /home/user/.agent-sandbox/policy.json"))
+    assert spaced in [rule["path"] for rule in saved["resources"]["allow"]], saved
+
+    # An approved command runs however long it is.
+    queue_answer(answers, "0" * 100, reply("allow"))
+    client_bg(answers, "sandbox-queue-bash", "sudo true $(printf %012000d 0); echo exit=$?", "/tmp/a50.out")
+    client_ok(answers, "/tmp/a50.out", "exit=0")
+
+    # One too long to be shown is refused before anyone is asked.
+    shown = dialog_count(answers, "0" * 100)
+    client_bg(answers, "sandbox-queue-bash", "sudo true $(printf %030000d 0); echo exit=$?", "/tmp/a51.out")
+    client_failed(answers, "/tmp/a51.out")
+    answers.succeed("grep -q 'too long to review' /tmp/a51.out")
+    assert dialog_count(answers, "0" * 100) == shown
+
+    # Saving a rule keeps an empty argument: it covers neither the program with
+    # another argument nor the program alone.
+    def a52_run(tag, command_line, *replies):
+        if replies:
+            queue_answer(answers, "sudo true", *replies)
+        client_bg(answers, "sandbox-queue-bash", f"{command_line}; echo exit=$?", f"/tmp/a52-{tag}.out")
+        return f"/tmp/a52-{tag}.out"
+
+    client_ok(answers, a52_run("save", 'sudo true ""', reply("allow", "project")), "exit=0")
+    saved = json.loads(answers.succeed("cat /home/user/.agent-sandbox/policy.json"))
+    assert [rule["argv"] for rule in saved["sudo"]["allow"]] == [["true", ""]], saved["sudo"]
+    shown = dialog_count(answers, "sudo true")
+    client_ok(answers, a52_run("again", 'sudo true ""'), "exit=0")
+    assert dialog_count(answers, "sudo true") == shown
+    for tag, command_line in [("other", "sudo true other"), ("bare", "sudo true")]:
+        client_failed(answers, a52_run(tag, command_line, reply("deny")))
+    assert dialog_count(answers, "sudo true") == shown + 2
+  '';
   # Network prompts through the HTTP proxy: the policy client's silence
   # timeout against policyd heartbeats.
   heartbeatNode =
@@ -52,6 +177,8 @@ let
               extraPkgs = commonExtraPkgs;
             })
           ];
+
+          policy.filesystem.declarativeAllow = e2e.allFiles;
         };
 
         networking.firewall.interfaces.asbx-test-host.allowedTCPPorts = tcpPorts;
@@ -76,10 +203,16 @@ let
       }
     );
   nodeConfigs = {
+    answers = resourceNode answeringConfig;
     heartbeat = heartbeatNode;
-    queued = queuedNode;
+    queued = resourceNode uiConfig;
   };
   parts = {
+    answers = {
+      body = answersScript;
+      node = "answers";
+    };
+
     coalesce = {
       body = ''
         # 1. Two processes of one sandbox ask for the same socket at the same
@@ -166,6 +299,11 @@ let
       node = "queued";
     };
 
+    exact = {
+      body = exactScript;
+      node = "answers";
+    };
+
     heartbeat = {
       body = ''
         # 3. Heartbeats keep a waiting client past its silence timeout. A, B and C
@@ -173,21 +311,15 @@ let
         # expired. By then C's request is older than the 45 s the proxy tolerates
         # without hearing from policyd. It still pends exactly once, and its
         # client gets the answer.
-        heartbeat.wait_for_unit("agent-sandbox-proxy.service", timeout=120)
-        heartbeat.wait_for_unit("agent-sandbox-proxy-route.service", timeout=120)
-        heartbeat.wait_for_unit("agent-sandbox-nfq.service", timeout=120)
+        for unit in ("proxy", "proxy-route", "nfq"):
+            heartbeat.wait_for_unit(f"agent-sandbox-{unit}.service", timeout=120)
         heartbeat.wait_for_unit("agent-sandbox-policy.service")
         for port in [18085, 18086, 18087]:
             heartbeat.wait_for_unit(f"agent-sandbox-vm-tcp-{port}.service")
 
-        def tcp_client(name, port):
-            script = f"printf {name}-ok | socat -T 120 - TCP4:169.254.100.1:{port}; rc=$?; echo; echo exit=$rc"
-            client_bg(heartbeat, "sandbox-queue-net-bash", script, f"/tmp/{name}.out")
+        for name, port in [("a", 18085), ("b", 18086), ("c", 18087)]:
+            socat_client(heartbeat, "sandbox-queue-net-bash", f"TCP4:169.254.100.1:{port}", f"{name}-ok", f"/tmp/{name}.out")
             wait_pending(heartbeat, f"169.254.100.1:{port}")
-
-        tcp_client("a", 18085)
-        tcp_client("b", 18086)
-        tcp_client("c", 18087)
         c_queued = time.monotonic()
 
         wait_settled(heartbeat, "169.254.100.1:18086", timeout=90)
@@ -204,6 +336,11 @@ let
       '';
 
       node = "heartbeat";
+    };
+
+    ui-death = {
+      body = uiDeathScript;
+      node = "answers";
     };
 
     window = {
@@ -265,9 +402,11 @@ let
         )
         node.succeed(command("sh", "-c", detached))
 
+    def socat_client(node, package, target, payload, out, session=None):
+        client_bg(node, package, f"printf {payload} | socat -T 120 - {target}; rc=$?; echo; echo exit=$rc", out, session)
+
     def unix_client(node, name, payload, out, session=None):
-        script = f"printf {payload} | socat -T 120 - UNIX-CONNECT:{SOCKET_DIR}/{name}.sock; rc=$?; echo; echo exit=$rc"
-        client_bg(node, "sandbox-queue-bash", script, out, session)
+        socat_client(node, "sandbox-queue-bash", f"UNIX-CONNECT:{SOCKET_DIR}/{name}.sock", payload, out, session)
 
     def pending_count(node, needle):
         return int(node.succeed(f"{PENDING} | grep -F -c {shlex.quote(needle)} || true").strip())
@@ -309,21 +448,18 @@ let
             raise
         node.succeed(f"grep -q {payload} {out}")
   '';
-  # Resource prompts: queueing, coalesced waiters and dialog lifecycle.
-  queuedNode =
-    _:
+  # Resource prompts: queueing, coalesced waiters, dialog lifecycle and
+  # answers.
+  resourceNode =
+    ui: _:
     lib.recursiveUpdate baseNode (
-      lib.recursiveUpdate uiConfig (
+      lib.recursiveUpdate ui (
         lib.recursiveUpdate (installPolicy resourceApprovalPolicy) {
           imports = [ module ];
 
           agent-sandbox = {
             enable = true;
-
-            gates = {
-              filesystem.enable = true;
-              resources.enable = true;
-            };
+            gates.resources.enable = true;
 
             packages = [
               (mkBash "sandbox-queue-bash" {
@@ -350,20 +486,31 @@ let
       )
     );
   # Boot-and-wait shared by every part on a node.
+  resourceSetup = node: ''
+    start_all()
+    ${node}.wait_for_unit("multi-user.target")
+    ${node}.wait_for_unit("agent-sandbox-policy.service")
+    ${node}.wait_for_unit("agent-sandbox-vm-queue-sockets.service")
+    for socket_name in ${builtins.toJSON unixSockets}:
+        ${node}.wait_until_succeeds(f"test -S {SOCKET_DIR}/{socket_name}.sock")
+  '';
   setups = {
+    answers =
+      resourceSetup "answers"
+      + ''
+        import json
+      ''
+      + dialog.helpers
+      + ''
+        init_dialog_answers(answers)
+      '';
+
     heartbeat = ''
       start_all()
       heartbeat.wait_for_unit("multi-user.target")
     '';
 
-    queued = ''
-      start_all()
-      queued.wait_for_unit("multi-user.target")
-      queued.wait_for_unit("agent-sandbox-policy.service")
-      queued.wait_for_unit("agent-sandbox-vm-queue-sockets.service")
-      for socket_name in ${builtins.toJSON unixSockets}:
-          queued.wait_until_succeeds(f"test -S {SOCKET_DIR}/{socket_name}.sock")
-    '';
+    queued = resourceSetup "queued";
   };
   tcpPorts = [
     18085
@@ -380,6 +527,71 @@ let
 
     systemd.services.agent-sandbox-policy.environment.AGENT_SANDBOX_QT_DIALOG = "${dialogStub}";
   };
+  uiDeathScript = ''
+    # A UI that dies takes no prompt with it: what is pending, shown or
+    # queued, is asked by a new UI, and so is the next request.
+    A48 = """
+    import signal, socket, threading
+
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+
+    def ask(name):
+        try:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.connect("/run/agent-sandbox-test/" + name + ".sock")
+            sock.sendall((name + "-ok").encode())
+            sock.shutdown(socket.SHUT_WR)
+            print(name, sock.makefile().read(), flush=True)
+        except OSError as error:
+            print(name, "refused", error, flush=True)
+
+    threads = [threading.Thread(target=ask, args=(name,)) for name in ("a48a", "a48b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    print("first-done", flush=True)
+    signal.sigwait([signal.SIGUSR1])
+    ask("a48c")
+    """
+    UI_PIDS = "pgrep -u sandbox -f 'bin/agent-sandbox-ui( |$)'"
+
+    def a48_ui():
+        answers.wait_until_succeeds(UI_PIDS, timeout=30)
+        pids = answers.succeed(UI_PIDS).split()
+        assert len(pids) == 1, pids
+        return pids[0]
+
+    # Earlier sandboxes' UIs outlive them.
+    answers.execute("pkill -u sandbox -f 'bin/agent-sandbox-ui( |$)'")
+    answers.wait_until_fails(UI_PIDS, timeout=30)
+
+    client_bg(answers, "sandbox-queue-bash", f"exec python3 -c {shlex.quote(A48)}", "/tmp/a48.out")
+    wait_pending(answers, f"{SOCKET_DIR}/a48a.sock")
+    wait_pending(answers, f"{SOCKET_DIR}/a48b.sock")
+    answers.wait_until_succeeds("grep -E -q '/a48[ab][.]sock' /tmp/dialog-stub.log", timeout=30)
+    # One dialog is up and the other prompt is queued behind it.
+    assert dialog_count(answers, f"{SOCKET_DIR}/a48a.sock") + dialog_count(answers, f"{SOCKET_DIR}/a48b.sock") == 1
+    first_ui = a48_ui()
+    for name in ("a48a", "a48b"):
+        queue_answer(answers, f"{SOCKET_DIR}/{name}.sock", reply("allow"))
+    # policyd launches at most one UI per sandbox session every ten seconds.
+    time.sleep(11)
+    answers.succeed(f"kill -KILL {first_ui}")
+    answers.wait_until_succeeds("grep -q '^first-done' /tmp/a48.out", timeout=45)
+    answers.succeed("grep -q '^a48a a48a-ok' /tmp/a48.out", "grep -q '^a48b a48b-ok' /tmp/a48.out")
+    second_ui = a48_ui()
+    assert second_ui != first_ui
+
+    time.sleep(11)
+    answers.succeed(f"kill -TERM {second_ui}")
+    answers.wait_until_fails(UI_PIDS, timeout=30)
+    queue_answer(answers, f"{SOCKET_DIR}/a48c.sock", reply("allow"))
+    answers.succeed("for pid in $(pgrep -u sandbox -f a48c); do case $(cat /proc/$pid/comm) in *python*) kill -USR1 $pid;; esac; done")
+    answers.wait_until_succeeds("grep -q '^a48c a48c-ok' /tmp/a48.out", timeout=45)
+    assert a48_ui() not in (first_ui, second_ui)
+    answers.execute("pkill -f agent-sandbox-vm-dialog-answer")
+  '';
   unixSocketServers = pkgs.writeShellScript "agent-sandbox-vm-queue-sockets" ''
     for name in ${lib.concatStringsSep " " unixSockets}; do
       ${pkgs.socat}/bin/socat UNIX-LISTEN:/run/agent-sandbox-test/$name.sock,fork,reuseaddr EXEC:${pkgs.coreutils}/bin/cat &
@@ -387,6 +599,21 @@ let
     wait
   '';
   unixSockets = [
+    "a47after"
+    "a47bogus"
+    "a47cancel"
+    "a47crash"
+    "a47deny"
+    "a47empty"
+    "a47garbage"
+    "a47once"
+    "a47other"
+    "a47wa"
+    "a47wb"
+    "a48a"
+    "a48b"
+    "a48c"
+    "a49path"
     "q1a"
     "q1b"
     "q2shared"
