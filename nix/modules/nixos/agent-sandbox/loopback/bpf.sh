@@ -6,35 +6,26 @@ programs="$pin_root/programs"
 maps="$pin_root/maps"
 cgroup=/sys/fs/cgroup
 
-detach() {
-    local attach_type="$1"
-    local program="$2"
-    [[ -e "$programs/$program" ]] || return 0
-    bpftool cgroup detach "$cgroup" "$attach_type" pinned "$programs/$program" 2>/dev/null || true
-}
+hooks=(
+    cgroup_inet4_connect:asbx_connect4
+    cgroup_udp4_sendmsg:asbx_sendmsg4
+    cgroup_inet4_getpeername:asbx_peername4
+    cgroup_udp4_recvmsg:asbx_recvmsg4
+    cgroup_inet6_bind:asbx_bind6
+    cgroup_inet6_connect:asbx_connect6
+    cgroup_udp6_sendmsg:asbx_sendmsg6
+    cgroup_inet6_getpeername:asbx_peername6
+    cgroup_udp6_recvmsg:asbx_recvmsg6
+    cgroup_inet6_getsockname:asbx_sockname6
+)
 
 cleanup() {
-    detach cgroup_inet4_connect asbx_connect4
-    detach cgroup_udp4_sendmsg asbx_sendmsg4
-    detach cgroup_inet4_getpeername asbx_peername4
-    detach cgroup_udp4_recvmsg asbx_recvmsg4
-    detach cgroup_inet6_bind asbx_bind6
-    detach cgroup_inet6_connect asbx_connect6
-    detach cgroup_udp6_sendmsg asbx_sendmsg6
-    detach cgroup_inet6_getpeername asbx_peername6
-    detach cgroup_udp6_recvmsg asbx_recvmsg6
-    detach cgroup_inet6_getsockname asbx_sockname6
-    rm -f \
-        "$programs/asbx_connect4" \
-        "$programs/asbx_sendmsg4" \
-        "$programs/asbx_peername4" \
-        "$programs/asbx_recvmsg4" \
-        "$programs/asbx_bind6" \
-        "$programs/asbx_connect6" \
-        "$programs/asbx_sendmsg6" \
-        "$programs/asbx_peername6" \
-        "$programs/asbx_recvmsg6" \
-        "$programs/asbx_sockname6"
+    local entry prog
+    for entry in "${hooks[@]}"; do
+        prog="$programs/${entry#*:}"
+        [[ -e "$prog" ]] && bpftool cgroup detach "$cgroup" "${entry%%:*}" pinned "$prog" 2>/dev/null || true
+        rm -f "$prog"
+    done
     rm -f "$maps/managed_netns"
     rmdir "$programs" "$maps" "$pin_root" 2>/dev/null || true
 }

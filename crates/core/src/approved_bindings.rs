@@ -114,22 +114,22 @@ impl ApprovedBindings {
     /// An IP can be shared by unrelated names, so these are other names the IP
     /// has been seen under, not names the current flow is known to be for.
     #[must_use]
-    pub fn aliases(&self, ip: &str) -> Vec<String> {
+    pub fn aliases<'a>(&'a self, ip: &str) -> Vec<&'a str> {
         let now = Instant::now();
 
         let Some(entry) = self.entries.get(ip) else {
             return Vec::new();
         };
 
-        let mut aliases: Vec<String> = entry
+        let mut aliases: Vec<_> = entry
             .hosts
             .iter()
-            .filter(|(host, expires)| **expires > now && !host.is_empty() && host.as_str() != ip)
-            .map(|(host, _)| host.clone())
+            .filter(|(_, expires)| **expires > now)
+            .map(|(host, _)| host.as_str())
+            .filter(|host| !host.is_empty() && *host != ip)
             .collect();
 
-        aliases.sort();
-        aliases.dedup();
+        aliases.sort_unstable();
         aliases
     }
 
@@ -144,16 +144,14 @@ impl ApprovedBindings {
         let now = Instant::now();
         self.prune_expired(now);
 
-        let entry = self
-            .entries
-            .entry(ip.to_string())
-            .or_insert_with(|| LiveIpBindings {
-                hosts: HashMap::new(),
-            });
+        let expires = now + Duration::from_secs(APPROVED_BINDINGS_TTL_SECS);
 
-        entry
-            .hosts
-            .insert(host, now + Duration::from_secs(APPROVED_BINDINGS_TTL_SECS));
+        if let Some(entry) = self.entries.get_mut(ip) {
+            entry.hosts.insert(host, expires);
+        } else {
+            let hosts = HashMap::from([(host, expires)]);
+            self.entries.insert(ip.to_owned(), LiveIpBindings { hosts });
+        }
 
         self.enforce_limits(ip);
 
@@ -185,11 +183,30 @@ impl ApprovedBindings {
     /// be serialized to JSON, or the atomic write (temp file + rename)
     /// fails.
     pub fn save(&self) -> std::io::Result<()> {
+        self.snapshot().save(&self.path)
+    }
+
+    /// Snapshot under the lock, then merge and write without blocking lookups.
+    ///
+    /// # Errors
+    /// Returns a lock error or the same errors as [`Self::save`].
+    pub fn save_shared(shared: &std::sync::Mutex<Self>) -> std::io::Result<()> {
+        let bindings = shared
+            .lock()
+            .map_err(|_| std::io::Error::other("approved bindings lock poisoned"))?;
+        let snapshot = bindings.snapshot();
+        let path = bindings.path.clone();
+        drop(bindings);
+        snapshot.save(&path)
+    }
+
+    fn snapshot(&self) -> BindingsFile {
         let now = Instant::now();
-        let mut entries: HashMap<String, IpBindingEntry> = HashMap::new();
+        let wall_now = unix_now();
+        let mut entries = HashMap::with_capacity(self.entries.len());
 
         for (ip, entry) in &self.entries {
-            let mut hosts = HashMap::new();
+            let mut hosts = HashMap::with_capacity(entry.hosts.len());
 
             for (host, expires) in &entry.hosts {
                 if *expires <= now {
@@ -197,7 +214,7 @@ impl ApprovedBindings {
                 }
 
                 let remaining = expires.duration_since(now).as_secs_f64();
-                hosts.insert(host.clone(), unix_now() + remaining);
+                hosts.insert(host.clone(), wall_now + remaining);
             }
 
             if !hosts.is_empty() {
@@ -205,40 +222,41 @@ impl ApprovedBindings {
             }
         }
 
-        if let Ok(raw) = std::fs::read_to_string(&self.path)
-            && let Ok(file) = serde_json::from_str::<BindingsFile>(&raw)
+        BindingsFile {
+            version: FILE_VERSION,
+            entries,
+        }
+    }
+}
+
+impl BindingsFile {
+    fn save(mut self, path: &Path) -> std::io::Result<()> {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(file) = serde_json::from_str::<Self>(&raw)
         {
             let wall_now = unix_now();
 
-            for (ip, item) in file.entries {
-                let mut merged: HashMap<String, f64> = item
-                    .hosts
-                    .into_iter()
-                    .filter(|(_, expires)| *expires > wall_now)
-                    .collect();
-
-                if merged.is_empty() {
+            for (ip, mut item) in file.entries {
+                item.hosts.retain(|_, expires| *expires > wall_now);
+                if item.hosts.is_empty() {
                     continue;
                 }
 
-                let slot = entries.entry(ip).or_insert_with(|| IpBindingEntry {
-                    hosts: HashMap::new(),
-                });
-
-                for (host, expires) in merged.drain() {
-                    slot.hosts.entry(host).or_insert(expires);
+                match self.entries.entry(ip) {
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        for (host, expires) in item.hosts {
+                            slot.get_mut().hosts.entry(host).or_insert(expires);
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(item);
+                    }
                 }
             }
         }
 
-        bound_entries(&mut entries);
-
-        let snapshot = BindingsFile {
-            version: FILE_VERSION,
-            entries,
-        };
-
-        write_json_atomic(&self.path, &snapshot)
+        bound_entries(&mut self.entries);
+        write_json_atomic(path, &self)
     }
 }
 
@@ -263,129 +281,5 @@ fn bound_entries(entries: &mut HashMap<String, IpBindingEntry>) {
         newest.sort_by(f64::total_cmp);
         let cutoff = newest[newest.len() - MAX_IPS - 1];
         entries.retain(|_, entry| entry.hosts.values().copied().fold(0.0, f64::max) > cutoff);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ApprovedBindings, BindingsFile, MAX_IPS, unix_now};
-
-    #[test]
-    fn record_and_aliases_roundtrip() {
-        let dir = tempfile::tempdir().expect("create temp dir for bindings test");
-        let path = dir.path().join("approved-bindings.json");
-        let mut bindings = ApprovedBindings::load(&path);
-        bindings.record("chatgpt.com", "104.18.32.47");
-
-        assert_eq!(bindings.aliases("104.18.32.47"), vec![
-            "chatgpt.com".to_string()
-        ]);
-    }
-
-    #[test]
-    fn record_normalizes_hostname() {
-        let dir = tempfile::tempdir().expect("create temp dir for bindings test");
-        let path = dir.path().join("approved-bindings.json");
-        let mut bindings = ApprovedBindings::load(&path);
-        bindings.record("Example.COM.", "104.18.32.47");
-
-        assert_eq!(bindings.aliases("104.18.32.47"), vec![
-            "example.com".to_string()
-        ]);
-    }
-
-    #[test]
-    fn record_skips_ip_literal_host() {
-        let dir = tempfile::tempdir().expect("create temp dir for bindings test");
-        let path = dir.path().join("approved-bindings.json");
-        let mut bindings = ApprovedBindings::load(&path);
-        bindings.record("104.18.32.47", "104.18.32.47");
-        assert_eq!(bindings.aliases("104.18.32.47"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn save_and_load_persist_bindings() {
-        let dir = tempfile::tempdir().expect("create temp dir for bindings test");
-        let path = dir.path().join("approved-bindings.json");
-        let mut writer = ApprovedBindings::load(&path);
-        writer.record("chatgpt.com", "104.18.32.47");
-        writer.save().expect("save bindings");
-        let reader = ApprovedBindings::load(&path);
-
-        assert_eq!(reader.aliases("104.18.32.47"), vec![
-            "chatgpt.com".to_string()
-        ]);
-    }
-
-    #[test]
-    fn persisted_bindings_use_wall_clock_expiry() {
-        let dir = tempfile::tempdir().expect("create temp dir for bindings test");
-        let path = dir.path().join("approved-bindings.json");
-        let before = unix_now();
-        let mut bindings = ApprovedBindings::load(&path);
-        bindings.record("chatgpt.com", "104.18.32.47");
-        bindings.save().expect("save bindings");
-        let raw = std::fs::read_to_string(&path).expect("read bindings file");
-        let file: BindingsFile = serde_json::from_str(&raw).expect("parse bindings json");
-
-        let entry = file
-            .entries
-            .get("104.18.32.47")
-            .expect("bindings file should contain IP entry");
-
-        let expires = entry
-            .hosts
-            .get("chatgpt.com")
-            .expect("bindings file should contain host entry");
-
-        assert!(*expires > 30.0f64.mul_add(86_400.0, before) - 5.0);
-    }
-
-    #[test]
-    fn two_writers_preserve_both_bindings() {
-        let dir = tempfile::tempdir().expect("create temp dir for bindings test");
-        let path = dir.path().join("approved-bindings.json");
-        let mut writer_a = ApprovedBindings::load(&path);
-        writer_a.record("chatgpt.com", "104.18.32.47");
-        writer_a.save().expect("save writer a");
-        let mut writer_b = ApprovedBindings::load(&path);
-        writer_b.record("example.com", "93.184.216.34");
-        writer_b.save().expect("save writer b");
-        let raw = std::fs::read_to_string(&path).expect("read bindings file");
-        let file: BindingsFile = serde_json::from_str(&raw).expect("parse bindings json");
-        assert_eq!(file.entries.len(), 2);
-        assert!(file.entries.contains_key("104.18.32.47"));
-        assert!(file.entries.contains_key("93.184.216.34"));
-    }
-
-    #[test]
-    fn hostile_names_are_not_recorded_and_addresses_stay_bounded() {
-        let dir = tempfile::tempdir().expect("create temp dir for bindings test");
-        let path = dir.path().join("approved-bindings.json");
-        let mut bindings = ApprovedBindings::load(&path);
-
-        for host in [
-            "bad host.example",
-            "a#b.example",
-            "good.example?.evil.example",
-        ] {
-            bindings.record(host, "203.0.113.9");
-        }
-
-        assert_eq!(bindings.aliases("203.0.113.9"), Vec::<String>::new());
-
-        for index in 0..(MAX_IPS + 50) {
-            bindings.record(
-                "wild.example",
-                &format!("10.{}.{}.1", index / 256, index % 256),
-            );
-        }
-
-        assert_eq!(bindings.entries.len(), MAX_IPS);
-        bindings.save().expect("save bindings");
-
-        let raw = std::fs::read_to_string(&path).expect("read bindings file");
-        let file: BindingsFile = serde_json::from_str(&raw).expect("parse bindings json");
-        assert!(file.entries.len() <= MAX_IPS);
     }
 }

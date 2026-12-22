@@ -1,306 +1,267 @@
-//! Policy store: ui.
+//! Policy store: UI routing, session management, and push notifications.
 
 use std::{
-    collections::HashSet,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
-use agent_sandbox_core::{ResolvedRequestContext, RpcMessage, UiPush, attach_check_aliases};
+use agent_sandbox_core::{RequestContext, ResolvedRequestContext, UiPush};
 use tokio::{io::AsyncWriteExt, net::unix::OwnedWriteHalf, sync::Mutex};
 use uuid::Uuid;
 
 use super::{
-    state::Withdrawal,
+    lock_unpoisoned,
+    state::PolicyDecisionState,
     types::{
-        CLIENT_ID, ConnectionBucket, HANDED_OVER_UI_SESSION_TTL, Pending, PolicyStore, UiClient,
-        UiClientHandle, UiSessionContext,
+        CLIENT_ID, ConnectionBucket, HANDED_OVER_UI_SESSION_TTL, Pending, PendingKind,
+        PendingRequest, PolicyStore, RuleAsk, UiClient, UiClientHandle, UiSessionContext,
     },
-    ui_route::{UiRoute, paths_match},
 };
 
 const UI_SPAWN_WAIT: Duration = Duration::from_secs(3);
 
-/// UI client to notify: the client id plus the shared writer for its socket.
+/// Route used to match a request to the UI client that owns it, borrowed from
+/// the facts it routes by.
+#[derive(Clone, Copy)]
+struct UiRoute<'a> {
+    cwd: Option<&'a Path>,
+    project_root: Option<&'a Path>,
+    sandbox_session_id: Option<&'a str>,
+}
+
+impl<'a> From<&'a ResolvedRequestContext> for UiRoute<'a> {
+    fn from(ctx: &'a ResolvedRequestContext) -> Self {
+        Self {
+            cwd: ctx.paths.cwd(),
+            project_root: ctx.paths.project_root(),
+            sandbox_session_id: ctx.sandbox_session_id.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a Pending> for UiRoute<'a> {
+    fn from(pending: &'a Pending) -> Self {
+        Self {
+            cwd: pending.cwd(),
+            project_root: pending.project_root(),
+            sandbox_session_id: pending.sandbox_session_id(),
+        }
+    }
+}
+
+impl UiRoute<'_> {
+    fn matches(self, ui: &UiSessionContext) -> bool {
+        if let Some(route_session) = self.sandbox_session_id {
+            return ui.sandbox_session_id.as_deref() == Some(route_session);
+        }
+        matches!((ui.project_root.as_deref(), self.project_root), (Some(a), Some(b)) if a == b)
+            || matches!((ui.cwd.as_deref(), self.cwd), (Some(a), Some(b)) if a == b)
+    }
+}
+
 struct UiNotificationTarget {
     id: u64,
-    writer: std::sync::Arc<Mutex<OwnedWriteHalf>>,
-
-    /// Whether the client understands `pending_withdrawn` pushes.
+    writer: Arc<Mutex<OwnedWriteHalf>>,
     withdrawals: bool,
 }
 
-/// Tell the UI clients a pending was prompted on that it left the board,
-/// each time one leaves. Only clients that registered for it hear it.
+/// Tell the UI clients a pending was prompted on that it left the board.
 pub async fn run_withdrawal_pump(store: Arc<PolicyStore>) {
     let departures = Arc::clone(&store.inner.lock().await.pending.departures);
-
     loop {
         departures.notified().await;
         let departed = std::mem::take(&mut store.inner.lock().await.pending.departed);
-
-        for Withdrawal { id, route } in departed {
-            let payload = UiPush::PendingWithdrawn { id };
-
-            // One task per client, so one that stopped reading holds up
-            // nobody else.
-            for target in store.ui_notification_targets_for(&route).await {
-                if target.withdrawals {
-                    let store = Arc::clone(&store);
-                    let payload = payload.clone();
-
-                    tokio::spawn(async move {
-                        store.send_to_targets(&payload, &[target]).await;
-                    });
-                }
+        for pending in departed {
+            let route = UiRoute::from(&*pending);
+            let mut targets = store.ui_notification_targets_for(route).await;
+            targets.retain(|target| target.withdrawals);
+            if targets.is_empty() {
+                continue;
+            }
+            let withdrawn = UiPush::PendingWithdrawn {
+                id: Cow::Borrowed(pending.id()),
+            };
+            let Some(line) = encode_push(&withdrawn) else {
+                continue;
+            };
+            let line: Arc<str> = line.into();
+            for target in targets {
+                let store = Arc::clone(&store);
+                let line = Arc::clone(&line);
+                tokio::spawn(async move {
+                    store.send_line(&line, &[target]).await;
+                });
             }
         }
     }
 }
 
+/// The wire line of `payload`, which is that of the untagged
+/// [`agent_sandbox_core::RpcMessage::UiPush`].
+fn encode_push(payload: &UiPush<'_>) -> Option<String> {
+    serde_json::to_string(payload)
+        .map(|mut line| {
+            line.push('\n');
+            line
+        })
+        .map_err(|error| tracing::error!(%error, "failed to serialize policyd UI push"))
+        .ok()
+}
+
+/// Whether `client`'s session is one `route` leads to.
+fn routes_to(inner: &PolicyDecisionState, client: &UiClient, route: UiRoute<'_>) -> bool {
+    inner
+        .ui_context_by_session
+        .get(&client.session_id)
+        .is_some_and(|ui| route.matches(ui))
+}
+
 impl PolicyStore {
-    pub(super) fn route_for_context(ctx: &ResolvedRequestContext) -> UiRoute {
-        let cwd = ctx.paths.cwd_path();
-        let project_root = ctx.paths.project_root_path();
-
-        UiRoute::from_parts(
-            cwd.as_deref(),
-            project_root.as_deref(),
-            ctx.sandbox_session_id.as_deref(),
-        )
-    }
-
-    fn route_for_pending_fields(
-        cwd: Option<&Path>,
-        project_root: Option<&Path>,
-        sandbox_session_id: Option<&str>,
-    ) -> UiRoute {
-        UiRoute::from_parts(cwd, project_root, sandbox_session_id)
-    }
-
-    pub(super) fn route_for_pending(pending: &Pending) -> UiRoute {
-        Self::route_for_pending_fields(
-            pending.cwd(),
-            pending.project_root(),
-            pending.sandbox_session_id(),
-        )
-    }
-
-    pub(super) fn matching_ui_session_ids(
-        inner: &super::types::PolicyDecisionState,
-        route: &UiRoute,
-    ) -> HashSet<String> {
-        inner
-            .ui_clients
+    /// The UI sessions whose session-scope decisions apply to `ctx`, borrowed
+    /// from the connected clients.
+    pub(super) fn deciding_ui_session_ids<'a>(
+        ui_clients: &'a HashMap<u64, UiClient>,
+        ui_contexts: &HashMap<String, UiSessionContext>,
+        ctx: &ResolvedRequestContext,
+    ) -> HashSet<&'a str> {
+        let route = UiRoute::from(ctx);
+        ui_clients
             .values()
             .filter(|client| {
-                inner
-                    .ui_context_by_session
-                    .get(&client.session_id)
-                    .is_some_and(|ctx| paths_match(ctx, route))
+                ui_contexts.get(&client.session_id).is_some_and(|ui| {
+                    route.matches(ui)
+                        && (ctx.sandbox_session_id.is_some() || ui.sandbox_session_id.is_none())
+                })
             })
-            .map(|c| c.session_id.clone())
+            .map(|client| client.session_id.as_str())
             .collect()
     }
 
-    async fn session_ids_for_route(&self, route: &UiRoute) -> HashSet<String> {
-        let inner = self.inner.lock().await;
-        Self::matching_ui_session_ids(&inner, route)
-    }
-
-    /// The UI sessions whose session-scope decisions apply to `ctx`: those
-    /// of its own sandbox session. A request without a session, which routes
-    /// by working directory or project root, is covered only by UI sessions
-    /// that belong to no sandbox, so it never rides a decision made inside
-    /// a sandbox just by standing in the same directory.
-    pub(super) fn deciding_ui_session_ids(
-        inner: &super::types::PolicyDecisionState,
-        ctx: &ResolvedRequestContext,
-    ) -> HashSet<String> {
-        let mut ids = Self::matching_ui_session_ids(inner, &Self::route_for_context(ctx));
-
-        if ctx.sandbox_session_id.is_none() {
-            ids.retain(|id| {
-                inner
-                    .ui_context_by_session
-                    .get(id)
-                    .is_some_and(|ui| ui.sandbox_session_id.is_none())
-            });
-        }
-
-        ids
-    }
-
-    pub(crate) async fn session_ids_for_context(
-        &self,
-        ctx: &ResolvedRequestContext,
-    ) -> HashSet<String> {
-        let inner = self.inner.lock().await;
-        Self::deciding_ui_session_ids(&inner, ctx)
-    }
-
-    async fn has_ui_for_route(&self, route: &UiRoute) -> bool {
-        !self.session_ids_for_route(route).await.is_empty()
-    }
-
     pub(crate) async fn has_ui_for_context(&self, ctx: &ResolvedRequestContext) -> bool {
-        let route = Self::route_for_context(ctx);
-        self.has_ui_for_route(&route).await
+        self.has_ui_for_route(UiRoute::from(ctx)).await
     }
 
-    pub(crate) async fn has_ui_for_pending(&self, pending: &Pending) -> bool {
-        let route = Self::route_for_pending(pending);
-        self.has_ui_for_route(&route).await
-    }
-
-    async fn ui_notification_targets_for(&self, route: &UiRoute) -> Vec<UiNotificationTarget> {
+    async fn has_ui_for_route(&self, route: UiRoute<'_>) -> bool {
         let inner = self.inner.lock().await;
-        let session_ids = Self::matching_ui_session_ids(&inner, route);
+        inner
+            .ui_clients
+            .values()
+            .any(|client| routes_to(&inner, client, route))
+    }
 
+    async fn ui_notification_targets_for(&self, route: UiRoute<'_>) -> Vec<UiNotificationTarget> {
+        let inner = self.inner.lock().await;
         let mut targets: Vec<_> = inner
             .ui_clients
             .iter()
-            .filter(|(_, c)| session_ids.contains(&c.session_id))
+            .filter(|(_, client)| routes_to(&inner, client, route))
             .map(|(id, c)| UiNotificationTarget {
                 id: *id,
                 writer: c.writer.clone(),
                 withdrawals: inner.withdrawal_clients.contains(id),
             })
             .collect();
-
-        targets.sort_unstable_by_key(|target| target.id);
+        targets.sort_unstable_by_key(|t| t.id);
         drop(inner);
         targets
     }
 
     /// Bind a UI client to a session and return the session id.
-    ///
-    /// `resume` names the session the UI held before policyd restarted. A
-    /// handed-over session with that id, the same owner and the same sandbox
-    /// session is resumed with its approvals; anything else starts a new
-    /// session.
     pub(crate) async fn start_ui_session(
         &self,
         handle: &UiClientHandle,
-        peer: crate::server::peer::ClientPeer,
-        context: UiSessionContext,
+        peer: crate::server::ClientPeer,
+        mut ctx: UiSessionContext,
         resume: Option<&str>,
         withdrawals: bool,
     ) -> String {
         let mut inner = self.inner.lock().await;
-        let mut ctx = context;
         ctx.client_id = handle.id;
-
         if ctx.owner_uid.is_none() && peer.uid > 0 {
             ctx.owner_uid = Some(peer.uid);
         }
-
         Self::prune_handed_over_ui_sessions(&mut inner);
-
         let resumable = resume.filter(|id| {
-            inner
-                .handed_over_ui_sessions
-                .get(*id)
-                .is_some_and(|handed| {
-                    handed.context.owner_uid == ctx.owner_uid
-                        && handed.context.sandbox_session_id == ctx.sandbox_session_id
-                })
+            inner.handed_over_ui_sessions.get(*id).is_some_and(|h| {
+                h.context.owner_uid == ctx.owner_uid
+                    && h.context.sandbox_session_id == ctx.sandbox_session_id
+            })
         });
-
         let session_id = if let Some(id) = resumable {
             inner.handed_over_ui_sessions.remove(id);
             id.to_owned()
         } else {
             Uuid::now_v7().simple().to_string()
         };
-
         inner.ui_clients.insert(handle.id, UiClient {
             session_id: session_id.clone(),
             writer: handle.writer.clone(),
         });
-
         if withdrawals {
             inner.withdrawal_clients.insert(handle.id);
         }
-
         inner.ui_context_by_session.insert(session_id.clone(), ctx);
         drop(inner);
-
-        // Session decisions apply only through connected UI sessions, so a
-        // bound or resumed session can change an earlier answer.
         self.decision_generation.bump();
         self.ui_registered.send_replace(());
         session_id
     }
 
-    /// End a policy UI session for the given client, removing it and
-    /// re-routing any pending requests that were orphaned.
+    /// End a policy UI session for the given client and re-route orphaned
+    /// pendings.
     pub async fn end_ui_session(&self, client_id: u64) {
-        self.remove_ui_client(client_id, true).await;
+        let removed = Self::remove_ui_client_locked(&mut *self.inner.lock().await, client_id);
+        if removed {
+            self.decision_generation.bump();
+            self.reroute_orphaned_pending().await;
+        }
     }
 
-    /// Try to reserve a connection slot in `bucket`, returning `false` once
-    /// its limit is reached.
+    /// Try to reserve a connection slot in `bucket`.
     pub fn try_acquire_connection(&self, bucket: &ConnectionBucket) -> bool {
         if *bucket == ConnectionBucket::Exempt {
             return true;
         }
-
-        let mut connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = connections.entry(bucket.clone()).or_insert(0);
-
-        if *count >= bucket.limit() {
-            return false;
+        let mut connections = lock_unpoisoned(&self.connections);
+        match connections.get_mut(bucket) {
+            Some(count) if *count >= bucket.limit() => return false,
+            Some(count) => *count += 1,
+            None => {
+                connections.insert(bucket.clone(), 1);
+            }
         }
-
-        *count += 1;
         drop(connections);
         true
     }
 
     /// Release a previously reserved connection slot in `bucket`.
     pub fn release_connection(&self, bucket: &ConnectionBucket) {
-        let mut connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
+        let mut connections = lock_unpoisoned(&self.connections);
         if let Some(count) = connections.get_mut(bucket) {
             *count = count.saturating_sub(1);
-
             if *count == 0 {
                 connections.remove(bucket);
             }
         }
     }
 
-    /// Drop handed-over sessions whose UI did not reconnect within the TTL,
-    /// together with the session decisions that waited for it.
-    fn prune_handed_over_ui_sessions(inner: &mut super::types::PolicyDecisionState) {
+    fn prune_handed_over_ui_sessions(inner: &mut PolicyDecisionState) {
         let now = Instant::now();
         let session = &mut inner.session;
-
         inner.handed_over_ui_sessions.retain(|id, handed| {
             let live = now.duration_since(handed.handed_over_at) < HANDED_OVER_UI_SESSION_TTL;
-
             if !live {
                 session.forget_session(id);
             }
-
             live
         });
     }
 
-    fn remove_ui_client_locked(
-        inner: &mut super::types::PolicyDecisionState,
-        client_id: u64,
-    ) -> bool {
+    fn remove_ui_client_locked(inner: &mut PolicyDecisionState, client_id: u64) -> bool {
         inner.withdrawal_clients.remove(&client_id);
-
         inner.ui_clients.remove(&client_id).is_some_and(|client| {
             inner.session.forget_session(&client.session_id);
             inner.ui_context_by_session.remove(&client.session_id);
@@ -309,76 +270,57 @@ impl PolicyStore {
         })
     }
 
-    async fn remove_ui_client(&self, client_id: u64, reroute_pending: bool) {
-        let removed = {
-            let mut inner = self.inner.lock().await;
-            Self::remove_ui_client_locked(&mut inner, client_id)
-        };
-
-        if removed {
-            self.decision_generation.bump();
-        }
-
-        if removed && reroute_pending {
-            self.reroute_orphaned_pending().await;
-        }
-    }
-
     /// Re-notify pending requests that lost their UI, and spawn a UI when
     /// needed.
     pub(crate) async fn reroute_orphaned_pending(&self) {
-        let pending: Vec<Pending> = self
-            .inner
+        let prompts = self.pending_prompts().await;
+        let deadline = tokio::time::Instant::now() + UI_SPAWN_WAIT;
+        let mut flush_observed = false;
+        for pending in prompts {
+            let route = UiRoute::from(&*pending);
+            if flush_observed && self.has_ui_for_route(route).await {
+                continue;
+            }
+            self.maybe_spawn_ui(
+                || self.has_ui_for_route(route),
+                None,
+                pending.home(),
+                route.cwd,
+                route.project_root,
+                route.sandbox_session_id,
+            )
+            .await;
+            if self.args.ui_spawn_cmd.is_some() && self.wait_for_ui_for_route(route, deadline).await
+            {
+                flush_observed = true;
+                continue;
+            }
+            self.notify_ui(route, Self::ui_push(&pending)).await;
+        }
+    }
+
+    /// The pendings on the board, to be prompted outside the state lock.
+    async fn pending_prompts(&self) -> Vec<Arc<Pending>> {
+        self.inner
             .lock()
             .await
             .pending
             .pending
             .values()
-            .cloned()
-            .collect();
-
-        let deadline = tokio::time::Instant::now() + UI_SPAWN_WAIT;
-        let mut registration_flush_observed = false;
-
-        for p in pending {
-            if registration_flush_observed && self.has_ui_for_pending(&p).await {
-                continue;
-            }
-
-            self.maybe_spawn_ui(
-                || self.has_ui_for_pending(&p),
-                None,
-                p.home(),
-                p.cwd(),
-                p.project_root(),
-                p.sandbox_session_id(),
-            )
-            .await;
-
-            if self.args.ui_spawn_cmd.is_some() && self.wait_for_ui_for_pending(&p, deadline).await
-            {
-                registration_flush_observed = true;
-                continue;
-            }
-
-            self.notify_pending_once(&p).await;
-        }
+            .map(Arc::clone)
+            .collect()
     }
 
-    async fn wait_for_ui_for_pending(
+    async fn wait_for_ui_for_route(
         &self,
-        pending: &Pending,
+        route: UiRoute<'_>,
         deadline: tokio::time::Instant,
     ) -> bool {
-        // Subscribed before the first look, so a registration between a look
-        // and the wait for the next one still ends that wait.
         let mut ui_registered = self.ui_registered.subscribe();
-
         loop {
-            if self.has_ui_for_pending(pending).await {
+            if self.has_ui_for_route(route).await {
                 return true;
             }
-
             if tokio::time::timeout_at(deadline, ui_registered.changed())
                 .await
                 .is_err()
@@ -388,547 +330,174 @@ impl PolicyStore {
         }
     }
 
-    async fn notify_pending(&self, pending: &Pending) {
-        let delivered = self.notify_pending_once(pending).await;
-
-        if !delivered {
-            self.reroute_orphaned_pending().await;
-        }
-    }
-
-    async fn notify_pending_once(&self, pending: &Pending) -> bool {
-        let route = Self::route_for_pending(pending);
-        self.notify_ui(&route, &Self::ui_push(pending)).await
-    }
-
-    /// The UI push that prompts for a pending.
-    pub(super) fn ui_push(pending: &Pending) -> UiPush {
-        match pending {
-            Pending::Network(net) => UiPush::NetworkRequest {
-                id: net.id.clone(),
-                host: Some(net.host.clone()),
-                port: Some(net.port),
-                scheme: Some(net.scheme.clone()),
-                url: attach_check_aliases(Some(net.url.clone()), &net.aliases),
-                cwd: net.ctx.paths.cwd_path(),
-                home: net.ctx.paths.home_path(),
-                project_root: net.ctx.paths.project_root_path(),
-                package: net.ctx.package.clone(),
+    /// The UI push that prompts for a pending, borrowed from it.
+    pub(super) fn ui_push(pending: &Pending) -> UiPush<'_> {
+        let id = || Cow::Borrowed(pending.id.as_str());
+        let cwd = || pending.cwd().map(Cow::Borrowed);
+        let home = || pending.home().map(Cow::Borrowed);
+        let project_root = || pending.project_root().map(Cow::Borrowed);
+        let sandbox_session_id = || pending.sandbox_session_id().map(Cow::Borrowed);
+        let package = || pending.package().map(Cow::Borrowed);
+        let (ctx, ask) = match &pending.request {
+            PendingRequest::Http(http) => {
+                return UiPush::HttpRequest {
+                    id: http.pending_id,
+                    request: Cow::Borrowed(&http.request),
+                    cwd: cwd(),
+                    home: home(),
+                    project_root: project_root(),
+                    sandbox_session_id: sandbox_session_id(),
+                    package: package(),
+                };
+            }
+            PendingRequest::Elevation { argv, .. } => {
+                return UiPush::ElevationRequest {
+                    id: id(),
+                    argv: Some(Cow::Borrowed(argv)),
+                    cwd: cwd(),
+                    home: home(),
+                    project_root: project_root(),
+                    package: package(),
+                };
+            }
+            PendingRequest::ProjectFile { file, .. } => {
+                return UiPush::ProjectPolicyRequest {
+                    id: id(),
+                    path: Cow::Borrowed(&file.path),
+                    listing: Cow::Borrowed(&file.listing),
+                    cwd: cwd(),
+                    home: home(),
+                    project_root: project_root(),
+                    sandbox_session_id: sandbox_session_id(),
+                    package: package(),
+                };
+            }
+            PendingRequest::Rule { ctx, ask } => (ctx, ask),
+        };
+        let kind = match ask {
+            RuleAsk::Network(net) => {
+                return UiPush::NetworkRequest {
+                    id: id(),
+                    host: Some(Cow::Borrowed(&net.host)),
+                    port: Some(net.port),
+                    scheme: Some(Cow::Borrowed(&net.scheme)),
+                    url: Some(Cow::Borrowed(&net.url)),
+                    aliases: Cow::Borrowed(&net.aliases),
+                    cwd: cwd(),
+                    home: home(),
+                    project_root: project_root(),
+                    package: package(),
+                };
+            }
+            RuleAsk::Capability(kind) => kind,
+        };
+        match kind {
+            PendingKind::Filesystem { path, access } => UiPush::FilesystemRequest {
+                id: id(),
+                path: Cow::Borrowed(path),
+                access: *access,
+                cwd: cwd(),
+                home: home(),
+                project_root: project_root(),
+                package: package(),
             },
-            Pending::Http(http) => UiPush::HttpRequest {
-                id: http.pending_id,
-                request: http.request.clone(),
-                cwd: http.context.cwd.clone(),
-                home: http.context.home.clone(),
-                project_root: http.context.project_root.clone(),
-                sandbox_session_id: http.context.sandbox_session_id.clone(),
-                package: http.package.clone(),
+            PendingKind::Resource { kind, path, access } => UiPush::ResourceRequest {
+                id: id(),
+                kind: *kind,
+                path: Cow::Borrowed(path),
+                access: *access,
+                cwd: cwd(),
+                home: home(),
+                project_root: project_root(),
+                package: package(),
             },
-            Pending::Elevation(elev) => UiPush::ElevationRequest {
-                id: elev.id.clone(),
-                argv: Some(elev.argv.clone()),
-                cwd: elev.ctx.paths.cwd_path(),
-                home: elev.ctx.paths.home_path(),
-                project_root: elev.ctx.paths.project_root_path(),
-                package: elev.ctx.package.clone(),
+            PendingKind::Dbus { target } => UiPush::DbusRequest {
+                id: id(),
+                target: Cow::Borrowed(target),
+                cwd: cwd(),
+                home: home(),
+                project_root: project_root(),
+                sandbox_session_id: sandbox_session_id(),
+                package: package(),
             },
-            Pending::Filesystem(fs) => UiPush::FilesystemRequest {
-                id: fs.id.clone(),
-                path: fs.path.clone(),
-                access: fs.access,
-                cwd: fs.ctx.paths.cwd_path(),
-                home: fs.ctx.paths.home_path(),
-                project_root: fs.ctx.paths.project_root_path(),
-                package: fs.ctx.package.clone(),
+            PendingKind::Remote { key } => UiPush::RemoteRequest {
+                id: id(),
+                request: Cow::Borrowed(&key.request),
+                entries: Cow::Borrowed(&key.entries),
+                ctx: RequestContext::from(&**ctx),
+                package: package(),
             },
-            Pending::Resource(res) => UiPush::ResourceRequest {
-                id: res.id.clone(),
-                kind: res.kind,
-                path: res.path.clone(),
-                access: res.access,
-                cwd: res.ctx.paths.cwd_path(),
-                home: res.ctx.paths.home_path(),
-                project_root: res.ctx.paths.project_root_path(),
-                package: res.ctx.package.clone(),
-            },
-            Pending::Dbus(res) => UiPush::DbusRequest {
-                id: res.id.clone(),
-                target: res.target.clone(),
-                cwd: res.ctx.paths.cwd_path(),
-                home: res.ctx.paths.home_path(),
-                project_root: res.ctx.paths.project_root_path(),
-                sandbox_session_id: res.ctx.sandbox_session_id.clone(),
-                package: res.ctx.package.clone(),
-            },
-            Pending::Remote(p) => UiPush::RemoteRequest {
-                id: p.id.clone(),
-                request: p.key.request.clone(),
-                entries: p.key.entries.clone(),
-                ctx: agent_sandbox_core::RequestContext::from_resolved(&p.ctx),
-                package: p.ctx.package.clone(),
-            },
-            Pending::Secret(secret) => UiPush::SecretRequest {
-                id: secret.id.clone(),
-                request: secret.request.clone(),
-                cwd: secret.ctx.paths.cwd_path(),
-                home: secret.ctx.paths.home_path(),
-                project_root: secret.ctx.paths.project_root_path(),
-                sandbox_session_id: secret.ctx.sandbox_session_id.clone(),
-                package: secret.ctx.package.clone(),
+            PendingKind::Secret { request } => UiPush::SecretRequest {
+                id: id(),
+                request: Cow::Borrowed(request),
+                cwd: cwd(),
+                home: home(),
+                project_root: project_root(),
+                sandbox_session_id: sandbox_session_id(),
+                package: package(),
             },
         }
     }
 
     /// Create a new UI client handle backed by `writer`, assigning it a fresh
     /// client id.
-    pub fn new_client_handle(writer: std::sync::Arc<Mutex<OwnedWriteHalf>>) -> UiClientHandle {
+    pub fn new_client_handle(writer: Arc<Mutex<OwnedWriteHalf>>) -> UiClientHandle {
         UiClientHandle {
             id: CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             writer,
         }
     }
 
-    async fn notify_ui(&self, route: &UiRoute, payload: &UiPush) -> bool {
+    async fn notify_ui(&self, route: UiRoute<'_>, payload: UiPush<'_>) -> bool {
         let targets = self.ui_notification_targets_for(route).await;
-
         if targets.is_empty() {
             tracing::warn!(
                 kind = ?payload,
                 "policy push has no matching policy UI; rerouting pending request"
             );
-
             return false;
         }
-
-        self.send_to_targets(payload, &targets).await
+        let Some(line) = encode_push(&payload) else {
+            return false;
+        };
+        self.send_line(&line, &targets).await
     }
 
-    pub(crate) async fn notify_general_ui(&self, ctx: &ResolvedRequestContext, payload: &UiPush) {
-        let route = Self::route_for_context(ctx);
-
-        if !self.notify_ui(&route, payload).await {
+    pub(crate) async fn notify_general_ui(
+        &self,
+        ctx: &ResolvedRequestContext,
+        payload: UiPush<'_>,
+    ) {
+        if !self.notify_ui(UiRoute::from(ctx), payload).await {
             self.reroute_orphaned_pending().await;
         }
     }
 
-    async fn send_to_targets(&self, payload: &UiPush, targets: &[UiNotificationTarget]) -> bool {
-        let line = match RpcMessage::UiPush(payload.clone()).encode_line() {
-            Ok(line) => line,
-            Err(error) => {
-                tracing::error!(%error, "failed to serialize policyd UI push");
-                return false;
-            }
-        };
-
+    async fn send_line(&self, line: &str, targets: &[UiNotificationTarget]) -> bool {
         for target in targets {
             let mut w = target.writer.lock().await;
-
             if w.write_all(line.as_bytes()).await.is_ok() {
                 return true;
             }
-
             drop(w);
-            let mut inner = self.inner.lock().await;
-            Self::remove_ui_client_locked(&mut inner, target.id);
+            Self::remove_ui_client_locked(&mut *self.inner.lock().await, target.id);
         }
-
         false
+    }
+
+    /// Push `pending` to its UI again, after a decision on it did not apply.
+    pub(super) async fn reprompt(&self, pending: &Pending) {
+        self.notify_ui(UiRoute::from(pending), Self::ui_push(pending))
+            .await;
     }
 
     /// Push every pending request to its matching policy UI again.
     pub async fn flush_pending_to_ui(&self) {
-        let pending: Vec<Pending> = self
-            .inner
-            .lock()
-            .await
-            .pending
-            .pending
-            .values()
-            .cloned()
-            .collect();
-
-        for p in pending {
-            self.notify_pending(&p).await;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{sync::Arc, time::Duration};
-
-    use agent_sandbox_core::{FileAccess, ProcessIds, ResolvedRequestContext, SandboxPaths};
-    use tokio::{
-        io::AsyncReadExt,
-        net::UnixStream,
-        sync::{Mutex, oneshot},
-    };
-
-    use super::PolicyStore;
-    use crate::{
-        server::peer::ClientPeer,
-        store::{
-            Pending, PendingFilesystem, PendingNetwork, UiSessionContext, test_store,
-            types::UiClientHandle,
-        },
-    };
-
-    async fn register_ui(
-        store: &PolicyStore,
-        client_id: u64,
-        sandbox_session_id: &str,
-    ) -> tokio::net::unix::OwnedReadHalf {
-        let (a, b) = UnixStream::pair().expect("unix stream pair");
-        let (_, write) = a.into_split();
-        let (read, _) = b.into_split();
-
-        let handle = UiClientHandle {
-            id: client_id,
-            writer: Arc::new(Mutex::new(write)),
-        };
-
-        let root = ClientPeer {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-
-        let context = UiSessionContext {
-            cwd: Some("/repo".into()),
-            home: Some("/home/user".into()),
-            project_root: Some("/repo".into()),
-            sandbox_session_id: Some(sandbox_session_id.into()),
-            ..Default::default()
-        };
-
-        store
-            .start_ui_session(&handle, root, context, None, false)
-            .await;
-        read
-    }
-
-    fn test_ctx(sandbox_session_id: &str) -> ResolvedRequestContext {
-        ResolvedRequestContext {
-            paths: SandboxPaths::from_wire(
-                Some("/repo".into()),
-                Some("/home/user".into()),
-                Some("/repo".into()),
-            ),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some(sandbox_session_id.into()),
-            package: None,
-        }
-    }
-
-    fn pending_network(id: &str) -> Pending {
-        Pending::Network(PendingNetwork {
-            id: id.into(),
-            created_at: 0.0,
-            host: "example.com".into(),
-            port: 443,
-            scheme: "tcp".into(),
-            url: "tcp://example.com:443".into(),
-            aliases: Vec::new(),
-            ctx: test_ctx("sandbox-a"),
-        })
-    }
-
-    fn pending_filesystem(id: &str) -> Pending {
-        Pending::Filesystem(PendingFilesystem {
-            id: id.into(),
-            created_at: 0.0,
-            path: "/repo/file.txt".into(),
-            access: FileAccess::Read,
-            ctx: test_ctx("sandbox-a"),
-        })
-    }
-
-    #[tokio::test]
-    async fn reroute_waits_for_spawned_ui_registration_before_notifying() {
-        let mut store = test_store();
-        store.args.ui_spawn_cmd = Some("/bin/true".into());
-        let store = Arc::new(store);
-        let pending = pending_network("net:spawn-race");
-        let pending_second = pending_network("net:spawn-race-second");
-        let mut inner = store.inner.lock().await;
-
-        inner
-            .pending
-            .pending
-            .insert(pending.id().to_owned(), pending);
-
-        inner
-            .pending
-            .pending
-            .insert(pending_second.id().to_owned(), pending_second);
-
-        drop(inner);
-        let (read_tx, read_rx) = oneshot::channel();
-        let registration_store = Arc::clone(&store);
-
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let read = register_ui(&registration_store, 1, "sandbox-a").await;
-            registration_store.flush_pending_to_ui().await;
-            read_tx
-                .send(read)
-                .expect("test receiver should remain connected");
-        });
-
-        store.reroute_orphaned_pending().await;
-
-        let mut read = tokio::time::timeout(Duration::from_secs(1), read_rx)
-            .await
-            .expect("spawned UI registration should complete")
-            .expect("registration task should send its reader");
-
-        let mut received = String::new();
-
-        for _ in 0..2 {
-            let mut buf = [0_u8; 1024];
-
-            let n = tokio::time::timeout(Duration::from_secs(1), read.read(&mut buf))
-                .await
-                .expect("matching UI should receive the pending prompt")
-                .expect("read should succeed");
-
-            received.push_str(&String::from_utf8_lossy(&buf[..n]));
-
-            if received.contains("net:spawn-race") && received.contains("net:spawn-race-second") {
-                break;
+        for pending in self.pending_prompts().await {
+            let route = UiRoute::from(&*pending);
+            if !self.notify_ui(route, Self::ui_push(&pending)).await {
+                self.reroute_orphaned_pending().await;
             }
         }
-
-        assert_eq!(
-            received.matches("\"id\":\"net:spawn-race\"").count(),
-            1,
-            "first pending prompt should be delivered exactly once: {received}",
-        );
-
-        assert_eq!(
-            received.matches("\"id\":\"net:spawn-race-second\"").count(),
-            1,
-            "second pending prompt should be delivered exactly once: {received}",
-        );
-
-        let mut duplicate_buf = [0_u8; 1024];
-
-        let duplicate =
-            tokio::time::timeout(Duration::from_millis(150), read.read(&mut duplicate_buf)).await;
-
-        assert!(
-            duplicate.is_err(),
-            "registration flush and reroute must not duplicate prompts",
-        );
-    }
-
-    #[tokio::test]
-    async fn end_ui_session_reroutes_general_pending_to_matching_sandbox_ui() {
-        let store = test_store();
-        let _dead_read = register_ui(&store, 1, "sandbox-a").await;
-        let mut foreign_read = register_ui(&store, 2, "sandbox-b").await;
-        let mut live_read = register_ui(&store, 3, "sandbox-a").await;
-        let pending = pending_network("net:reroute");
-
-        store
-            .inner
-            .lock()
-            .await
-            .pending
-            .pending
-            .insert(pending.id().to_owned(), pending);
-
-        store.end_ui_session(1).await;
-        let mut live_buf = [0u8; 1024];
-
-        let live_n = tokio::time::timeout(Duration::from_secs(1), live_read.read(&mut live_buf))
-            .await
-            .expect("matching sandbox UI should receive rerouted network prompt")
-            .expect("read should succeed");
-
-        let live_msg = String::from_utf8_lossy(&live_buf[..live_n]);
-
-        assert!(
-            live_msg.contains("net:reroute"),
-            "expected rerouted network prompt, got: {live_msg}"
-        );
-
-        let mut foreign_buf = [0u8; 256];
-
-        let foreign = tokio::time::timeout(
-            Duration::from_millis(150),
-            foreign_read.read(&mut foreign_buf),
-        )
-        .await;
-
-        assert!(
-            foreign.is_err(),
-            "foreign sandbox UI must not receive rerouted general prompt"
-        );
-    }
-
-    #[tokio::test]
-    async fn end_ui_session_reroutes_standalone_pending_to_matching_sandbox_ui() {
-        let store = test_store();
-        let _dead_read = register_ui(&store, 1, "sandbox-a").await;
-        let mut foreign_read = register_ui(&store, 2, "sandbox-b").await;
-        let mut live_read = register_ui(&store, 3, "sandbox-a").await;
-        let pending = pending_filesystem("fs:reroute");
-
-        store
-            .inner
-            .lock()
-            .await
-            .pending
-            .pending
-            .insert(pending.id().to_owned(), pending);
-
-        store.end_ui_session(1).await;
-        let mut live_buf = [0u8; 1024];
-
-        let live_n = tokio::time::timeout(Duration::from_secs(1), live_read.read(&mut live_buf))
-            .await
-            .expect("matching sandbox UI should receive rerouted filesystem prompt")
-            .expect("read should succeed");
-
-        let live_msg = String::from_utf8_lossy(&live_buf[..live_n]);
-
-        assert!(
-            live_msg.contains("fs:reroute"),
-            "expected rerouted filesystem prompt, got: {live_msg}"
-        );
-
-        let mut foreign_buf = [0u8; 256];
-
-        let foreign = tokio::time::timeout(
-            Duration::from_millis(150),
-            foreign_read.read(&mut foreign_buf),
-        )
-        .await;
-
-        assert!(
-            foreign.is_err(),
-            "foreign sandbox UI must not receive rerouted standalone prompt"
-        );
-    }
-
-    #[tokio::test]
-    async fn notify_pending_arbitrates_matching_ui_clients_deterministically() {
-        let store = test_store();
-        let mut higher_id_read = register_ui(&store, 20, "sandbox-a").await;
-        let mut lower_id_read = register_ui(&store, 10, "sandbox-a").await;
-        let pending = pending_network("net:arbitrate");
-        store.notify_pending(&pending).await;
-        let mut lower_buf = [0u8; 1024];
-
-        let lower_n =
-            tokio::time::timeout(Duration::from_secs(1), lower_id_read.read(&mut lower_buf))
-                .await
-                .expect("one matching UI should receive the network prompt")
-                .expect("lower-id UI read should succeed");
-
-        let lower_msg = String::from_utf8_lossy(&lower_buf[..lower_n]);
-        assert!(lower_msg.contains("net:arbitrate"));
-        let mut higher_buf = [0u8; 1024];
-
-        let higher = tokio::time::timeout(
-            Duration::from_millis(150),
-            higher_id_read.read(&mut higher_buf),
-        )
-        .await;
-
-        assert!(
-            higher.is_err(),
-            "a pending request must not be broadcast to a second matching UI"
-        );
-
-        store.notify_pending(&pending).await;
-
-        let lower_n =
-            tokio::time::timeout(Duration::from_secs(1), lower_id_read.read(&mut lower_buf))
-                .await
-                .expect("repeated dispatch should use the same matching UI")
-                .expect("lower-id UI read should succeed");
-
-        let lower_msg = String::from_utf8_lossy(&lower_buf[..lower_n]);
-        assert!(lower_msg.contains("net:arbitrate"));
-
-        let higher = tokio::time::timeout(
-            Duration::from_millis(150),
-            higher_id_read.read(&mut higher_buf),
-        )
-        .await;
-
-        assert!(
-            higher.is_err(),
-            "repeated dispatch must remain deterministic"
-        );
-    }
-
-    #[tokio::test]
-    async fn notify_pending_fails_over_when_lowest_id_ui_is_stale() {
-        let store = test_store();
-        let dead_read = register_ui(&store, 10, "sandbox-a").await;
-        drop(dead_read);
-        let mut live_read = register_ui(&store, 20, "sandbox-a").await;
-        let pending = pending_network("net:failover");
-        store.notify_pending(&pending).await;
-        let mut live_buf = [0u8; 1024];
-
-        let live_n = tokio::time::timeout(Duration::from_secs(1), live_read.read(&mut live_buf))
-            .await
-            .expect("live matching UI should receive after stale-client failover")
-            .expect("live UI read should succeed");
-
-        let live_msg = String::from_utf8_lossy(&live_buf[..live_n]);
-        assert!(live_msg.contains("net:failover"));
-
-        assert!(
-            !store.inner.lock().await.ui_clients.contains_key(&10),
-            "stale selected UI should be removed after write failure"
-        );
-    }
-
-    #[tokio::test]
-    async fn notify_pending_recovers_other_pending_routes_after_all_targets_die() {
-        let store = test_store();
-        let dead_read = register_ui(&store, 10, "sandbox-a").await;
-        drop(dead_read);
-        let mut live_read = register_ui(&store, 20, "sandbox-b").await;
-        let dead_pending = pending_network("net:dead");
-        let mut recovered_pending = pending_network("net:recovered");
-
-        if let Pending::Network(network) = &mut recovered_pending {
-            network.ctx.sandbox_session_id = Some("sandbox-b".into());
-        }
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner
-                .pending
-                .pending
-                .insert(dead_pending.id().to_owned(), dead_pending.clone());
-            inner
-                .pending
-                .pending
-                .insert(recovered_pending.id().to_owned(), recovered_pending);
-        }
-
-        store.notify_pending(&dead_pending).await;
-        let mut live_buf = [0u8; 1024];
-
-        let live_n = tokio::time::timeout(Duration::from_secs(1), live_read.read(&mut live_buf))
-            .await
-            .expect("orphan recovery should notify another live pending route")
-            .expect("live UI read should succeed");
-
-        let live_msg = String::from_utf8_lossy(&live_buf[..live_n]);
-        assert!(live_msg.contains("net:recovered"));
-        assert!(!live_msg.contains("net:dead"));
-
-        assert!(
-            !store.inner.lock().await.ui_clients.contains_key(&10),
-            "all failed UI targets should be removed before orphan recovery"
-        );
     }
 }

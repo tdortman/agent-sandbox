@@ -1,6 +1,7 @@
 // Standalone Qt dialog helper for agent-sandbox policy prompts.
 // The binary links only Qt Widgets; Nix supplies matching KDE theme plugins.
 #include <getopt.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <QApplication>
@@ -10,62 +11,36 @@
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
-#include <QGroupBox>
 #include <QHash>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QList>
 #include <QPalette>
 #include <QPushButton>
+#include <QScreen>
 #include <QScrollArea>
-#include <QStringList>
-#include <QTextDocument>
-#include <QTextEdit>
-#include <QTextOption>
+#include <QStyle>
 #include <QVBoxLayout>
-#include <string>
-#include <vector>
+
+#include "policy_view.h"
 
 static constexpr qint64 MAX_REVIEW_REQUEST_BYTES = 64 * 1024;
+// A policy list with more rules than this can be filtered.
+static constexpr int FILTER_FROM_RULES = 12;
 // A rule with more rows than this scrolls instead of growing the dialog.
 static constexpr int MAX_VISIBLE_RULE_ROWS = 12;
 
 static void usage(FILE* fp, const char* argv0) {
-    fprintf(
-        fp,
-        "Usage: %s --review | --title <title> --text <text> "
-        "--option <label> [--option <label> ...] | --input <default-text>\n",
-        argv0
-    );
+    fprintf(fp, "Usage: %s --review\n", argv0);
     std::exit(fp == stderr ? EXIT_FAILURE : EXIT_SUCCESS);
 }
-
-class FitText : public QTextEdit {
-   public:
-    explicit FitText(const QString& text, QWidget* parent = nullptr) : QTextEdit(text, parent) {
-        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    }
-
-    bool hasHeightForWidth() const override {
-        return true;
-    }
-    QSize minimumSizeHint() const override {
-        return QSize(QTextEdit::minimumSizeHint().width(), 0);
-    }
-    int heightForWidth(int w) const override {
-        const int inner = w - 2 * frameWidth();
-        if (inner <= 0) return -1;
-        auto* doc = const_cast<QTextDocument*>(document());
-        doc->setTextWidth(qreal(inner));
-        return qCeil(doc->size().height()) + 2 * frameWidth();
-    }
-};
 
 static QByteArray readBoundedLine() {
     QByteArray input;
@@ -78,19 +53,264 @@ static QByteArray readBoundedLine() {
     return {};
 }
 
-static int runReview() {
-    const QByteArray input = readBoundedLine();
+static bool readJsonObject(const QByteArray& raw, QJsonObject* out) {
+    if (raw.isEmpty()) return false;
     QJsonParseError error;
-    const QJsonDocument document = QJsonDocument::fromJson(input, &error);
-    if (input.isEmpty() || error.error != QJsonParseError::NoError || !document.isObject()) {
-        return EXIT_FAILURE;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject()) return false;
+    *out = doc.object();
+    return true;
+}
+
+static bool populateCombo(QComboBox* combo, const QJsonArray& items) {
+    for (const QJsonValue& raw : items) {
+        const QJsonObject item = raw.toObject();
+        if (!item.value("value").isString() || !item.value("label").isString()) return false;
+        combo->addItem(item.value("label").toString(), item.value("value").toString());
     }
-    const QJsonObject request = document.object();
+    return true;
+}
+
+static QLabel* makeLabel(const QString& text, QWidget* parent, const QString& accessibleName, bool selectable = true) {
+    auto* label = new QLabel(text, parent);
+    label->setTextFormat(Qt::PlainText);
+    label->setWordWrap(true);
+    if (selectable) label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    label->setAccessibleName(accessibleName);
+    label->setFocusPolicy(Qt::NoFocus);
+    return label;
+}
+
+static void setBold(QWidget* widget, int sizeDelta = 0) {
+    auto font = widget->font();
+    font.setBold(true);
+    if (sizeDelta != 0) font.setPointSize(font.pointSize() + sizeDelta);
+    widget->setFont(font);
+}
+
+static QFormLayout* makeForm(int topMargin = 0) {
+    auto* form = new QFormLayout();
+    form->setContentsMargins(0, topMargin, 0, 0);
+    form->setHorizontalSpacing(12);
+    form->setVerticalSpacing(4);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    return form;
+}
+
+static QString scopeSuffix(const QString& scopeValue) {
+    if (scopeValue == "once") return "once";
+    if (scopeValue == "global") return "everywhere";
+    if (scopeValue == "session") return "for this session";
+    if (scopeValue == "project_package") return "for this package";
+    if (scopeValue == "project") return "for this project";
+    return "for this package everywhere";
+}
+
+// Sends the answer and closes the dialog, or shows why it was not accepted.
+static void submitAnswer(
+    QDialog& dialog, QLabel* errorLabel, const QString& action, const QString& scope, const QJsonObject& values
+) {
+    const QByteArray output = QJsonDocument(QJsonObject{
+        {"action", action}, {"scope", scope}, {"values", values}
+    }).toJson(QJsonDocument::Compact);
+    if (std::fwrite(output.constData(), 1, size_t(output.size()), stdout) != size_t(output.size()) ||
+        std::fputc('\n', stdout) == EOF) {
+        dialog.done(QDialog::Rejected);
+        return;
+    }
+    std::fflush(stdout);
+    char line[4096];
+    QJsonObject object;
+    if (std::fgets(line, int(sizeof(line)), stdin) == nullptr ||
+        !readJsonObject(QByteArray(line).trimmed(), &object)) {
+        dialog.done(QDialog::Rejected);
+    } else if (object.value("valid").toBool()) {
+        dialog.done(QDialog::Accepted);
+    } else {
+        errorLabel->setText(object.value("error").toString("Invalid input."));
+        errorLabel->show();
+    }
+}
+
+static QLabel* makeErrorLabel(QWidget* parent) {
+    auto* label = new QLabel(parent);
+    label->setWordWrap(true);
+    label->setStyleSheet("QLabel { color: red; }");
+    label->hide();
+    return label;
+}
+
+static void setMuted(QWidget* widget) {
+    QPalette palette = widget->palette();
+    palette.setColor(QPalette::WindowText, mutedColor(palette));
+    widget->setPalette(palette);
+}
+
+static QString contextValue(const QJsonArray& context, const QString& label) {
+    for (const QJsonValue& row : context) {
+        if (row.toObject().value("label").toString() == label) return row.toObject().value("value").toString();
+    }
+    return {};
+}
+
+// Enter in a dialog presses its default button; here it only leaves the field.
+class FilterEdit : public QLineEdit {
+public:
+    using QLineEdit::QLineEdit;
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            focusNextChild();
+        } else {
+            QLineEdit::keyPressEvent(event);
+        }
+    }
+};
+
+// What the very broad rules reach, as one sentence.
+static QString broadSummary(const PolicyView& view) {
+    const int count = view.broadCount();
+    QString text = count == 1 ? "1 rule is very broad" : QString("%1 rules are very broad").arg(count);
+    if (!view.reaches().isEmpty()) text += ": " + view.reaches().join(", ");
+    return text + ".";
+}
+
+// A yes-or-no question about a policy file: no scope and no rule to edit.
+static int runPolicyReview(const QJsonObject& request, const QJsonObject& presentation) {
+    const QString scope = request.value("scopes").toArray().at(0).toObject().value("value").toString();
+    if (!presentation.value("listing").isObject() || scope != "once") return EXIT_FAILURE;
+
+    QDialog dialog;
+    dialog.setWindowTitle(request.value("summary").toString("agent-sandbox"));
+    dialog.setWindowFlag(Qt::WindowMaximizeButtonHint);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(20, 20, 20, 16);
+    layout->setSpacing(12);
+
+    const QJsonArray context = request.value("context").toArray();
+    const QString project = contextValue(context, "Project");
+    const QString package = contextValue(context, "Package");
+
+    auto* header = new QHBoxLayout();
+    header->setSpacing(16);
+    const QIcon shield = QIcon::fromTheme("security-medium", QIcon::fromTheme("dialog-question"));
+    if (!shield.isNull()) {
+        auto* icon = new QLabel(&dialog);
+        icon->setPixmap(shield.pixmap(48, 48));
+        icon->setAccessibleName("Approval");
+        header->addWidget(icon, 0, Qt::AlignTop);
+    }
+    auto* titles = new QVBoxLayout();
+    titles->setSpacing(3);
+    auto* heading = makeLabel(presentation.value("heading").toString(), &dialog, "Request heading", false);
+    setBold(heading, 4);
+    titles->addWidget(heading);
+    const QString name = project.section('/', -1, -1, QString::SectionSkipEmpty);
+    auto* asks = makeLabel(
+        QString("%1 is running in %2. Its policy file allows the actions below without asking you.")
+            .arg(package.isEmpty() ? "A sandbox" : package, name.isEmpty() ? "a project" : name),
+        &dialog, "Question", false
+    );
+    titles->addWidget(asks);
+    auto* path = makeLabel(presentation.value("subject").toString(), &dialog, "Policy file");
+    QFont pathFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    pathFont.setPointSizeF(QApplication::font().pointSizeF() * 0.9);
+    path->setFont(pathFont);
+    setMuted(path);
+    titles->addWidget(path);
+    header->addLayout(titles, 1);
+    layout->addLayout(header);
+
+    // Created first, so that Tab reaches it before the list.
+    auto* filter = new FilterEdit(&dialog);
+    auto* view = new PolicyView(&dialog);
+    if (!view->setListing(presentation.value("listing").toObject())) return EXIT_FAILURE;
+
+    if (view->broadCount() > 0) {
+        auto* warning = makeLabel(broadSummary(*view), &dialog, "Warning", false);
+        const QColor caution = cautionColor(dialog.palette());
+        warning->setStyleSheet(QString(
+            "QLabel { padding: 8px 12px; border-radius: 5px; color: %1; background-color: rgba(%2, %3, %4, 0.14); }"
+        ).arg(caution.name()).arg(caution.red()).arg(caution.green()).arg(caution.blue()));
+        layout->addWidget(warning);
+    }
+    if (view->ruleCount() > FILTER_FROM_RULES) {
+        filter->setPlaceholderText(QString("Filter %1 rules").arg(view->ruleCount()));
+        filter->setAccessibleName("Filter rules");
+        filter->setClearButtonEnabled(true);
+        const QIcon search = QIcon::fromTheme("edit-find");
+        if (!search.isNull()) filter->addAction(search, QLineEdit::LeadingPosition);
+        QObject::connect(filter, &QLineEdit::textChanged, view, &PolicyView::setFilter);
+        layout->addWidget(filter);
+    } else {
+        filter->hide();
+    }
+    layout->addWidget(view, 1);
+
+    for (const QJsonValue& row : presentation.value("details").toArray()) {
+        auto* note = makeLabel(row.toObject().value("value").toString(), &dialog, row.toObject().value("label").toString(), false);
+        setMuted(note);
+        layout->addWidget(note);
+    }
+    auto* errorLabel = makeErrorLabel(&dialog);
+    layout->addWidget(errorLabel);
+
+    auto* buttons = new QHBoxLayout();
+    buttons->setSpacing(8);
+    auto* refuse = new QPushButton(QIcon::fromTheme("dialog-cancel"), "Not for this session", &dialog);
+    auto* allow = new QPushButton(QIcon::fromTheme("dialog-ok-apply"), "Allow policy", &dialog);
+    refuse->setToolTip("The sandbox asks for each action as usual. The next session asks about this file again.");
+    allow->setToolTip("Use this file now and in later sessions.");
+    refuse->setDefault(true);
+    const int buttonWidth = std::max(refuse->sizeHint().width(), allow->sizeHint().width()) + 16;
+    refuse->setMinimumWidth(buttonWidth);
+    allow->setMinimumWidth(buttonWidth);
+    buttons->addStretch(1);
+    buttons->addWidget(refuse);
+    buttons->addWidget(allow);
+    layout->addLayout(buttons);
+
+    QObject::connect(refuse, &QPushButton::clicked, &dialog, [&]() { submitAnswer(dialog, errorLabel, "deny", scope, {}); });
+    QObject::connect(allow, &QPushButton::clicked, &dialog, [&]() { submitAnswer(dialog, errorLabel, "allow", scope, {}); });
+
+    // As tall as the open groups need, within most of the screen. Row heights
+    // depend on the width, so the dialog is laid out once before it appears.
+    const QRect screen = dialog.screen()->availableGeometry();
+    const int width = std::min(680, screen.width());
+    dialog.setMinimumWidth(480);
+    view->setMinimumHeight(90);
+    dialog.resize(width, 600);
+    dialog.setAttribute(Qt::WA_DontShowOnScreen);
+    dialog.show();
+    const int height = dialog.height() - view->height() + view->contentHeight();
+    dialog.hide();
+    dialog.setAttribute(Qt::WA_DontShowOnScreen, false);
+    dialog.resize(width, std::min(height, screen.height() * 4 / 5));
+    refuse->setFocus();
+    return dialog.exec() == QDialog::Accepted ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int runReview() {
+    QJsonObject request;
+    if (!readJsonObject(readBoundedLine(), &request)) return EXIT_FAILURE;
+    const QJsonValue rawPresentation = request.value("presentation");
     if (request.value("version").toInt() != 1 || !request.value("summary").isString() ||
         !request.value("context").isArray() || !request.value("scopes").isArray() ||
-        !request.value("fields").isArray()) {
+        !request.value("fields").isArray() || !rawPresentation.isObject()) {
         return EXIT_FAILURE;
     }
+    const QJsonObject presentation = rawPresentation.toObject();
+    const QJsonValue rawDetails = presentation.value("details");
+    const QJsonValue rawWarning = presentation.value("warning");
+    if (!presentation.value("heading").isString() || !presentation.value("subject").isString() ||
+        (!rawDetails.isUndefined() && !rawDetails.isArray()) ||
+        (!rawWarning.isUndefined() && !rawWarning.isString())) {
+        return EXIT_FAILURE;
+    }
+    const QJsonArray presentationDetails = rawDetails.toArray();
+    const QString presentationWarning = rawWarning.toString();
+    if (presentation.contains("listing")) return runPolicyReview(request, presentation);
 
     QDialog dialog;
     const QString summary = request.value("summary").toString();
@@ -98,219 +318,98 @@ static int runReview() {
     dialog.setMinimumWidth(520);
     auto* layout = new QVBoxLayout(&dialog);
 
-    const QJsonValue rawPresentation = request.value("presentation");
-    if (!rawPresentation.isUndefined() &&
-        (!rawPresentation.isObject() || !rawPresentation.toObject().value("heading").isString() ||
-         !rawPresentation.toObject().value("subject").isString())) {
-        return EXIT_FAILURE;
-    }
-    const bool structured = !rawPresentation.isUndefined();
-    const QJsonObject presentation = rawPresentation.toObject();
-    QJsonArray presentationDetails;
-    QString presentationWarning;
-    if (structured) {
-        const QJsonValue rawDetails = presentation.value("details");
-        if (!rawDetails.isUndefined()) {
-            if (!rawDetails.isArray()) return EXIT_FAILURE;
-            presentationDetails = rawDetails.toArray();
-        }
-        const QJsonValue rawWarning = presentation.value("warning");
-        if (!rawWarning.isUndefined()) {
-            if (!rawWarning.isString()) return EXIT_FAILURE;
-            presentationWarning = rawWarning.toString();
-        }
+    auto* heading = makeLabel(presentation.value("heading").toString(), &dialog, "Request heading", false);
+    setBold(heading, 2);
+    layout->addWidget(heading);
 
-        auto* heading = new QLabel(presentation.value("heading").toString(), &dialog);
-        heading->setTextFormat(Qt::PlainText);
-        heading->setWordWrap(true);
-        auto headingFont = heading->font();
-        headingFont.setBold(true);
-        headingFont.setPointSize(headingFont.pointSize() + 2);
-        heading->setFont(headingFont);
-        heading->setAccessibleName("Request heading");
-        heading->setFocusPolicy(Qt::NoFocus);
-        layout->addWidget(heading);
+    auto* subject = makeLabel(presentation.value("subject").toString(), &dialog, "Requested target");
+    subject->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    subject->setContentsMargins(0, 2, 0, 2);
+    layout->addWidget(subject);
 
-        auto* subject = new QLabel(presentation.value("subject").toString(), &dialog);
-        subject->setTextFormat(Qt::PlainText);
-        subject->setWordWrap(true);
-        subject->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        subject->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-        subject->setContentsMargins(0, 2, 0, 2);
-        subject->setAccessibleName("Requested target");
-        subject->setFocusPolicy(Qt::NoFocus);
-        layout->addWidget(subject);
-
-        if (!presentationWarning.isEmpty()) {
-            auto* warning = new QLabel(presentationWarning, &dialog);
-            warning->setTextFormat(Qt::PlainText);
-            warning->setWordWrap(true);
-            warning->setTextInteractionFlags(Qt::TextSelectableByMouse);
-            warning->setStyleSheet(
-                "QLabel { "
-                "padding: 6px 10px; "
-                "border-left: 3px solid #d97706; "
-                "background-color: rgba(217, 119, 6, 0.14); "
-                "border-radius: 3px; "
-                "}"
-            );
-            warning->setAccessibleName("Warning");
-            warning->setFocusPolicy(Qt::NoFocus);
-            layout->addWidget(warning);
-        }
-    } else {
-        auto* summary = new QLabel(request.value("summary").toString(), &dialog);
-        summary->setTextFormat(Qt::PlainText);
-        summary->setWordWrap(true);
-        summary->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        summary->setAccessibleName("Request summary");
-        summary->setFocusPolicy(Qt::NoFocus);
-        layout->addWidget(summary);
+    if (!presentationWarning.isEmpty()) {
+        auto* warning = makeLabel(presentationWarning, &dialog, "Warning");
+        warning->setStyleSheet(
+            "QLabel { padding: 6px 10px; border-left: 3px solid #d97706; "
+            "background-color: rgba(217, 119, 6, 0.14); border-radius: 3px; }"
+        );
+        layout->addWidget(warning);
     }
 
     const QJsonArray context = request.value("context").toArray();
     if (!presentationDetails.isEmpty() || !context.isEmpty()) {
-        if (structured) {
-            auto* contextLayout = new QFormLayout();
-            contextLayout->setContentsMargins(0, 4, 0, 0);
-            contextLayout->setHorizontalSpacing(12);
-            contextLayout->setVerticalSpacing(4);
-            contextLayout->setLabelAlignment(Qt::AlignLeft | Qt::AlignTop);
-            contextLayout->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
-            contextLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        auto* contextLayout = makeForm(4);
+        contextLayout->setLabelAlignment(Qt::AlignLeft | Qt::AlignTop);
+        contextLayout->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+        QPalette mutedPalette = dialog.palette();
+        QColor mutedColor = mutedPalette.color(QPalette::WindowText);
+        mutedColor.setAlphaF(0.65);
+        mutedPalette.setColor(QPalette::WindowText, mutedColor);
 
-            QPalette mutedLabelPalette = dialog.palette();
-            QColor mutedColor = mutedLabelPalette.color(QPalette::WindowText);
-            mutedColor.setAlphaF(0.65);
-            mutedLabelPalette.setColor(QPalette::WindowText, mutedColor);
-
-            const auto appendRows = [&](const QJsonArray& rows) {
-                for (const QJsonValue& raw : rows) {
-                    const QJsonObject item = raw.toObject();
-                    if (!item.value("label").isString() || !item.value("value").isString()) {
-                        return false;
-                    }
-                    const QString label = item.value("label").toString();
-                    const QString displayValue = item.value("value").toString();
-                    auto* contextLabel = new QLabel(label, &dialog);
-                    contextLabel->setTextFormat(Qt::PlainText);
-                    contextLabel->setWordWrap(true);
-                    contextLabel->setPalette(mutedLabelPalette);
-                    contextLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                    contextLabel->setAccessibleName(label);
-                    contextLabel->setFocusPolicy(Qt::NoFocus);
-                    auto* contextValue = new QLabel(displayValue, &dialog);
-                    contextValue->setTextFormat(Qt::PlainText);
-                    contextValue->setWordWrap(true);
-                    contextValue->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                    contextValue->setToolTip(displayValue);
-                    contextValue->setAccessibleName(label);
-                    contextValue->setAccessibleDescription(displayValue);
-                    contextValue->setFocusPolicy(Qt::NoFocus);
-                    contextLayout->addRow(contextLabel, contextValue);
-                }
-                return true;
-            };
-
-            if (!appendRows(presentationDetails)) return EXIT_FAILURE;
-            if (!presentationDetails.isEmpty() && !context.isEmpty()) {
-                auto* divider = new QFrame(&dialog);
-                divider->setFrameShape(QFrame::HLine);
-                divider->setFrameShadow(QFrame::Sunken);
-                contextLayout->addRow(divider);
-            }
-            if (!appendRows(context)) return EXIT_FAILURE;
-            layout->addLayout(contextLayout);
-        } else {
-            auto* contextLayout = new QVBoxLayout();
-            contextLayout->setSpacing(2);
-            for (const QJsonValue& raw : context) {
+        const auto appendRows = [&](const QJsonArray& rows) {
+            for (const QJsonValue& raw : rows) {
                 const QJsonObject item = raw.toObject();
-                if (!item.value("label").isString() || !item.value("value").isString()) {
-                    return EXIT_FAILURE;
-                }
+                if (!item.value("label").isString() || !item.value("value").isString()) return false;
                 const QString label = item.value("label").toString();
-                const QString displayValue = item.value("value").toString();
-                auto* contextLabel = new QLabel(label + ": " + displayValue, &dialog);
-                contextLabel->setTextFormat(Qt::PlainText);
-                contextLabel->setWordWrap(true);
-                contextLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-                contextLabel->setToolTip(displayValue);
-                contextLabel->setAccessibleName(label);
-                contextLabel->setAccessibleDescription(displayValue);
-                contextLabel->setFocusPolicy(Qt::NoFocus);
-                contextLayout->addWidget(contextLabel);
+                const QString value = item.value("value").toString();
+                auto* keyLabel = makeLabel(label, &dialog, label);
+                keyLabel->setPalette(mutedPalette);
+                auto* valLabel = makeLabel(value, &dialog, label);
+                valLabel->setToolTip(value);
+                valLabel->setAccessibleDescription(value);
+                contextLayout->addRow(keyLabel, valLabel);
             }
-            layout->addLayout(contextLayout);
+            return true;
+        };
+        if (!appendRows(presentationDetails)) return EXIT_FAILURE;
+        if (!presentationDetails.isEmpty() && !context.isEmpty()) {
+            auto* divider = new QFrame(&dialog);
+            divider->setFrameShape(QFrame::HLine);
+            divider->setFrameShadow(QFrame::Sunken);
+            contextLayout->addRow(divider);
         }
+        if (!appendRows(context)) return EXIT_FAILURE;
+        layout->addLayout(contextLayout);
     }
 
     auto* scope = new QComboBox(&dialog);
-    const QJsonArray scopes = request.value("scopes").toArray();
-    for (const QJsonValue& raw : scopes) {
-        const QJsonObject item = raw.toObject();
-        if (!item.value("value").isString() || !item.value("label").isString()) {
-            return EXIT_FAILURE;
-        }
-        scope->addItem(item.value("label").toString(), item.value("value").toString());
+    if (!populateCombo(scope, request.value("scopes").toArray()) ||
+        scope->count() == 0 || scope->itemData(0).toString() != "once") {
+        return EXIT_FAILURE;
     }
-    if (scope->count() == 0 || scope->itemData(0).toString() != "once") return EXIT_FAILURE;
     auto* scopeLayout = new QFormLayout();
     scopeLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     scopeLayout->addRow("Scope:", scope);
     layout->addLayout(scopeLayout);
 
-    QWidget* targets = nullptr;
-    QFormLayout* targetLayout = nullptr;
-    if (structured) {
-        targets = new QWidget(&dialog);
-        auto* targetSection = new QVBoxLayout(targets);
-        targetSection->setContentsMargins(0, 6, 0, 0);
-        targetSection->setSpacing(4);
-        auto* targetHeading = new QLabel("Future request rule", targets);
-        targetHeading->setTextFormat(Qt::PlainText);
-        targetHeading->setAccessibleName("Future request rule");
-        targetHeading->setFocusPolicy(Qt::NoFocus);
-        auto targetHeadingFont = targetHeading->font();
-        targetHeadingFont.setBold(true);
-        targetHeading->setFont(targetHeadingFont);
-        targetSection->addWidget(targetHeading);
-        targetLayout = new QFormLayout();
-        targetLayout->setContentsMargins(0, 0, 0, 0);
-        targetLayout->setHorizontalSpacing(12);
-        targetLayout->setVerticalSpacing(4);
-        targetLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-        targetSection->addLayout(targetLayout);
-    } else {
-        auto* group = new QGroupBox("Rule for future requests", &dialog);
-        targets = group;
-        targetLayout = new QFormLayout(group);
-        targetLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    }
+    auto* targets = new QWidget(&dialog);
+    auto* targetSection = new QVBoxLayout(targets);
+    targetSection->setContentsMargins(0, 6, 0, 0);
+    targetSection->setSpacing(4);
+    auto* targetHeading = makeLabel("Future request rule", targets, "Future request rule", false);
+    setBold(targetHeading);
+    targetSection->addWidget(targetHeading);
+    auto* targetLayout = makeForm();
+    targetSection->addLayout(targetLayout);
+
     QHash<QString, QWidget*> controls;
     QList<QWidget*> fieldOrder;
-    const QJsonArray fields = request.value("fields").toArray();
-    for (const QJsonValue& raw : fields) {
+    for (const QJsonValue& raw : request.value("fields").toArray()) {
         const QJsonObject field = raw.toObject();
         const QString id = field.value("id").toString();
         const QString label = field.value("label").toString();
         const QString kind = field.value("kind").toString();
-        if (id.isEmpty() || label.isEmpty() || controls.contains(id)) return EXIT_FAILURE;
+        if (id.isEmpty() || label.isEmpty() || controls.contains(id) || !field.value("value").isString()) {
+            return EXIT_FAILURE;
+        }
+        const QString value = field.value("value").toString();
         QWidget* control = nullptr;
-        if (kind == "text" && field.value("value").isString()) {
-            control = new QLineEdit(field.value("value").toString(), targets);
-        } else if (
-            kind == "choice" && field.value("value").isString() && field.value("options").isArray()
-        ) {
+        if (kind == "text") {
+            control = new QLineEdit(value, targets);
+        } else if (kind == "choice" && field.value("options").isArray()) {
             auto* combo = new QComboBox(targets);
-            for (const QJsonValue& rawOption : field.value("options").toArray()) {
-                const QJsonObject option = rawOption.toObject();
-                if (!option.value("value").isString() || !option.value("label").isString()) {
-                    return EXIT_FAILURE;
-                }
-                combo->addItem(option.value("label").toString(), option.value("value").toString());
-            }
-            const int selected = combo->findData(field.value("value").toString());
+            if (!populateCombo(combo, field.value("options").toArray())) return EXIT_FAILURE;
+            const int selected = combo->findData(value);
             if (combo->count() == 0 || selected < 0) return EXIT_FAILURE;
             combo->setCurrentIndex(selected);
             control = combo;
@@ -322,6 +421,7 @@ static int runReview() {
         fieldOrder.append(control);
         targetLayout->addRow(label + ":", control);
     }
+
     auto* targetScroll = new QScrollArea(&dialog);
     targetScroll->setFrameShape(QFrame::NoFrame);
     targetScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -332,14 +432,11 @@ static int runReview() {
     const int ruleHeight = targets->sizeHint().height();
     const int ruleRows = targetLayout->rowCount();
     targetScroll->setMinimumHeight(
-        ruleRows > MAX_VISIBLE_RULE_ROWS ? ruleHeight * MAX_VISIBLE_RULE_ROWS / ruleRows
-                                         : ruleHeight
+        ruleRows > MAX_VISIBLE_RULE_ROWS ? ruleHeight * MAX_VISIBLE_RULE_ROWS / ruleRows : ruleHeight
     );
     layout->addWidget(targetScroll);
-    auto* errorLabel = new QLabel(&dialog);
-    errorLabel->setWordWrap(true);
-    errorLabel->setStyleSheet("QLabel { color: red; }");
-    errorLabel->hide();
+
+    auto* errorLabel = makeErrorLabel(&dialog);
     layout->addWidget(errorLabel);
 
     auto* buttons = new QHBoxLayout();
@@ -351,13 +448,11 @@ static int runReview() {
     // Keep both buttons at one stable width across scope changes, sized to
     // the widest scope label plus comfortable padding, so the text never
     // sits flush against the button edges.
-    int buttonMinWidth = deny->fontMetrics().horizontalAdvance("Deny for this package everywhere");
-    const int allowWidth =
-        deny->fontMetrics().horizontalAdvance("Allow for this package everywhere");
-    if (allowWidth > buttonMinWidth) {
-        buttonMinWidth = allowWidth;
-    }
-    buttonMinWidth += 64;
+    const auto fm = deny->fontMetrics();
+    const int buttonMinWidth = std::max(
+        fm.horizontalAdvance("Deny for this package everywhere"),
+        fm.horizontalAdvance("Allow for this package everywhere")
+    ) + 64;
     deny->setMinimumWidth(buttonMinWidth);
     allow->setMinimumWidth(buttonMinWidth);
     buttons->addStretch(1);
@@ -373,8 +468,7 @@ static int runReview() {
     QWidget::setTabOrder(lastTab, deny);
     QWidget::setTabOrder(deny, allow);
 
-    QString action = "deny";
-    const auto buildResult = [&]() {
+    const auto submit = [&](const QString& action) {
         QJsonObject values;
         for (auto it = controls.constBegin(); it != controls.constEnd(); ++it) {
             if (auto* edit = qobject_cast<QLineEdit*>(it.value())) {
@@ -383,216 +477,42 @@ static int runReview() {
                 values.insert(it.key(), combo->currentData().toString());
             }
         }
-        const QJsonObject result{
-            {"action", action}, {"scope", scope->currentData().toString()}, {"values", values}
-        };
-        return QJsonDocument(result).toJson(QJsonDocument::Compact);
+        submitAnswer(dialog, errorLabel, action, scope->currentData().toString(), values);
     };
-    const auto writeResult = [&]() {
-        const QByteArray output = buildResult();
-        if (std::fwrite(output.constData(), 1, size_t(output.size()), stdout) !=
-                size_t(output.size()) ||
-            std::fputc('\n', stdout) == EOF) {
-            return false;
-        }
-        std::fflush(stdout);
-        return true;
-    };
-    const auto readValidation = [&]() {
-        char line[4096];
-        if (std::fgets(line, int(sizeof(line)), stdin) == nullptr) return -1;
-        QJsonParseError parseError;
-        const auto response = QJsonDocument::fromJson(QByteArray(line).trimmed(), &parseError);
-        if (parseError.error != QJsonParseError::NoError || !response.isObject()) return -1;
-        const QJsonObject object = response.object();
-        if (object.value("valid").toBool()) return 1;
-        errorLabel->setText(object.value("error").toString("Invalid input."));
-        errorLabel->show();
-        return 0;
-    };
-    const auto submit = [&]() {
-        if (!writeResult()) {
-            dialog.done(QDialog::Rejected);
-            return;
-        }
-        const int validation = readValidation();
-        if (validation > 0) {
-            dialog.done(QDialog::Accepted);
-        } else if (validation < 0) {
-            dialog.done(QDialog::Rejected);
-        }
-    };
-
-    QObject::connect(deny, &QPushButton::clicked, &dialog, [&]() {
-        action = "deny";
-        submit();
-    });
-    QObject::connect(allow, &QPushButton::clicked, &dialog, [&]() {
-        action = "allow";
-        submit();
-    });
+    QObject::connect(deny, &QPushButton::clicked, &dialog, [&]() { submit("deny"); });
+    QObject::connect(allow, &QPushButton::clicked, &dialog, [&]() { submit("allow"); });
     const auto updateScope = [&]() {
         const QString scopeValue = scope->currentData().toString();
-        const bool once = scopeValue == "once";
-        targets->setEnabled(!once);
-        if (once) {
-            deny->setText("Deny once");
-            allow->setText("Allow once");
-        } else if (scopeValue == "global") {
-            deny->setText("Deny everywhere");
-            allow->setText("Allow everywhere");
-        } else if (scopeValue == "session") {
-            deny->setText("Deny for this session");
-            allow->setText("Allow for this session");
-        } else if (scopeValue == "project_package") {
-            deny->setText("Deny for this package");
-            allow->setText("Allow for this package");
-        } else if (scopeValue == "project") {
-            deny->setText("Deny for this project");
-            allow->setText("Allow for this project");
-        } else {
-            deny->setText("Deny for this package everywhere");
-            allow->setText("Allow for this package everywhere");
-        }
+        const QString suffix = scopeSuffix(scopeValue);
+        targets->setEnabled(scopeValue != "once");
+        deny->setText("Deny " + suffix);
+        allow->setText("Allow " + suffix);
     };
     QObject::connect(scope, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, [&](int) {
         updateScope();
     });
     updateScope();
-
     return dialog.exec() == QDialog::Accepted ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static int runLegacy(
-    const std::string& title,
-    const std::string& text,
-    const std::vector<std::string>& options,
-    const std::string& inputDefault
-) {
-    QDialog dialog;
-    dialog.setWindowTitle(QString::fromStdString(title));
-    dialog.setMinimumWidth(400);
-    auto* mainLayout = new QVBoxLayout(&dialog);
-    auto* prompt = new FitText(QString::fromStdString(text), &dialog);
-    prompt->setReadOnly(true);
-    prompt->setFrameShape(QFrame::NoFrame);
-    prompt->setFocusPolicy(Qt::NoFocus);
-    QPalette promptPalette = prompt->palette();
-    promptPalette.setColor(QPalette::Base, dialog.palette().color(QPalette::Window));
-    prompt->setPalette(promptPalette);
-    prompt->setFont(dialog.font());
-    prompt->setLineWrapMode(QTextEdit::WidgetWidth);
-    prompt->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-    mainLayout->addWidget(prompt);
-
-    QLineEdit* edit = nullptr;
-    auto* btnLayout = new QVBoxLayout();
-    mainLayout->addLayout(btnLayout);
-    std::string selected;
-    if (!options.empty()) {
-        for (const auto& opt : options) {
-            auto* btn = new QPushButton(QString::fromStdString(opt), &dialog);
-            btn->setStyleSheet("text-align: left; padding: 6px 12px;");
-            btn->setMinimumHeight(btn->fontMetrics().height() + 12 + 8);
-            btnLayout->addWidget(btn);
-            QObject::connect(btn, &QPushButton::clicked, [&dialog, &selected, opt]() {
-                selected = opt;
-                dialog.accept();
-            });
-        }
-    } else {
-        edit = new QLineEdit(QString::fromStdString(inputDefault), &dialog);
-        edit->selectAll();
-        edit->setFocus();
-        auto* btnRow = new QHBoxLayout();
-        btnRow->addStretch(1);
-        auto* okBtn = new QPushButton("OK", &dialog);
-        okBtn->setDefault(true);
-        auto* cancelBtn = new QPushButton("Cancel", &dialog);
-        btnRow->addWidget(okBtn);
-        btnRow->addWidget(cancelBtn);
-        QObject::connect(okBtn, &QPushButton::clicked, &dialog, &QDialog::accept);
-        QObject::connect(edit, &QLineEdit::returnPressed, &dialog, &QDialog::accept);
-        QObject::connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
-        mainLayout->addWidget(edit);
-        mainLayout->addLayout(btnRow);
-    }
-
-    const int dlgW = qMax(dialog.sizeHint().width(), dialog.minimumWidth());
-    const int contentW =
-        dlgW - mainLayout->contentsMargins().left() - mainLayout->contentsMargins().right();
-    QTextDocument measureDoc(QString::fromStdString(text));
-    measureDoc.setDefaultFont(prompt->font());
-    QTextOption to = measureDoc.defaultTextOption();
-    to.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-    measureDoc.setDefaultTextOption(to);
-    measureDoc.setTextWidth(qreal(contentW));
-    prompt->setMinimumHeight(qCeil(measureDoc.size().height()));
-    if (btnLayout->itemAt(0) != nullptr) {
-        if (auto* firstBtn = btnLayout->itemAt(0)->widget()) firstBtn->setFocus();
-    }
-    if (dialog.exec() != QDialog::Accepted) return EXIT_FAILURE;
-    std::string result;
-    if (!options.empty())
-        result = selected;
-    else if (edit != nullptr)
-        result = edit->text().toStdString();
-    if (result.empty()) return EXIT_FAILURE;
-    std::printf("%s\n", result.c_str());
-    std::fflush(stdout);
-    return EXIT_SUCCESS;
-}
-
 int main(int argc, char* argv[]) {
-    std::string title;
-    std::string text;
-    std::vector<std::string> options;
-    std::string inputDefault;
     bool review = false;
-    enum { OPT_TITLE = 256, OPT_TEXT, OPT_OPTION, OPT_INPUT, OPT_REVIEW };
+    enum { OPT_REVIEW = 256 };
     static struct option long_opts[] = {
-        {"title", required_argument, nullptr, OPT_TITLE},
-        {"text", required_argument, nullptr, OPT_TEXT},
-        {"option", required_argument, nullptr, OPT_OPTION},
-        {"input", required_argument, nullptr, OPT_INPUT},
         {"review", no_argument, nullptr, OPT_REVIEW},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0},
     };
-    int ch;
-    while ((ch = getopt_long(argc, argv, "h", long_opts, nullptr)) != -1) {
-        switch (ch) {
-            case OPT_TITLE:
-                title = optarg;
-                break;
-            case OPT_TEXT:
-                text = optarg;
-                break;
-            case OPT_OPTION:
-                options.emplace_back(optarg);
-                break;
-            case OPT_INPUT:
-                inputDefault = optarg;
-                break;
-            case OPT_REVIEW:
-                review = true;
-                break;
-            case 'h':
-                usage(stdout, argv[0]);
-                break;
-            default:
-                usage(stderr, argv[0]);
+    for (int ch; (ch = getopt_long(argc, argv, "h", long_opts, nullptr)) != -1;) {
+        if (ch == OPT_REVIEW) {
+            review = true;
+        } else {
+            usage(ch == 'h' ? stdout : stderr, argv[0]);
         }
     }
-    const bool haveOptions = !options.empty();
-    const bool haveInput = !inputDefault.empty();
-    if (review) {
-        if (!title.empty() || !text.empty() || haveOptions || haveInput) usage(stderr, argv[0]);
-    } else if (title.empty() || text.empty() || (haveOptions == haveInput)) {
-        usage(stderr, argv[0]);
-    }
+    if (!review || optind < argc) usage(stderr, argv[0]);
 
     QApplication app(argc, argv);
     QApplication::setApplicationName("agent-sandbox");
-    return review ? runReview() : runLegacy(title, text, options, inputDefault);
+    return runReview();
 }

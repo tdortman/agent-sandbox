@@ -1,6 +1,8 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
+    sync::Arc,
 };
 
 use agent_sandbox_core::{
@@ -12,7 +14,7 @@ use agent_sandbox_core::{
 };
 
 use super::{
-    decision_context::ContextKey,
+    ContextKey,
     types::{DenyCacheEntry, DenyFingerprint, DenyInodeCache, PolicyDecisionState, PolicyStore},
 };
 
@@ -24,29 +26,6 @@ const MAX_DENY_INODE_ENTRIES: usize = 100_000;
 /// Deny inode caches kept, most recently used first, so contexts whose deny
 /// rules differ can alternate without rebuilding each other's cache.
 const DENY_INODE_CACHES: usize = 4;
-
-/// Static allow key of a sandbox session.
-pub(super) fn sandbox_session_static_allow_key(session_id: &str) -> String {
-    format!("sandbox:{session_id}")
-}
-
-fn sandbox_filesystem_static_allow_key(ctx: &ResolvedRequestContext) -> String {
-    if let Some(id) = &ctx.sandbox_session_id {
-        return sandbox_session_static_allow_key(id);
-    }
-
-    let cwd = ctx
-        .paths
-        .cwd()
-        .map_or_default(|p| p.to_string_lossy().into_owned());
-
-    let project_root = ctx
-        .paths
-        .project_root()
-        .map_or_default(|p| p.to_string_lossy().into_owned());
-
-    format!("ctx:{cwd}:{project_root}")
-}
 
 /// Host-managed runtime paths under `/run/agent-sandbox` are infrastructure,
 /// not agent actions. Fanotify must allow them without loading merged policy.
@@ -65,20 +44,22 @@ impl PolicyStore {
         ctx: &ResolvedRequestContext,
         consume: bool,
     ) -> bool {
-        let key = ContextKey::new(ctx, NetworkRuleKey::new(host, port));
         let mut inner = self.inner.lock().await;
-
-        if consume {
-            let spent = inner.session.once_allow.remove(&key);
-
-            if spent {
-                self.decision_generation.bump();
-            }
-
-            spent
-        } else {
-            inner.session.once_allow.contains(&key)
+        // Almost every check finds no once approval waiting: build no key then.
+        if inner.session.once_allow.is_empty() {
+            return false;
         }
+        let key = ContextKey::new(ctx, NetworkRuleKey::new(host, port));
+
+        if !inner.session.once_allow.contains(&key) {
+            return false;
+        }
+        if consume {
+            inner.session.once_allow.retain(|held| *held != key);
+            self.decision_generation.bump();
+        }
+        drop(inner);
+        true
     }
 
     pub(crate) fn policy_denied(
@@ -87,8 +68,18 @@ impl PolicyStore {
         port: u16,
         ctx: &ResolvedRequestContext,
     ) -> bool {
-        let host = normalize_host(host);
-        let merged = self.merged_for(ctx);
+        self.policy_denied_normalized(&normalize_host(host), port, ctx)
+    }
+
+    /// [`Self::policy_denied`] for a `host` that [`normalize_host`] already
+    /// returned.
+    pub(crate) fn policy_denied_normalized(
+        &self,
+        host: &str,
+        port: u16,
+        ctx: &ResolvedRequestContext,
+    ) -> bool {
+        let merged = self.merged_for_worker(ctx);
 
         merged.custody_failed
             || merged
@@ -96,7 +87,7 @@ impl PolicyStore {
                 .direct
                 .deny
                 .iter()
-                .any(|rule| host_pattern_matches(&rule.host, &host) && rule.port == port)
+                .any(|rule| host_pattern_matches(&rule.host, host) && rule.port == port)
     }
 
     /// Compute the policy/session allow-or-deny verdict for a network
@@ -119,21 +110,24 @@ impl PolicyStore {
 /// Includes the resolved sandbox context root and, when the requested path lies
 /// inside a Git work tree, that repository's root so `./.git` still matches
 /// `.git/objects` after `cd` into another repo or a stale launcher root.
-pub(super) fn project_roots_for_allow(ctx_root: Option<&Path>, path: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+pub(super) fn project_roots_for_allow<'a>(
+    ctx_root: Option<&'a Path>,
+    path: &Path,
+) -> Vec<Cow<'a, Path>> {
+    let mut roots: Vec<Cow<'a, Path>> = Vec::new();
 
-    let mut push = |root: PathBuf| {
-        if !root.as_os_str().is_empty() && !roots.iter().any(|r| r == &root) {
+    let mut push = |root: Cow<'a, Path>| {
+        if !root.as_os_str().is_empty() && !roots.contains(&root) {
             roots.push(root);
         }
     };
 
     if let Some(pr) = ctx_root {
-        push(pr.to_path_buf());
+        push(Cow::Borrowed(pr));
     }
 
     if let Some(git_root) = discover_git_project_root(path) {
-        push(git_root);
+        push(Cow::Owned(git_root));
     }
 
     roots
@@ -155,9 +149,22 @@ pub(super) fn filesystem_rules_match_allow(
         roots.iter().any(|root| {
             rules
                 .iter()
-                .any(|rule| rule.matches(path, access, Some(root)))
+                .any(|rule| rule.matches(path, access, Some(&**root)))
         })
     })
+}
+
+/// The filesystem rules in force while SSH credential custody cannot be
+/// established: nothing is allowed.
+pub(super) fn custody_unavailable() -> FilesystemSection {
+    FilesystemSection {
+        allow: Vec::new(),
+        deny: vec![FilesystemRule::new(
+            "/",
+            FileAccess::All,
+            "SSH custody unavailable",
+        )],
+    }
 }
 
 impl PolicyStore {
@@ -166,18 +173,26 @@ impl PolicyStore {
     /// file without a per-open check.
     pub(crate) async fn filesystem_snapshot(&self, ctx: &ResolvedRequestContext) -> RpcReply {
         let merged = self.merged_for_worker(ctx);
+        if merged.custody_failed {
+            // Short-circuit before building the deny inode cache so custody
+            // failures never walk `/` up to 100k inodes.
+            return RpcReply::FilesystemSnapshot {
+                denied_inodes: std::collections::HashSet::new(),
+                filesystem: custody_unavailable(),
+            };
+        }
         let fingerprint = Self::blocking(|| {
             Self::deny_fingerprint(&merged, ctx.paths.home(), ctx.paths.project_root())
         });
         let denied_inodes = self
-            .with_deny_inode_cache(&fingerprint, |cache| cache.inodes.keys().copied().collect())
+            .with_deny_inode_cache(fingerprint, |cache| cache.inodes.keys().copied().collect())
             .await;
-        let mut filesystem = merged.filesystem.clone();
+        let mut filesystem = Cow::Borrowed(&merged.filesystem);
         self.append_session_filesystem(&mut filesystem, &*self.inner.lock().await, ctx);
 
         RpcReply::FilesystemSnapshot {
             denied_inodes,
-            filesystem,
+            filesystem: filesystem.into_owned(),
         }
     }
 
@@ -196,7 +211,7 @@ impl PolicyStore {
     /// not replicated: opens that rely on one keep asking policyd.
     pub(super) fn append_session_filesystem(
         &self,
-        filesystem: &mut FilesystemSection,
+        filesystem: &mut Cow<'_, FilesystemSection>,
         inner: &PolicyDecisionState,
         ctx: &ResolvedRequestContext,
     ) {
@@ -208,22 +223,26 @@ impl PolicyStore {
             return;
         }
 
-        let session_ids = Self::deciding_ui_session_ids(inner, ctx);
+        let session_ids =
+            Self::deciding_ui_session_ids(&inner.ui_clients, &inner.ui_context_by_session, ctx);
         let decided = |buckets: &HashMap<String, HashSet<FilesystemRuleKey>>| -> BTreeSet<_> {
             session_ids
                 .iter()
-                .filter_map(|id| buckets.get(id))
+                .filter_map(|id| buckets.get(*id))
                 .flatten()
                 .map(|entry| FilesystemRule::new(entry.path.clone(), entry.access, ""))
                 .collect()
         };
 
-        filesystem
-            .allow
-            .extend(decided(&inner.session.session_filesystem_allow));
-        filesystem
-            .deny
-            .extend(decided(&inner.session.session_filesystem_deny));
+        let allow = decided(&inner.session.session_filesystem_allow);
+        let deny = decided(&inner.session.session_filesystem_deny);
+        if allow.is_empty() && deny.is_empty() {
+            return;
+        }
+
+        let filesystem = filesystem.to_mut();
+        filesystem.allow.extend(allow);
+        filesystem.deny.extend(deny);
     }
 
     /// Whether `session_id` is launcher-registered with an agent scope no
@@ -232,7 +251,7 @@ impl PolicyStore {
         self.with_registrations(|sessions| {
             let Some(cgroup) = sessions
                 .get(session_id)
-                .filter(|registration| registration.launcher.pid().is_some())
+                .filter(|registration| registration.launcher_pid().is_some())
                 .and_then(|registration| registration.cgroup.as_ref())
             else {
                 return false;
@@ -240,7 +259,7 @@ impl PolicyStore {
 
             !sessions.iter().any(|(id, other)| {
                 id != session_id
-                    && other.launcher.pid().is_some()
+                    && other.launcher_pid().is_some()
                     && other.cgroup.as_ref() == Some(cgroup)
             })
         })
@@ -254,8 +273,7 @@ impl PolicyStore {
     ) -> bool {
         let access = normalize_directory_traverse_access(path, access);
         let project_root = ctx.paths.project_root();
-        let ctx = ctx.clone();
-        let merged = self.merged_for_worker(&ctx);
+        let merged = self.merged_for_worker(ctx);
         let home = ctx.paths.home();
 
         let path_match = merged
@@ -269,7 +287,8 @@ impl PolicyStore {
         }
 
         let fingerprint = Self::deny_fingerprint(&merged, home, project_root);
-        self.deny_inode_denied(path, access, &fingerprint).await
+        self.deny_inode_denied(InodeIdentity::of_entry(path), access, fingerprint)
+            .await
     }
 
     pub(crate) async fn static_filesystem_allowed(
@@ -278,13 +297,16 @@ impl PolicyStore {
         access: FileAccess,
         ctx: &ResolvedRequestContext,
     ) -> bool {
-        let key = sandbox_filesystem_static_allow_key(ctx);
+        // Static allows are recorded for sandbox sessions only.
+        let Some(session_id) = ctx.sandbox_session_id.as_deref() else {
+            return false;
+        };
         let project_root = ctx.paths.project_root();
         let inner = self.inner.lock().await;
 
         inner
             .sandbox_filesystem_static_allow
-            .get(&key)
+            .get(session_id)
             .is_some_and(|rules| {
                 with_canonical_memo(|| {
                     rules
@@ -296,32 +318,33 @@ impl PolicyStore {
 
     pub(crate) async fn store_sandbox_static_allow(
         &self,
-        ctx: &ResolvedRequestContext,
+        session_id: &str,
         rules: Vec<FilesystemRule>,
     ) {
         if rules.is_empty() {
             return;
         }
 
-        self.persist_static_allow(ctx.sandbox_session_id.as_deref(), &rules);
-
-        let key = sandbox_filesystem_static_allow_key(ctx);
+        let rules: Arc<[FilesystemRule]> = rules.into();
+        self.persist_static_allow(session_id, Arc::clone(&rules));
 
         self.inner
             .lock()
             .await
             .sandbox_filesystem_static_allow
-            .insert(key, rules);
+            .insert(session_id.to_owned(), rules);
     }
 
+    /// Whether the file `identity` names is one a deny rule of `fingerprint`
+    /// covers.
     pub(super) async fn deny_inode_denied(
         &self,
-        path: &Path,
+        identity: Option<InodeIdentity>,
         access: FileAccess,
-        fingerprint: &[DenyFingerprint],
+        fingerprint: Vec<DenyFingerprint>,
     ) -> bool {
         self.with_deny_inode_cache(fingerprint, |cache| {
-            Self::is_denied_by_inode(path, access, cache)
+            identity.is_some_and(|identity| Self::is_denied_by_inode(identity, access, cache))
         })
         .await
     }
@@ -331,7 +354,7 @@ impl PolicyStore {
     /// rebuild for another sandbox cannot swap the cache underneath it.
     async fn with_deny_inode_cache<T>(
         &self,
-        fingerprint: &[DenyFingerprint],
+        fingerprint: Vec<DenyFingerprint>,
         f: impl FnOnce(&DenyInodeCache) -> T,
     ) -> T {
         let _rebuild_guard = self.deny_inode_rebuild.lock().await;
@@ -341,7 +364,7 @@ impl PolicyStore {
             let hit = inner
                 .deny_inode_caches
                 .iter()
-                .position(|cache| !Self::fingerprint_changed(cache, fingerprint));
+                .position(|cache| !Self::fingerprint_changed(cache, &fingerprint));
 
             if let Some(position) = hit {
                 inner.deny_inode_caches[..=position].rotate_right(1);
@@ -352,11 +375,11 @@ impl PolicyStore {
         };
 
         if !cached {
-            let fp = fingerprint.to_vec();
-
             // The walk can hit disk for a long time; keep it off the
             // async runtime so other requests stay responsive.
-            match tokio::task::spawn_blocking(move || Self::rebuild_deny_inode_cache(fp)).await {
+            match tokio::task::spawn_blocking(move || Self::rebuild_deny_inode_cache(fingerprint))
+                .await
+            {
                 Ok(new_cache) => {
                     let mut inner = self.inner.lock().await;
                     inner.deny_inode_caches.insert(0, new_cache);
@@ -384,35 +407,32 @@ impl PolicyStore {
         home: Option<&Path>,
         project_root: Option<&Path>,
     ) -> Vec<DenyFingerprint> {
-        let mut fps = Vec::new();
+        let fs_rules = merged
+            .filesystem
+            .deny
+            .iter()
+            .map(|r| (r.path.as_path(), r.access));
+        let res_rules = merged
+            .resources
+            .deny
+            .iter()
+            .map(|r| (r.path.as_path(), FileAccess::All));
 
-        for rule in &merged.filesystem.deny {
-            let expanded = expand_policy_path(&rule.path, home, project_root);
-
-            if !contains_glob_syntax(&expanded.to_string_lossy()) {
+        let mut fps: Vec<DenyFingerprint> = fs_rules
+            .chain(res_rules)
+            .filter_map(|(path, access)| {
+                let expanded = expand_policy_path(path, home, project_root);
+                if contains_glob_syntax(&expanded.to_string_lossy()) {
+                    return None;
+                }
                 let mtime = std::fs::metadata(&expanded).and_then(|m| m.modified()).ok();
-
-                fps.push(DenyFingerprint {
+                Some(DenyFingerprint {
                     path: expanded,
-                    access: rule.access,
+                    access,
                     mtime,
-                });
-            }
-        }
-
-        for rule in &merged.resources.deny {
-            let expanded = expand_policy_path(&rule.path, home, project_root);
-
-            if !contains_glob_syntax(&expanded.to_string_lossy()) {
-                let mtime = std::fs::metadata(&expanded).and_then(|m| m.modified()).ok();
-
-                fps.push(DenyFingerprint {
-                    path: expanded,
-                    access: FileAccess::All,
-                    mtime,
-                });
-            }
-        }
+                })
+            })
+            .collect();
 
         fps.sort_by(|a, b| a.path.cmp(&b.path));
         fps
@@ -514,40 +534,27 @@ impl PolicyStore {
                 return false;
             }
 
-            // `file_type` does not follow the link, so a real subdirectory is
-            // recursed into directly. Symlinked members are resolved below.
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-
-            if file_type.is_dir() {
-                if !Self::walk_dir_inodes(&entry.path(), access, inodes, visited_dirs, budget) {
+            let entry_path = entry.path();
+            if file_type.is_dir()
+                || (std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir()))
+            {
+                if !Self::walk_dir_inodes(&entry_path, access, inodes, visited_dirs, budget) {
                     return false;
                 }
-
                 continue;
             }
-
-            // Follow the target: a regular file is indexed by its real inode
-            // (matching `InodeIdentity::from_path` on the requested path), and
-            // a symlinked directory recurses into its target.
-            let Ok(meta) = std::fs::metadata(entry.path()) else {
-                continue;
-            };
-
-            if meta.is_dir() {
-                if !Self::walk_dir_inodes(&entry.path(), access, inodes, visited_dirs, budget) {
-                    return false;
-                }
-
+            if std::fs::metadata(&entry_path).is_err() {
                 continue;
             }
 
             *budget -= 1;
 
-            if let Some(identity) = InodeIdentity::from_path(&entry.path()) {
+            if let Some(identity) = InodeIdentity::from_path(&entry_path) {
                 inodes.entry(identity).or_default().push(DenyCacheEntry {
-                    path: entry.path(),
+                    path: entry_path,
                     access,
                 });
             }
@@ -556,17 +563,19 @@ impl PolicyStore {
         true
     }
 
-    /// Check if a request path is denied by inode comparison. Stats the
-    /// requested path and checks if its `InodeIdentity` matches any deny
-    /// rule target, including files inside denied directories. Only denies
-    /// if the deny rule's access covers the requested access.
-    fn is_denied_by_inode(path: &Path, access: FileAccess, cache: &DenyInodeCache) -> bool {
-        InodeIdentity::from_path(path).is_some_and(|identity| {
-            cache
-                .inodes
-                .get(&identity)
-                .is_some_and(|entries| entries.iter().any(|e| e.access.covers(access)))
-        })
+    /// Check if a request is denied by inode comparison: whether `identity`
+    /// matches any deny rule target, including files inside denied
+    /// directories. Only denies if the deny rule's access covers the
+    /// requested access.
+    fn is_denied_by_inode(
+        identity: InodeIdentity,
+        access: FileAccess,
+        cache: &DenyInodeCache,
+    ) -> bool {
+        cache
+            .inodes
+            .get(&identity)
+            .is_some_and(|entries| entries.iter().any(|e| e.access.covers(access)))
     }
 }
 
@@ -637,7 +646,7 @@ impl PolicyStore {
         access: ResourceAccess,
         ctx: &ResolvedRequestContext,
     ) -> bool {
-        self.resource_denied_by(&self.merged_for(ctx), kind, path, access, ctx)
+        self.resource_denied_by(&self.merged_for_worker(ctx), kind, path, access, ctx)
             .await
     }
 
@@ -650,6 +659,9 @@ impl PolicyStore {
         access: ResourceAccess,
         ctx: &ResolvedRequestContext,
     ) -> bool {
+        if merged.custody_failed {
+            return true;
+        }
         let project_root = ctx.paths.project_root();
         let home = ctx.paths.home();
 
@@ -671,1438 +683,7 @@ impl PolicyStore {
         // resource deny rule target.
         let fingerprint = Self::deny_fingerprint(merged, home, project_root);
 
-        self.deny_inode_denied(path, FileAccess::All, &fingerprint)
+        self.deny_inode_denied(InodeIdentity::from_path(path), FileAccess::All, fingerprint)
             .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        collections::HashSet,
-        path::{Path, PathBuf},
-        sync::Arc,
-    };
-
-    use agent_sandbox_core::{
-        ApprovalScope, DbusMessageKind, DbusTarget, DeviceAccess, FileAccess, FilesystemRule,
-        FilesystemRuleKey, NetworkRule, Policy, ProcessIds, ResolvedRequestContext, ResourceAccess,
-        ResourceKind, SandboxPaths, SocketAccess, Verdict, VerdictSource, atomic_write_policy,
-        trusted_project_policy_path,
-    };
-    use tokio::{net::UnixStream, sync::Mutex};
-
-    use super::is_protected_host_ipc_socket;
-    use crate::store::{DenyFingerprint, UiSessionContext, types::UiClient};
-
-    #[test]
-    fn protected_host_ipc_socket_is_builtin_denied() {
-        for path in [
-            "/run/dbus/system_bus_socket",
-            "/run/dbus/custom.sock",
-            "/run/systemd/private",
-            "/run/systemd/notify",
-            "/run/user/1000/bus",
-            "/run/user/1000/systemd/private",
-            "@abstract:/tmp/dbus-1234",
-            "@abstract:org.freedesktop.systemd1",
-        ] {
-            assert!(is_protected_host_ipc_socket(
-                ResourceKind::UnixSocket,
-                Path::new(path),
-                ResourceAccess::Socket(SocketAccess::Connect)
-            ));
-
-            assert!(is_protected_host_ipc_socket(
-                ResourceKind::UnixSocket,
-                Path::new(path),
-                ResourceAccess::Socket(SocketAccess::Send)
-            ));
-        }
-
-        assert!(!is_protected_host_ipc_socket(
-            ResourceKind::UnixSocket,
-            Path::new("@abstract:nv_target_process_1234"),
-            ResourceAccess::Socket(SocketAccess::Connect)
-        ));
-
-        assert!(!is_protected_host_ipc_socket(
-            ResourceKind::UnixSocket,
-            Path::new("/run/user/1000/portal-bus"),
-            ResourceAccess::Socket(SocketAccess::Connect)
-        ));
-
-        assert!(!is_protected_host_ipc_socket(
-            ResourceKind::Device,
-            Path::new("/run/user/1000/bus"),
-            ResourceAccess::Device(DeviceAccess::Read)
-        ));
-    }
-
-    #[tokio::test]
-    async fn trusted_project_policy_deny_applies() {
-        // The trusted per-project policy file lives under
-        // `<project_root>/.agent-sandbox/policy.json`. A deny
-        // rule there is honored by the merged policy.
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-
-        std::fs::create_dir_all(project_root.join(".agent-sandbox"))
-            .expect("create .agent-sandbox dir");
-
-        std::fs::create_dir_all(&project_root).expect("create project root dir");
-        std::fs::create_dir_all(&home).expect("create home dir");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy
-            .network
-            .direct
-            .deny
-            .push(NetworkRule::new("34.230.40.*", 443, "test"));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root = project_root.to_string_lossy().into_owned();
-        let home = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root, &home, &project_root),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert!(store.policy_denied("34.230.40.69", 443, &ctx));
-
-        assert!(
-            !store
-                .network_verdict("34.230.40.69", 443, &ctx, false)
-                .await
-                .is_some_and(|v| v.allowed)
-        );
-    }
-
-    #[tokio::test]
-    async fn trusted_project_policy_ipv6_deny_applies() {
-        // IPv6 deny rules in the trusted per-project policy file apply.
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-
-        std::fs::create_dir_all(project_root.join(".agent-sandbox"))
-            .expect("create .agent-sandbox dir");
-
-        std::fs::create_dir_all(&project_root).expect("create project root dir");
-        std::fs::create_dir_all(&home).expect("create home dir");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy
-            .network
-            .direct
-            .deny
-            .push(NetworkRule::new("2001:db8:*", 443, "test"));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root = project_root.to_string_lossy().into_owned();
-        let home = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root, &home, &project_root),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert!(store.policy_denied("2001:db8::1", 443, &ctx));
-    }
-
-    #[tokio::test]
-    async fn trusted_project_policy_deny_persists_after_reload() {
-        // Deny rules in the trusted per-project policy file are picked up on
-        // every merge. Rewriting the file with an empty policy removes the
-        // deny rule the next time the policy is merged.
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-
-        std::fs::create_dir_all(project_root.join(".agent-sandbox"))
-            .expect("create .agent-sandbox dir");
-
-        std::fs::create_dir_all(&project_root).expect("create project root dir");
-        std::fs::create_dir_all(&home).expect("create home dir");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy
-            .network
-            .direct
-            .deny
-            .push(NetworkRule::new("example.com", 443, "test"));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root = project_root.to_string_lossy().into_owned();
-        let home = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root, &home, &project_root),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert!(store.policy_denied("example.com", 443, &ctx));
-
-        assert!(
-            !store
-                .network_verdict("example.com", 443, &ctx, false)
-                .await
-                .is_some_and(|v| v.allowed)
-        );
-
-        let empty = Policy::default();
-        atomic_write_policy(&policy_path, &empty, None, None, None).expect("clear policy");
-
-        // The merged policy is computed on every call, so removing the deny
-        // rule from disk takes effect immediately.
-        assert!(!store.policy_denied("example.com", 443, &ctx));
-    }
-
-    #[tokio::test]
-    async fn repo_local_policy_deny_applies() {
-        // The repo-local `.agent-sandbox/policy.json` file is loaded by the
-        // policy daemon. A deny rule there is honored by the merged policy.
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-
-        std::fs::create_dir_all(project_root.join(".agent-sandbox"))
-            .expect("create .agent-sandbox dir");
-
-        std::fs::create_dir_all(&home).expect("create home dir");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy
-            .network
-            .direct
-            .deny
-            .push(NetworkRule::new("34.230.40.*", 443, "test"));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root = project_root.to_string_lossy().into_owned();
-        let home = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root, &home, &project_root),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        // The repo-local deny rule is applied: policy_denied returns
-        // true because the merged policy includes the deny rule.
-        assert!(store.policy_denied("34.230.40.69", 443, &ctx));
-    }
-
-    #[tokio::test]
-    async fn global_policy_is_re_read_after_manual_edit() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        let policy_dir = home.join(".config/agent-sandbox");
-        std::fs::create_dir_all(&project_root).expect("create project root dir");
-        std::fs::create_dir_all(&policy_dir).expect("create policy dir");
-        let policy_path = policy_dir.join("policy.json");
-        let mut policy = Policy::default();
-
-        policy
-            .network
-            .direct
-            .allow
-            .push(NetworkRule::new("example.com", 443, "test"));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root = project_root.to_string_lossy().into_owned();
-        let home = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root, &home, &project_root),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert!(
-            store
-                .network_verdict("example.com", 443, &ctx, false)
-                .await
-                .is_some_and(|v| v.allowed)
-        );
-
-        let empty = Policy::default();
-        atomic_write_policy(&policy_path, &empty, None, None, None).expect("clear policy");
-
-        assert!(
-            !store
-                .network_verdict("example.com", 443, &ctx, false)
-                .await
-                .is_some_and(|v| v.allowed)
-        );
-    }
-
-    #[tokio::test]
-    async fn global_git_star_rule_needs_project_root_to_match() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("dotfiles");
-        let home = dir.path().join("home");
-        let policy_dir = home.join(".config/agent-sandbox");
-        std::fs::create_dir_all(project_root.join(".git")).expect("create git dir");
-        std::fs::create_dir_all(&policy_dir).expect("create policy dir");
-        let policy_path = policy_dir.join("policy.json");
-        let config_path = project_root.join(".git/config");
-        let mut policy = Policy::default();
-
-        policy.filesystem.allow.push(FilesystemRule::new(
-            "./.git",
-            FileAccess::ReadWrite,
-            "global",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let home_s = home.to_string_lossy().into_owned();
-        let root_s = project_root.to_string_lossy().into_owned();
-
-        let with_root = ResolvedRequestContext {
-            paths: SandboxPaths::new(&root_s, &home_s, &root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        let without_root = ResolvedRequestContext {
-            paths: SandboxPaths::new(&root_s, &home_s, ""),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&config_path, FileAccess::ReadWrite, &with_root,)
-                .await,
-            Some(Verdict::allowed(VerdictSource::policy())),
-            "global ./.git should match .git/config when project_root is set"
-        );
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&config_path, FileAccess::ReadWrite, &without_root,)
-                .await,
-            Some(Verdict::allowed(VerdictSource::policy())),
-            "global ./.git should still match via git-discovered project root when ctx \
-             project_root is empty"
-        );
-    }
-
-    #[tokio::test]
-    async fn global_git_slash_prefix_matches_head_with_project_root() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("dotfiles");
-        let home = dir.path().join("home");
-        let policy_dir = home.join(".config/agent-sandbox");
-        std::fs::create_dir_all(project_root.join(".git")).expect("create git dir");
-        std::fs::create_dir_all(&policy_dir).expect("create policy dir");
-        let policy_path = policy_dir.join("policy.json");
-        let head_path = project_root.join(".git/HEAD");
-        std::fs::write(&head_path, "ref: refs/heads/main\n").expect("write HEAD");
-        let mut policy = Policy::default();
-
-        policy.filesystem.allow.push(FilesystemRule::new(
-            "./.git/",
-            FileAccess::ReadWrite,
-            "global",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let home_s = home.to_string_lossy().into_owned();
-        let root_s = project_root.to_string_lossy().into_owned();
-
-        let with_root = ResolvedRequestContext {
-            paths: SandboxPaths::new(&root_s, &home_s, &root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        let without_root = ResolvedRequestContext {
-            paths: SandboxPaths::new(&root_s, &home_s, ""),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&head_path, FileAccess::Read, &with_root,)
-                .await,
-            Some(Verdict::allowed(VerdictSource::policy())),
-            "./.git/ prefix should match .git/HEAD when project_root is set"
-        );
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&head_path, FileAccess::Read, &without_root,)
-                .await,
-            Some(Verdict::allowed(VerdictSource::policy())),
-            "./.git/ prefix should match via git-discovered project root when ctx project_root is \
-             empty"
-        );
-    }
-
-    #[tokio::test]
-    async fn global_git_star_matches_objects_when_ctx_project_root_is_stale() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("agent-sandbox");
-        let home = dir.path().join("home");
-        let policy_dir = home.join(".config/agent-sandbox");
-        std::fs::create_dir_all(project_root.join(".git/objects/pack")).expect("git tree");
-        std::fs::create_dir_all(&policy_dir).expect("create policy dir");
-        let policy_path = policy_dir.join("policy.json");
-        let objects_path = project_root.join(".git/objects/pack");
-        let mut policy = Policy::default();
-
-        policy.filesystem.allow.push(FilesystemRule::new(
-            "./.git",
-            FileAccess::ReadWrite,
-            "global",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let home_s = home.to_string_lossy().into_owned();
-
-        let stale_root = ResolvedRequestContext {
-            paths: SandboxPaths::new("/tmp", &home_s, "/tmp"),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&objects_path, FileAccess::ReadWrite, &stale_root,)
-                .await,
-            Some(Verdict::allowed(VerdictSource::policy())),
-            "git root inferred from path should match ./.git even when launcher project_root is \
-             stale"
-        );
-    }
-
-    #[tokio::test]
-    async fn global_git_star_matches_pack_directory_execute_traverse() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("agent-sandbox");
-        let home = dir.path().join("home");
-        let policy_dir = home.join(".config/agent-sandbox");
-        std::fs::create_dir_all(project_root.join(".git/objects/pack")).expect("git tree");
-        std::fs::create_dir_all(&policy_dir).expect("create policy dir");
-        let policy_path = policy_dir.join("policy.json");
-        let pack_dir = project_root.join(".git/objects/pack");
-        let mut policy = Policy::default();
-
-        policy.filesystem.allow.push(FilesystemRule::new(
-            "./.git",
-            FileAccess::ReadWrite,
-            "global",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let root_s = project_root.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&root_s, &home_s, &root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: None,
-            package: None,
-        };
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&pack_dir, FileAccess::Execute, &ctx,)
-                .await,
-            Some(Verdict::allowed(VerdictSource::policy())),
-            "opendir on .git/objects/pack is directory traverse (Execute), not binary exec"
-        );
-    }
-
-    #[tokio::test]
-    async fn session_deny_overrides_global_allow_for_git_objects() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        let policy_dir = home.join(".config/agent-sandbox");
-        std::fs::create_dir_all(project_root.join(".git/objects/pack")).expect("git tree");
-        std::fs::create_dir_all(&policy_dir).expect("create policy dir");
-        let policy_path = policy_dir.join("policy.json");
-        let pack_dir = project_root.join(".git/objects/pack");
-        let mut policy = Policy::default();
-
-        policy.filesystem.allow.push(FilesystemRule::new(
-            "./.git",
-            FileAccess::ReadWrite,
-            "global",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let session_id = "sandbox-git-session";
-        let ui_session_id = "ui-git-session";
-
-        {
-            let (a, b) = tokio::net::UnixStream::pair().expect("unix stream pair");
-            drop(a);
-            let mut inner = store.inner.lock().await;
-            inner.ui_clients.insert(1, super::super::types::UiClient {
-                session_id: ui_session_id.into(),
-                writer: std::sync::Arc::new(tokio::sync::Mutex::new(b.into_split().1)),
-            });
-            inner.ui_context_by_session.insert(
-                ui_session_id.into(),
-                super::super::types::UiSessionContext {
-                    cwd: Some(project_root.clone()),
-                    home: Some(home.clone()),
-                    project_root: Some(project_root.clone()),
-                    sandbox_session_id: Some(session_id.into()),
-                    owner_uid: Some(1000),
-                    client_id: 1,
-                },
-            );
-        }
-
-        {
-            let mut inner = store.inner.lock().await;
-            let key = FilesystemRuleKey::new("./.git", FileAccess::ReadWrite);
-            inner.session.filesystem_buckets().apply(
-                crate::store::decisions::DecisionAction::Deny,
-                ui_session_id,
-                &key,
-            );
-            drop(inner);
-        }
-
-        let home_s = home.to_string_lossy().into_owned();
-        let root_s = project_root.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&root_s, &home_s, &root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some(session_id.into()),
-            package: None,
-        };
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&pack_dir, FileAccess::Read, &ctx,)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy())),
-            "session deny on ./.git blocks the tree even when global ./.git allows"
-        );
-    }
-
-    #[tokio::test]
-    async fn static_allow_does_not_override_concrete_deny() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(project_root.join(".agent-sandbox")).expect("policy dir");
-        std::fs::create_dir_all(&project_root).expect("project root");
-        std::fs::create_dir_all(&home).expect("home");
-        let license_path = project_root.join("LICENSE");
-        std::fs::write(&license_path, "license").expect("write license");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            license_path.clone(),
-            FileAccess::All,
-            "deny license",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = project_root.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-test".into()),
-            package: None,
-        };
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner
-                .sandbox_filesystem_static_allow
-                .insert("sandbox:sandbox-test".into(), vec![FilesystemRule::new(
-                    license_path.clone(),
-                    FileAccess::All,
-                    "static allow license",
-                )]);
-        }
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&license_path, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy()))
-        );
-    }
-
-    /// Two contexts with different deny rules, asking in turn, each keep
-    /// their own hard-link defense.
-    #[tokio::test]
-    async fn alternating_deny_rule_sets_keep_their_own_inode_caches() {
-        /// A hard link to a file denied by `rules`.
-        struct Linked {
-            alias: PathBuf,
-            rules: Vec<DenyFingerprint>,
-        }
-
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let linked = |name: &str| {
-            let file = dir.path().join(name);
-            let alias = dir.path().join(format!("{name}.alias"));
-            std::fs::write(&file, name).expect("write file");
-            std::fs::hard_link(&file, &alias).expect("hard link");
-            let mut policy = Policy::default();
-            policy
-                .filesystem
-                .deny
-                .push(FilesystemRule::new(file, FileAccess::All, ""));
-
-            Linked {
-                alias,
-                rules: super::PolicyStore::deny_fingerprint(&policy, None, None),
-            }
-        };
-        let first = linked("first");
-        let second = linked("second");
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        for _ in 0..2 {
-            for (own, other) in [(&first, &second), (&second, &first)] {
-                assert!(
-                    store
-                        .deny_inode_denied(&own.alias, FileAccess::Read, &own.rules)
-                        .await
-                );
-                assert!(
-                    !store
-                        .deny_inode_denied(&other.alias, FileAccess::Read, &own.rules)
-                        .await
-                );
-            }
-        }
-
-        assert_eq!(store.inner.lock().await.deny_inode_caches.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn static_allow_does_not_override_inode_deny() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(project_root.join(".agent-sandbox")).expect("policy dir");
-        std::fs::create_dir_all(&project_root).expect("project root");
-        std::fs::create_dir_all(&home).expect("home");
-        let secret_path = project_root.join("secret.txt");
-        std::fs::write(&secret_path, "secret").expect("write secret");
-        let alias_path = project_root.join("alias.txt");
-        std::fs::hard_link(&secret_path, &alias_path).expect("hardlink alias");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            secret_path.clone(),
-            FileAccess::All,
-            "deny secret",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = project_root.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-inode".into()),
-            package: None,
-        };
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner
-                .sandbox_filesystem_static_allow
-                .insert("sandbox:sandbox-inode".into(), vec![FilesystemRule::new(
-                    alias_path.clone(),
-                    FileAccess::All,
-                    "static allow alias",
-                )]);
-        }
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&alias_path, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy()))
-        );
-    }
-
-    #[tokio::test]
-    async fn infrastructure_paths_are_allowed_without_merged_policy() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let ctx = ResolvedRequestContext::default();
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(
-                    Path::new("/run/agent-sandbox/shared/sandbox-policy.sock"),
-                    FileAccess::ReadWrite,
-                    &ctx,
-                )
-                .await,
-            Some(Verdict::allowed(VerdictSource::Infrastructure))
-        );
-    }
-
-    #[tokio::test]
-    async fn static_allow_allows_when_no_deny_matches() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&project_root).expect("project root");
-        std::fs::create_dir_all(&home).expect("home");
-        let license_path = project_root.join("LICENSE");
-        std::fs::write(&license_path, "license").expect("write license");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = project_root.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-allow".into()),
-            package: None,
-        };
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner
-                .sandbox_filesystem_static_allow
-                .insert("sandbox:sandbox-allow".into(), vec![FilesystemRule::new(
-                    license_path.clone(),
-                    FileAccess::Read,
-                    "static allow license",
-                )]);
-        }
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&license_path, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::allowed(VerdictSource::Static))
-        );
-    }
-
-    #[tokio::test]
-    async fn static_allow_glob_does_not_override_inode_deny() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(project_root.join(".agent-sandbox")).expect("policy dir");
-        std::fs::create_dir_all(&project_root).expect("project root");
-        std::fs::create_dir_all(&home).expect("home");
-        let secret_path = project_root.join("secret.txt");
-        std::fs::write(&secret_path, "secret").expect("write secret");
-        let alias_path = project_root.join("writable/alias.txt");
-        std::fs::create_dir_all(alias_path.parent().unwrap()).expect("writable dir");
-        std::fs::hard_link(&secret_path, &alias_path).expect("hardlink alias");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            secret_path.clone(),
-            FileAccess::All,
-            "deny secret",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = project_root.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-glob".into()),
-            package: None,
-        };
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner
-                .sandbox_filesystem_static_allow
-                .insert("sandbox:sandbox-glob".into(), vec![FilesystemRule::new(
-                    project_root.join("writable/**"),
-                    FileAccess::All,
-                    "static allow writable tree",
-                )]);
-        }
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&alias_path, FileAccess::Write, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy())),
-            "static allow globs must not bypass inode deny checks"
-        );
-    }
-
-    #[tokio::test]
-    async fn static_allow_glob_matches_broad_paths_when_not_denied() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(project_root.join("vendor/pkg")).expect("vendor dir");
-        std::fs::create_dir_all(&home).expect("home");
-        let nested_path = project_root.join("vendor/pkg/LICENSE");
-        std::fs::write(&nested_path, "license").expect("write license");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = project_root.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-glob-allow".into()),
-            package: None,
-        };
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner.sandbox_filesystem_static_allow.insert(
-                "sandbox:sandbox-glob-allow".into(),
-                vec![FilesystemRule::new(
-                    project_root.join("vendor/**"),
-                    FileAccess::Read,
-                    "static allow vendor tree",
-                )],
-            );
-        }
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&nested_path, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::allowed(VerdictSource::Static))
-        );
-    }
-
-    #[tokio::test]
-    async fn deny_directory_follows_symlink_to_real_target_inode() {
-        // A denied directory whose members are symlinks to files elsewhere
-        // must deny reads of the resolved target path. fsmon forwards the
-        // path after the kernel resolves the symlink, so a symlink cache hit
-        // on the link inode would miss the request for the real file.
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let home = dir.path().join("home");
-
-        let real = dir
-            .path()
-            .join("home/dotfiles/home/dot_config/agent-sandbox/packages");
-
-        std::fs::create_dir_all(&real).expect("real target dir");
-        std::fs::create_dir_all(home.join(".config/agent-sandbox/packages")).expect("alias dir");
-        let secret = real.join("codex.json");
-        std::fs::write(&secret, "policy").expect("write real policy file");
-
-        std::os::unix::fs::symlink(
-            &secret,
-            home.join(".config/agent-sandbox/packages/codex.json"),
-        )
-        .expect("symlink into denied dir");
-
-        // The declarative layer denies ~/.config/agent-sandbox, exactly as the
-        // host-wide policy declares.
-        let mut policy = Policy::default();
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            "~/.config/agent-sandbox".to_string(),
-            FileAccess::All,
-            "deny policy tree",
-        ));
-
-        atomic_write_policy(
-            &dir.path().join("declarative.json"),
-            &policy,
-            Some(&home),
-            None,
-            None,
-        )
-        .expect("write declarative policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = real.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-symlink".into()),
-            package: None,
-        };
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&secret, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy())),
-            "reading the symlink target under a denied directory must be denied"
-        );
-    }
-
-    #[tokio::test]
-    async fn deny_walk_follows_symlinked_directories_and_terminates_cycles() {
-        // A file reachable only through a symlinked directory inside a denied
-        // tree must be denied: the walk follows the link to its target, so the
-        // real file's inode is indexed. A self-referential link (`.config/
-        // agent-sandbox/loop -> .config/agent-sandbox`) must terminate instead
-        // of looping the walk.
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let home = dir.path().join("home");
-        let denied = home.join(".config/agent-sandbox");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&denied).expect("denied dir");
-        std::fs::create_dir_all(&outside).expect("outside dir");
-        let notes = outside.join("notes.txt");
-        std::fs::write(&notes, "plain").expect("outside file");
-        std::os::unix::fs::symlink(&outside, denied.join("escape")).expect("dir symlink");
-
-        // A self-referential link would send a naive recursive walk into a
-        // loop; the visited-directory guard must terminate it.
-        std::os::unix::fs::symlink(&denied, denied.join("loop")).expect("cycle symlink");
-
-        std::os::unix::fs::symlink(".", denied.join("dot")).expect("self-cycle symlink");
-        let mut policy = Policy::default();
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            "~/.config/agent-sandbox".to_string(),
-            FileAccess::All,
-            "deny policy tree",
-        ));
-
-        atomic_write_policy(
-            &dir.path().join("declarative.json"),
-            &policy,
-            Some(&home),
-            None,
-            None,
-        )
-        .expect("write declarative policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = dir.path().to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-symlink-dir".into()),
-            package: None,
-        };
-
-        // The file outside the denied tree is reachable only through the
-        // symlinked directory. The walk follows the link, indexes the real
-        // inode, and denies the read.
-        assert_eq!(
-            store
-                .filesystem_allow_source(&notes, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy())),
-            "a file reached through a symlinked directory must be denied"
-        );
-    }
-
-    #[tokio::test]
-    async fn deny_walk_preserves_distinct_access_levels_across_rules() {
-        // Two deny rules where one directory is reached through a different
-        // rule's symlink must not collapse into the narrower access. Rule A
-        // denies `~/.config/a` read-only; rule B denies `~/.config/b`, which
-        // symlinks to the same real directory, read-write. The write deny
-        // must survive even though the shared directory was already walked
-        // for rule A's read.
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let home = dir.path().join("home");
-        let real = dir.path().join("real-shared");
-        std::fs::create_dir_all(&real).expect("real shared dir");
-        let secret = real.join("notes.txt");
-        std::fs::write(&secret, "secret").expect("write shared file");
-        std::fs::create_dir_all(home.join(".config/a")).expect("a dir");
-        std::fs::create_dir_all(home.join(".config/b")).expect("b dir");
-        std::os::unix::fs::symlink(&real, home.join(".config/a/shared")).expect("a link");
-        std::os::unix::fs::symlink(&real, home.join(".config/b/shared")).expect("b link");
-        let mut policy = Policy::default();
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            "~/.config/a".to_string(),
-            FileAccess::Read,
-            "deny a read-only",
-        ));
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            "~/.config/b".to_string(),
-            FileAccess::Write,
-            "deny b write",
-        ));
-
-        atomic_write_policy(
-            &dir.path().join("declarative.json"),
-            &policy,
-            Some(&home),
-            None,
-            None,
-        )
-        .expect("write declarative policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = real.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-symlink-access".into()),
-            package: None,
-        };
-
-        // Rule A (Read) denies the read.
-        assert_eq!(
-            store
-                .filesystem_allow_source(&secret, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy()))
-        );
-
-        // Rule B (Write) must also deny the write even though rule A already
-        // indexed the same shared directory, otherwise write access leaks.
-        assert_eq!(
-            store
-                .filesystem_allow_source(&secret, FileAccess::Write, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy())),
-            "a narrower write deny through a symlinked dir must survive an earlier read deny"
-        );
-    }
-
-    #[tokio::test]
-    async fn static_allow_broad_glob_does_not_override_concrete_deny() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let project_root = dir.path().join("repo");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(project_root.join(".agent-sandbox")).expect("policy dir");
-        std::fs::create_dir_all(&project_root).expect("project root");
-        std::fs::create_dir_all(&home).expect("home");
-        let license_path = project_root.join("LICENSE");
-        std::fs::write(&license_path, "license").expect("write license");
-
-        let policy_path =
-            trusted_project_policy_path(&project_root).expect("trusted project policy path");
-
-        let mut policy = Policy::default();
-
-        policy.filesystem.deny.push(FilesystemRule::new(
-            license_path.clone(),
-            FileAccess::All,
-            "deny license",
-        ));
-
-        atomic_write_policy(&policy_path, &policy, None, None, None).expect("write policy");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let project_root_s = project_root.to_string_lossy().into_owned();
-        let home_s = home.to_string_lossy().into_owned();
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new(&project_root_s, &home_s, &project_root_s),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-broad-glob-deny".into()),
-            package: None,
-        };
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner.sandbox_filesystem_static_allow.insert(
-                "sandbox:sandbox-broad-glob-deny".into(),
-                vec![FilesystemRule::new(
-                    project_root.join("**"),
-                    FileAccess::All,
-                    "broad static allow repo tree",
-                )],
-            );
-        }
-
-        assert_eq!(
-            store
-                .filesystem_allow_source(&license_path, FileAccess::Read, &ctx)
-                .await,
-            Some(Verdict::denied(VerdictSource::policy())),
-            "broad user-defined globs must not bypass concrete policy deny"
-        );
-    }
-
-    /// Store plus a session-attributed request context for D-Bus tests: the
-    /// UI session owns `sandbox-dbus` and the context routes there by default.
-    struct DbusSessionFixture {
-        store: super::super::types::PolicyStore,
-        ctx: ResolvedRequestContext,
-    }
-
-    async fn dbus_session_store() -> DbusSessionFixture {
-        let dir = tempfile::tempdir().expect("create tempdir");
-
-        let store = super::super::types::PolicyStore::new(crate::store::test_args(
-            dir.path().join("sock"),
-            dir.path().join("sandbox.sock"),
-            dir.path().join("declarative.json"),
-            dir.path().join("export.json"),
-            std::time::Duration::from_mins(1),
-            false,
-        ));
-
-        let ctx = ResolvedRequestContext {
-            paths: SandboxPaths::new("/repo", "/home/user", "/repo"),
-            ids: ProcessIds::default(),
-            sandbox_session_id: Some("sandbox-dbus".into()),
-            package: None,
-        };
-
-        let (stream, _) = UnixStream::pair().expect("unix stream pair");
-        let (_, writer) = stream.into_split();
-
-        {
-            let mut inner = store.inner.lock().await;
-            inner.ui_clients.insert(1, UiClient {
-                session_id: "general-ui".into(),
-                writer: Arc::new(Mutex::new(writer)),
-            });
-            inner
-                .ui_context_by_session
-                .insert("general-ui".into(), UiSessionContext {
-                    cwd: Some("/repo".into()),
-                    home: Some("/home/user".into()),
-                    project_root: Some("/repo".into()),
-                    sandbox_session_id: Some("sandbox-dbus".into()),
-                    ..Default::default()
-                });
-        }
-
-        DbusSessionFixture { store, ctx }
-    }
-
-    #[tokio::test]
-    async fn dbus_session_allow_matches_exact_and_wildcard_targets() {
-        let DbusSessionFixture { store, ctx } = dbus_session_store().await;
-
-        let concrete = DbusTarget::session(
-            "org.example.Service",
-            "/org/example/Object",
-            "org.example.Interface",
-            "Read",
-            DbusMessageKind::MethodCall,
-            "s",
-            Vec::new(),
-        );
-
-        let other = DbusTarget::session(
-            "org.example.Other",
-            "/org/example/Object",
-            "org.example.Interface",
-            "Read",
-            DbusMessageKind::MethodCall,
-            "s",
-            Vec::new(),
-        );
-
-        // Exact match: concrete target stored, concrete query allowed.
-        {
-            let mut inner = store.inner.lock().await;
-            inner
-                .session
-                .session_dbus_allow
-                .insert("general-ui".into(), HashSet::from([concrete.clone()]));
-        }
-
-        let session_allowed = Some(Verdict::allowed(VerdictSource::Scope(
-            ApprovalScope::Session,
-        )));
-
-        assert_eq!(
-            store.dbus_decided_verdict(&concrete, &ctx).await,
-            session_allowed
-        );
-
-        assert_eq!(store.dbus_decided_verdict(&other, &ctx).await, None);
-
-        let wildcard = DbusTarget::session(
-            "org.example.Service",
-            "**",
-            "*",
-            "*",
-            DbusMessageKind::MethodCall,
-            "*",
-            Vec::new(),
-        );
-
-        // Wildcard match: broad pattern stored, concrete query allowed, other
-        // bus rejected.
-        {
-            let mut inner = store.inner.lock().await;
-            inner
-                .session
-                .session_dbus_allow
-                .insert("general-ui".into(), HashSet::from([wildcard]));
-        }
-
-        assert_eq!(
-            store.dbus_decided_verdict(&concrete, &ctx).await,
-            session_allowed
-        );
-
-        assert_eq!(store.dbus_decided_verdict(&other, &ctx).await, None);
     }
 }

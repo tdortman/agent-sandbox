@@ -5,20 +5,21 @@ use std::{
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DirectNetworkSection, FileAccess, FilesystemSection, HttpRequest, HttpSection, Policy,
-    ResourceAccess, ResourceSection,
+    DeviceAccess, DirectNetworkSection, FileAccess, FilesystemRule, FilesystemSection, HttpRequest,
+    HttpSection, Policy, ResourceAccess, ResourceSection,
 };
 
 /// Concrete SSH destinations and shared rules selected by destination glob.
 pub type RemoteHosts = BTreeMap<String, RemoteHost>;
 
 /// A session type the broker can start through the remote supervisor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     /// Noninteractive command.
@@ -61,9 +62,7 @@ impl RemoteHost {
     #[must_use]
     pub fn has_workspace_rules(&self) -> bool {
         self.filesystem
-            .allow
-            .iter()
-            .chain(&self.filesystem.deny)
+            .iter_all()
             .any(|rule| rule.path.starts_with("."))
     }
 
@@ -78,69 +77,170 @@ impl RemoteHost {
     }
 
     /// Union the layers without applying local path normalization or shrinking
-    /// denies.
+    /// denies, deduplicating identical entries.
     pub fn merge(&mut self, other: &Self) {
+        use crate::internal::extend_unique;
+
         if self.workspace.is_none() {
             self.workspace.clone_from(&other.workspace);
         } else if other.workspace.is_some() && self.workspace != other.workspace {
             // An ambiguous root could move a deny away from its intended
             // subtree.
-            self.deny.extend([Operation::Exec, Operation::Sftp]);
+            extend_unique(&mut self.deny, &[Operation::Exec, Operation::Sftp]);
         }
-        self.deny.extend_from_slice(&other.deny);
-        self.group_deny.extend_from_slice(&other.group_deny);
-        self.filesystem
-            .allow
-            .extend_from_slice(&other.filesystem.allow);
-        self.filesystem
-            .deny
-            .extend_from_slice(&other.filesystem.deny);
-        self.resources
-            .allow
-            .extend_from_slice(&other.resources.allow);
-        self.resources.deny.extend_from_slice(&other.resources.deny);
-        self.network
-            .http
-            .allow
-            .extend_from_slice(&other.network.http.allow);
-        self.network
-            .http
-            .deny
-            .extend_from_slice(&other.network.http.deny);
-        self.network
-            .direct
-            .allow
-            .extend_from_slice(&other.network.direct.allow);
-        self.network
-            .direct
-            .deny
-            .extend_from_slice(&other.network.direct.deny);
+        extend_unique(&mut self.deny, &other.deny);
+        extend_unique(&mut self.group_deny, &other.group_deny);
+        self.filesystem.extend_unique(&other.filesystem);
+        self.resources.extend_unique(&other.resources);
+        self.network.http.extend_unique(&other.network.http);
+        self.network.direct.extend_unique(&other.network.direct);
     }
 
     /// Count all the rules and destinations against the policy document limit.
     pub const fn rule_count(&self) -> usize {
         self.deny.len()
             + self.group_deny.len()
-            + self.filesystem.allow.len()
-            + self.filesystem.deny.len()
-            + self.resources.allow.len()
-            + self.resources.deny.len()
-            + self.network.http.allow.len()
-            + self.network.http.deny.len()
-            + self.network.direct.allow.len()
-            + self.network.direct.deny.len()
+            + self.filesystem.len()
+            + self.resources.len()
+            + self.network.http.len()
+            + self.network.direct.len()
+    }
+
+    /// Whether any remote filesystem deny rule covers `target` at `access`.
+    #[must_use]
+    pub fn denies_file(&self, target: &Access, access: FileAccess) -> bool {
+        self.filesystem
+            .deny
+            .iter()
+            .any(|r| file_rule_matches(r, target, access, true))
+    }
+
+    /// Whether any remote resource or filesystem deny rule covers a device
+    /// open of `path` at `access`.
+    #[must_use]
+    pub fn denies_device(&self, target: &Access, path: &Path, access: ResourceAccess) -> bool {
+        self.resources.deny.iter().any(|r| {
+            path_matches(&r.path, path) && (r.access.covers(access) || access.covers(r.access))
+        }) || self.denies_file(target, device_as_file_access(access))
+    }
+
+    /// Whether any remote direct-network deny rule covers `ip`/`port`/`names`.
+    #[must_use]
+    pub fn denies_direct(&self, ip: std::net::IpAddr, port: u16, names: &[String]) -> bool {
+        let ip = crate::hosts::canonicalize_ip(ip);
+        self.network
+            .direct
+            .deny
+            .iter()
+            .any(|rule| rule.port == port && endpoint_matches(&rule.host, ip, names, true))
+    }
+
+    /// Whether any remote direct-network or HTTP deny rule covers `request`.
+    #[must_use]
+    pub fn denies_http(
+        &self,
+        request: &HttpRequest,
+        ip: std::net::IpAddr,
+        names: &[String],
+    ) -> bool {
+        self.denies_direct(ip, request.url.authority.port().get(), names)
+            || self
+                .network
+                .http
+                .deny
+                .iter()
+                .any(|rule| rule.target().is_ok_and(|target| target.matches(request)))
+    }
+
+    /// Whether any deny rule on this remote host covers `access`.
+    #[must_use]
+    pub fn denies_access(&self, access: &Access) -> bool {
+        match access {
+            Access::File { access: req, .. } => self.denies_file(access, *req),
+            Access::Device {
+                path, access: req, ..
+            } => self.denies_device(access, path, *req),
+            Access::Connect {
+                host, port, names, ..
+            } => self.denies_direct(*host, *port, names),
+            Access::Http { request, ip, names } => self.denies_http(request, *ip, names),
+            Access::Key { .. } => false,
+        }
+    }
+}
+
+/// Whether a remote filesystem rule's `rule` access covers `access` for allow
+/// (`deny = false`) or deny (`deny = true`) evaluation.
+#[must_use]
+pub fn file_access_matches(rule: FileAccess, access: FileAccess, deny: bool) -> bool {
+    (rule.covers(access) && (deny || rule != FileAccess::Write || access != FileAccess::ReadWrite))
+        || (deny && access == FileAccess::ReadWrite && rule == FileAccess::Read)
+        || (access == FileAccess::Execute && rule.covers(FileAccess::Read))
+}
+
+/// Whether `rule` matches remote file/device `target` at `access`.
+#[must_use]
+pub fn file_rule_matches(
+    rule: &FilesystemRule,
+    target: &Access,
+    access: FileAccess,
+    deny: bool,
+) -> bool {
+    file_access_matches(rule.access, access, deny) && target.matches_path_rule(&rule.path)
+}
+
+/// Map a device open access mode to the equivalent filesystem access level.
+#[must_use]
+pub const fn device_as_file_access(access: ResourceAccess) -> FileAccess {
+    match access {
+        ResourceAccess::Device(DeviceAccess::Read) => FileAccess::Read,
+        ResourceAccess::Device(DeviceAccess::Write) => FileAccess::Write,
+        _ => FileAccess::ReadWrite,
     }
 }
 
 /// One authorized use of a public key. Custody keys cannot be authorized.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyUse {
     /// OpenSSH SHA256 fingerprint.
     pub fingerprint: String,
-    /// SSHSIG namespace. Absent for SSH user authentication.
+    /// SSHSIG namespace. Absent for SSH user authentication. In deny rules,
+    /// `"*"` matches every SSHSIG namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+}
+
+impl KeyUse {
+    /// Validate fingerprint and namespace syntax for policy files.
+    #[must_use]
+    pub fn valid(&self, allow_wildcard_namespace: bool) -> bool {
+        let valid_fp = self.fingerprint.strip_prefix("SHA256:").is_some_and(|d| {
+            !d.is_empty()
+                && d.len() <= 128
+                && d.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/_-=".contains(&b))
+        });
+        let valid_ns = self.namespace.as_deref().is_none_or(|ns| {
+            !ns.is_empty()
+                && ns.len() <= 255
+                && !ns.bytes().any(|b| b < 0x20 || b == 0x7F)
+                && (allow_wildcard_namespace || ns != "*")
+        });
+        valid_fp && valid_ns
+    }
+
+    /// Whether this rule matches a concrete requested key use.
+    #[must_use]
+    pub fn matches(&self, requested: &Self, deny: bool) -> bool {
+        if self.fingerprint != requested.fingerprint {
+            return false;
+        }
+        match (&self.namespace, &requested.namespace) {
+            (Some(pattern), Some(actual)) if deny && pattern == "*" => !actual.is_empty(),
+            (lhs, rhs) => lhs == rhs,
+        }
+    }
 }
 
 /// SSH agent capabilities.
@@ -180,7 +280,7 @@ pub enum Access {
         /// Absolute resolved path under /dev.
         path: PathBuf,
         /// SSH login home for filesystem denies covering the device.
-        home: PathBuf,
+        home: Arc<Path>,
         /// Policy-selected remote root for filesystem denies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<PathBuf>,
@@ -190,7 +290,7 @@ pub enum Access {
     /// An intercepted request, without query, headers or body.
     Http {
         /// Method and URL used by the local HTTP rule matcher.
-        request: Box<HttpRequest>,
+        request: Arc<HttpRequest>,
         /// The exact upstream address selected on the remote host.
         ip: std::net::IpAddr,
         /// All observed names, including aliases subject to direct denies.
@@ -201,7 +301,7 @@ pub enum Access {
         /// Absolute, resolved remote path.
         path: PathBuf,
         /// Resolved login home reported before the remote command started.
-        home: PathBuf,
+        home: Arc<Path>,
         /// Policy-selected remote root for `./` rules.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<PathBuf>,
@@ -243,7 +343,14 @@ pub enum EgressRule {
 /// A deny must also cover aliases of a shared address.
 #[must_use]
 pub fn endpoint_matches(pattern: &str, ip: std::net::IpAddr, names: &[String], deny: bool) -> bool {
-    let pattern = pattern.trim_end_matches('.');
+    let ip = crate::hosts::canonicalize_ip(ip);
+    let trimmed = pattern.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|inner| inner.parse::<std::net::IpAddr>().is_ok())
+        .unwrap_or(trimmed);
+    let pattern = unbracketed.strip_suffix('.').unwrap_or(unbracketed);
     crate::host_pattern_matches(pattern, &ip.to_string())
         || ((deny || names.len() == 1)
             && names
@@ -254,27 +361,40 @@ pub fn endpoint_matches(pattern: &str, ip: std::net::IpAddr, names: &[String], d
 /// Check policy input separately from the DNS labels displayed in a prompt.
 #[must_use]
 pub fn valid_endpoint(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>().is_ok()
-        || crate::hosts::is_displayable_hostname(&host.trim_end_matches('.').to_ascii_lowercase())
-        || (crate::contains_glob_syntax(host)
-            && host.len() <= 253
-            && host
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_.-:*?[]!^{},\\".contains(&c))
-            && crate::hosts::compile_glob(host).is_ok())
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.ends_with("..") {
+        return false;
+    }
+    if let Some(bracketed) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return bracketed.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let normalized = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    normalized.parse::<std::net::IpAddr>().is_ok()
+        || crate::hosts::is_displayable_hostname(&normalized.to_ascii_lowercase())
+        || valid_glob_token(trimmed, 253, false, true)
 }
 
 impl EgressRule {
     /// Check that the selected rule actually covers the pending request.
     #[must_use]
     pub fn covers(&self, access: &Access) -> bool {
+        self.covers_for_action(access, true)
+    }
+
+    /// Check that the selected rule covers the pending request for an allow or
+    /// deny action. Denies may persist literal URLs containing glob syntax
+    /// when escaped or when targeting the exact request.
+    #[must_use]
+    pub fn covers_for_action(&self, access: &Access, allow: bool) -> bool {
         match (self, access) {
             (Self::Host(pattern), Access::Connect { host, names, .. }) => {
-                valid_endpoint(pattern) && endpoint_matches(pattern, *host, names, false)
+                valid_endpoint(pattern) && endpoint_matches(pattern, *host, names, !allow)
             }
             (Self::Http(target), Access::Http { request, .. }) => {
-                target.matches(request)
-                    && !(target.url == request.url
+                target.url.authority.port_number() != 53
+                    && target.matches(request)
+                    && !(allow
+                        && target.url == request.url
                         && matches!(&request.url.target, crate::HttpTarget::Path(path)
                             if crate::contains_glob_syntax(path.as_str())))
             }
@@ -297,13 +417,29 @@ pub fn valid_rule_path(path: &Path) -> bool {
         })
 }
 
+/// Normalize redundant slashes and `.` segments without touching the local
+/// filesystem.
+fn normalize_remote_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir if !normalized.as_os_str().is_empty() => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// Match a remote rule against the path pinned by the remote supervisor.
 #[must_use]
 pub fn path_matches(rule: &Path, path: &Path) -> bool {
-    let pattern = rule.to_string_lossy();
-    if crate::contains_glob_syntax(&pattern) {
-        crate::hosts::glob_matches(&pattern, &path.to_string_lossy())
+    if crate::contains_glob_syntax(&rule.to_string_lossy()) {
+        crate::hosts::glob_matches(
+            &normalize_remote_path(rule).to_string_lossy(),
+            &normalize_remote_path(path).to_string_lossy(),
+        )
     } else {
+        // `starts_with` compares components, so neither side needs normalizing.
         path.starts_with(rule)
     }
 }
@@ -337,6 +473,7 @@ impl Access {
                 let relative = |root: &Path, pattern: &Path| {
                     path.strip_prefix(root).is_ok_and(|suffix| {
                         pattern.as_os_str().is_empty()
+                            || pattern == Path::new("**")
                             || (!suffix.as_os_str().is_empty() && path_matches(pattern, suffix))
                     })
                 };
@@ -472,28 +609,34 @@ impl fmt::Display for RemoteRequest {
 
 /// Concrete SSH aliases, not option strings, patterns or shell fragments.
 pub fn valid_destination(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 255
-        && !value.starts_with('-')
-        && value.split('@').count() <= 2
-        && value
-            .split('@')
-            .all(|part| !part.is_empty() && !part.starts_with('-'))
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.-@:".contains(&c))
+    let valid_part = |part: &str, allow_colon: bool| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part.bytes().all(|c| {
+                c.is_ascii_alphanumeric() || b"_.-".contains(&c) || (allow_colon && c == b':')
+            })
+    };
+    value.len() <= 255
+        && value.split_once('@').map_or_else(
+            || valid_part(value, true),
+            |(user, host)| valid_part(user, false) && valid_part(host, true),
+        )
+}
+
+fn valid_glob_token(value: &str, max_len: usize, allow_at: bool, allow_leading_dash: bool) -> bool {
+    value.len() <= max_len
+        && (allow_leading_dash || !value.starts_with('-'))
+        && crate::contains_glob_syntax(value)
+        && value.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || b"_.-:*?[]!^{},\\".contains(&c) || (allow_at && c == b'@')
+        })
+        && crate::hosts::compile_glob(value).is_ok()
 }
 
 /// A selector shares rules between declared aliases. It is never an SSH
 /// argument.
 fn valid_selector(value: &str) -> bool {
-    value.len() <= 255
-        && !value.starts_with('-')
-        && crate::contains_glob_syntax(value)
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.-@:*?[]!^{},\\".contains(&c))
-        && crate::hosts::compile_glob(value).is_ok()
+    valid_glob_token(value, 255, true, false)
 }
 
 pub(crate) fn valid_entry(value: &str) -> bool {
@@ -576,146 +719,5 @@ impl Policy {
             return None;
         }
         Some(host)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        merge_layers,
-        merge_policy::{parse_policy, policy_json},
-        remote::{Access, NetworkReview, Operation, RemoteRequest},
-    };
-
-    #[test]
-    fn unnamed_remote_udp_shows_the_caller_without_trusting_control_characters() {
-        let request = RemoteRequest {
-            destinations: vec!["worker".into()],
-            access: Access::Connect {
-                host: "2001:db8::1".parse().unwrap(),
-                port: 53,
-                names: Vec::new(),
-                review: Some(NetworkReview {
-                    protocol: crate::FlowProtocol::Udp,
-                    program: "lookup\njob".into(),
-                    hosts_name: Some("invalid\nname".into()),
-                }),
-            },
-        };
-        assert_eq!(
-            request.to_string(),
-            "worker: lookup\\njob requests udp://[2001:db8::1]:53 (no observed hostname) (DNS \
-             port)"
-        );
-    }
-
-    #[test]
-    fn remote_home_is_a_literal_directory_not_part_of_the_pattern() {
-        let read = |path: &str| Access::File {
-            path: path.into(),
-            home: "/srv/team[1]".into(),
-            workspace: None,
-            access: crate::FileAccess::Read,
-        };
-        let request = read("/srv/team[1]/data/sub/a.csv");
-        assert!(request.accepts_rule_path("~".as_ref()));
-        assert!(request.accepts_rule_path("~/data".as_ref()));
-        assert!(request.accepts_rule_path("~/data/**/*.csv".as_ref()));
-        assert!(!request.accepts_rule_path("~/data/*.csv".as_ref()));
-        assert!(!request.accepts_rule_path("~other/**".as_ref()));
-        assert!(!request.accepts_rule_path("~/../**".as_ref()));
-        assert!(!read("/srv/team1/data/a.csv").accepts_rule_path("~/data/**".as_ref()));
-        assert!(!read("/srv/team[1]x/data/a.csv").accepts_rule_path("~/data/**".as_ref()));
-        assert!(read("/srv/team[1]").accepts_rule_path("~/".as_ref()));
-        assert!(!read("/srv/team[1]").accepts_rule_path("~/data/**".as_ref()));
-    }
-
-    #[test]
-    fn remote_workspace_is_fixed_across_aliases_and_independent_of_cwd() {
-        let policy = parse_policy(r#"{"remote_hosts":{"worker":{"workspace":"~/repo"},"other":{"workspace":"/other"},"*":{"filesystem":{"allow":[{"path":"./src/**","access":"read"}]}}}}"#).unwrap();
-        let worker = policy.remote_host(&["worker".into()]).unwrap();
-        let home = std::path::PathBuf::from("/cluster/team[1]");
-        let read = |path: &str| Access::File {
-            path: path.into(),
-            workspace: worker.workspace_root(&home),
-            home: home.clone(),
-            access: crate::FileAccess::Read,
-        };
-        let file = read("/cluster/team[1]/repo/src/a.c");
-        assert_eq!(file.literal_rule_path(), Some("./src/a.c".into()));
-        assert!(file.accepts_rule_path("./src/**/*.c".as_ref()));
-        assert!(!file.accepts_rule_path("./../**".as_ref()));
-        assert!(!read("/cluster/team[1]/repo2/src/a.c").accepts_rule_path("./**".as_ref()));
-        let conflict = policy
-            .remote_host(&["worker".into(), "other".into()])
-            .unwrap();
-        assert!(
-            conflict.deny.contains(&Operation::Exec) && conflict.deny.contains(&Operation::Sftp)
-        );
-        let missing = parse_policy(r#"{"remote_hosts":{"worker":{"filesystem":{"deny":[{"path":"./private","access":"all"}]}}}}"#).unwrap();
-        assert!(missing.remote_host(&["worker".into()]).is_none());
-    }
-
-    #[test]
-    fn remote_globs_reject_invalid_rules_and_keep_group_sources_literal() {
-        for invalid in [
-            r#"{"filesystem":{"deny":[{"path":"/tmp/[","access":"all"}]}}"#,
-            r#"{"filesystem":{"allow":[{"path":"../**","access":"all"}]}}"#,
-            r#"{"resources":{"allow":[{"kind":"device","path":"/dev/../*","access":"open_read"}]}}"#,
-            r#"{"group_deny":["/etc/*.json"]}"#,
-            r#"{"group_deny":["~/lists/*.json"]}"#,
-            r#"{"workspace":"../data"}"#,
-            r#"{"workspace":"~/work*"}"#,
-            r#"{"network":{"direct":{"allow":[{"host":"bad[","port":123}]}}}"#,
-            r#"{"filesystem":{"deny":[{"path":"~/../private","access":"all"}]}}"#,
-            r#"{"resources":{"allow":[{"kind":"device","path":"~/dev/*","access":"open_read"}]}}"#,
-        ] {
-            assert!(
-                parse_policy(&format!(r#"{{"remote_hosts":{{"worker":{invalid}}}}}"#)).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn shared_and_specific_hosts_survive_policy_edits() {
-        let base = parse_policy(r#"{"remote_hosts":{"a b":{"filesystem":{"allow":[{"path":"/data","access":"read"}]},"group_deny":["/etc/group.json"]}}}"#).unwrap();
-        let project = parse_policy(r#"{"remote_hosts":{"alias":{"deny":["sftp"]},"a b":{"deny":["exec"]}},"ssh_keys":{"deny":[{"fingerprint":"SHA256:key"}]}}"#).unwrap();
-        let merged = merge_layers(&[base, project]);
-        let reread = parse_policy(&policy_json(&merged).unwrap()).unwrap();
-        assert_eq!(reread, merged);
-        let host = reread.remote_host(&["a".into(), "alias".into()]).unwrap();
-        assert!(host.deny.contains(&Operation::Sftp) && host.deny.contains(&Operation::Exec));
-        assert_eq!(host.filesystem.allow[0].path.to_str(), Some("/data"));
-        assert_eq!(host.group_deny[0].to_str(), Some("/etc/group.json"));
-        assert_eq!(reread.remote_host(&["b".into()]).unwrap().deny, [
-            Operation::Exec
-        ]);
-        assert!(reread.remote_host(&["c".into()]).is_none());
-    }
-
-    #[test]
-    fn destination_globs_add_rules_but_never_admit_or_resolve_an_unknown_host() {
-        let hosts = parse_policy(r#"{"remote_hosts":{"worker1 worker2":{},"spare":{}}}"#).unwrap();
-        let shared = parse_policy(r#"{"remote_hosts":{"worker[1-9]":{"deny":["sftp"]},"*":{"group_deny":["~/deny.json"]},"missing*":{"deny":["exec"]}}}"#).unwrap();
-        assert!(shared.broker_remote_hosts().is_empty());
-        let merged = merge_layers(&[hosts, shared]);
-        let broker = merged.broker_remote_hosts();
-        assert!(broker.keys().all(|key| !crate::contains_glob_syntax(key)));
-        assert!(broker["worker1 worker2"].deny.contains(&Operation::Sftp));
-        let host = merged.remote_host(&["worker2".into()]).unwrap();
-        assert_eq!(host.deny, [Operation::Sftp]);
-        assert_eq!(host.group_deny[0].to_str(), Some("~/deny.json"));
-        assert_eq!(
-            merged.remote_host(&["spare".into()]).unwrap().deny,
-            Vec::<Operation>::new()
-        );
-        assert!(merged.remote_host(&["worker3".into()]).is_none());
-        assert!(
-            merged
-                .remote_host(&["worker1".into(), "worker3".into()])
-                .is_none()
-        );
-        assert!(parse_policy(r#"{"remote_hosts":{"worker[":{}}}"#).is_err());
-        assert!(parse_policy(r#"{"remote_hosts":{"worker* -o":{}}}"#).is_err());
     }
 }

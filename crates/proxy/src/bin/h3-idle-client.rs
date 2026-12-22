@@ -19,7 +19,6 @@ use std::{
 
 use bytes::Bytes;
 use clap::Parser;
-use rustls::pki_types::pem::PemObject;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -62,12 +61,7 @@ fn client_endpoint(
     remote: &SocketAddr,
     idle_timeout_secs: u32,
 ) -> Result<quinn::Endpoint, Failure> {
-    let mut roots = rustls::RootCertStore::empty();
-
-    for certificate in rustls::pki_types::CertificateDer::pem_file_iter(ca_file)? {
-        roots.add(certificate?)?;
-    }
-
+    let roots = agent_sandbox_proxy::remote::load_root_cert_store(ca_file)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)

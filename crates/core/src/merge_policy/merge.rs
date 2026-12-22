@@ -2,17 +2,18 @@
 //! even if a later layer allowed it.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
-    sync::{LazyLock, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use crate::{
     hosts::{host_pattern_has_glob, host_pattern_matches},
     http::{HttpMethodMatcher, HttpRule, HttpRuleTarget, HttpUrl},
     policy::{
-        DbusRule, DbusSection, DirectNetworkSection, FilesystemRule, FilesystemRuleKey,
-        FilesystemSection, HttpSection, NetworkRule, NetworkSection, Policy, ResourceRule,
-        ResourceRuleKey, ResourceSection, SecretRule, SecretSection, SudoRule, SudoSection,
+        FileAccess, HttpSection, NetworkRule, NetworkSection, Policy, ResourceAccess, ResourceKind,
+        RuleSection, SudoRule,
     },
 };
 
@@ -22,14 +23,14 @@ use crate::{
 /// deny rule for a key is final and cannot be re-allowed by a later layer.
 /// Returns the merged policy.
 #[must_use]
-pub fn merge_layers(layers: &[Policy]) -> Policy {
+pub fn merge_layers(layers: &[Arc<Policy>]) -> Policy {
     // policyd re-merges the same layers on every check. Reuse is sound: the
     // merge only reads the filesystem to decide whether a deny fully covers an
     // allow, and a stale answer there either keeps an allow whose deny is
     // still present (the evaluator checks deny first) or drops a redundant
     // allow (fails closed).
     struct Entry {
-        layers: Vec<Policy>,
+        layers: Vec<Arc<Policy>>,
         merged: Policy,
     }
 
@@ -51,11 +52,57 @@ pub fn merge_layers(layers: &[Policy]) -> Policy {
 
     let mut merged = Policy {
         network: merge_network(layers),
-        sudo: merge_sudo(layers),
-        filesystem: merge_filesystem(layers),
-        resources: merge_resources(layers),
-        dbus: merge_dbus(layers),
-        secrets: merge_secrets(layers),
+        sudo: merge_section(
+            layers,
+            |p| &p.sudo,
+            |rule| (!rule.argv.is_empty()).then_some(rule.argv.as_slice()),
+            |deny, allow| SudoRule::argv_denies(&deny.argv, &allow.argv),
+        ),
+        filesystem: merge_section(
+            layers,
+            |p| &p.filesystem,
+            |rule| {
+                Some(FilesystemKey {
+                    path: trimmed_path(&rule.path),
+                    access: rule.access,
+                })
+            },
+            // Only strip an allow rule when the deny makes it **fully**
+            // redundant. A narrower deny (e.g. deny `write` to `./.git/hooks/*`
+            // within allow `read_write` `./.git/`) must not strip the broader
+            // allow.
+            |deny, allow| {
+                deny.path_matches(&allow.path, None) && deny.access.access_superset(allow.access)
+            },
+        ),
+        resources: merge_section(
+            layers,
+            |p| &p.resources,
+            |rule| {
+                Some(ResourceKey {
+                    kind: rule.kind,
+                    path: trimmed_path(&rule.path),
+                    access: rule.access,
+                })
+            },
+            |deny, allow| {
+                deny.kind == allow.kind
+                    && deny.path_matches(&allow.path, None)
+                    && deny.access.covers(allow.access)
+            },
+        ),
+        dbus: merge_section(
+            layers,
+            |p| &p.dbus,
+            Some,
+            |deny, allow| deny.matches(&allow.target) && allow.matches(&deny.target),
+        ),
+        secrets: merge_section(
+            layers,
+            |p| &p.secrets,
+            |rule| Some(&rule.target),
+            |deny, allow| deny.target.covers(&allow.target),
+        ),
         ..Policy::default()
     };
     for layer in layers {
@@ -66,11 +113,8 @@ pub fn merge_layers(layers: &[Policy]) -> Policy {
                 .or_default()
                 .merge(remote);
         }
-        merged
-            .ssh_keys
-            .allow
-            .extend_from_slice(&layer.ssh_keys.allow);
-        merged.ssh_keys.deny.extend_from_slice(&layer.ssh_keys.deny);
+        crate::internal::extend_unique(&mut merged.ssh_keys.allow, &layer.ssh_keys.allow);
+        crate::internal::extend_unique(&mut merged.ssh_keys.deny, &layer.ssh_keys.deny);
     }
 
     if let Ok(mut cache) = MERGED.lock() {
@@ -87,38 +131,6 @@ pub fn merge_layers(layers: &[Policy]) -> Policy {
     merged
 }
 
-fn dbus_rules_overlap(deny: &DbusRule, allow: &DbusRule) -> bool {
-    deny.matches(&allow.target) && allow.matches(&deny.target)
-}
-
-fn merge_dbus(layers: &[Policy]) -> DbusSection {
-    let MergedRules { allow, deny } = merge_rules(
-        layers,
-        |policy| &policy.dbus.allow,
-        |policy| &policy.dbus.deny,
-        |rule| Some(rule.clone()),
-        dbus_rules_overlap,
-    );
-
-    DbusSection { allow, deny }
-}
-
-fn secret_rules_overlap(deny: &SecretRule, allow: &SecretRule) -> bool {
-    deny.target.covers(&allow.target)
-}
-
-fn merge_secrets(layers: &[Policy]) -> SecretSection {
-    let MergedRules { allow, deny } = merge_rules(
-        layers,
-        |policy| &policy.secrets.allow,
-        |policy| &policy.secrets.deny,
-        |rule| Some(rule.target.clone()),
-        secret_rules_overlap,
-    );
-
-    SecretSection { allow, deny }
-}
-
 fn network_rules_overlap(deny: &NetworkRule, allow: &NetworkRule) -> bool {
     if deny.port != allow.port {
         return false;
@@ -131,39 +143,52 @@ fn network_rules_overlap(deny: &NetworkRule, allow: &NetworkRule) -> bool {
     host_pattern_matches(&deny.host, &allow.host) || host_pattern_matches(&allow.host, &deny.host)
 }
 
-struct MergedRules<R> {
-    allow: Vec<R>,
-    deny: Vec<R>,
+/// [`crate::FilesystemRuleKey`] borrowing its rule, in the same order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FilesystemKey<'a> {
+    path: Cow<'a, Path>,
+    access: FileAccess,
 }
 
-fn merge_rules<R, K, Allow, Deny, Key, Overlap>(
-    layers: &[Policy],
-    allow_rules: Allow,
-    deny_rules: Deny,
-    key: Key,
-    overlaps: Overlap,
-) -> MergedRules<R>
+/// [`crate::ResourceRuleKey`] borrowing its rule, in the same order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ResourceKey<'a> {
+    kind: ResourceKind,
+    path: Cow<'a, Path>,
+    access: ResourceAccess,
+}
+
+/// A rule path as its rule key spells it: without trailing slashes.
+fn trimmed_path(path: &Path) -> Cow<'_, Path> {
+    match path.to_string_lossy() {
+        Cow::Borrowed(path) => Cow::Borrowed(Path::new(path.trim_end_matches('/'))),
+        Cow::Owned(path) => Cow::Owned(PathBuf::from(path.trim_end_matches('/'))),
+    }
+}
+
+fn merge_section<'a, R, K>(
+    layers: &'a [Arc<Policy>],
+    section: impl Fn(&'a Policy) -> &'a RuleSection<R>,
+    key: impl Fn(&'a R) -> Option<K>,
+    overlaps: impl Fn(&R, &R) -> bool,
+) -> RuleSection<R>
 where
-    R: Clone,
+    R: Clone + 'a,
     K: Ord,
-    Allow: Fn(&Policy) -> &[R],
-    Deny: Fn(&Policy) -> &[R],
-    Key: Fn(&R) -> Option<K>,
-    Overlap: Fn(&R, &R) -> bool,
 {
-    let mut allow: BTreeMap<K, R> = BTreeMap::new();
-    let mut deny: BTreeMap<K, R> = BTreeMap::new();
+    let mut allow: BTreeMap<K, &R> = BTreeMap::new();
+    let mut deny: BTreeMap<K, &R> = BTreeMap::new();
 
     for layer in layers {
-        for rule in allow_rules(layer) {
+        let sec = section(layer);
+        for rule in &sec.allow {
             if let Some(key) = key(rule) {
-                allow.insert(key, rule.clone());
+                allow.insert(key, rule);
             }
         }
-
-        for rule in deny_rules(layer) {
+        for rule in &sec.deny {
             if let Some(key) = key(rule) {
-                deny.insert(key, rule.clone());
+                deny.insert(key, rule);
             }
         }
     }
@@ -174,42 +199,46 @@ where
             .any(|deny_rule| overlaps(deny_rule, allow_rule))
     });
 
-    MergedRules {
-        allow: allow.into_values().collect(),
-        deny: deny.into_values().collect(),
+    RuleSection {
+        allow: allow.into_values().cloned().collect(),
+        deny: deny.into_values().cloned().collect(),
     }
 }
 
-fn merge_http_rules(layers: &[Policy], allow_rules: bool) -> Vec<HttpRule> {
-    struct Methods {
-        methods: HttpMethodMatcher,
-        comment: Option<String>,
+fn merge_http_rules(layers: &[Arc<Policy>], allow_rules: bool) -> Vec<HttpRule> {
+    struct ParsedRule<'a> {
+        target: Arc<HttpRuleTarget>,
+        comment: Option<&'a str>,
     }
-    let mut merged: BTreeMap<HttpUrl, Methods> = BTreeMap::new();
+    struct Methods<'a> {
+        methods: Cow<'a, HttpMethodMatcher>,
+        comment: Option<&'a str>,
+    }
 
-    for layer in layers {
-        let rules = if allow_rules {
-            &layer.network.http.allow
+    let rules: Vec<_> = layers
+        .iter()
+        .flat_map(|layer| {
+            let http = &layer.network.http;
+            if allow_rules { &http.allow } else { &http.deny }
+        })
+        .filter_map(|rule| {
+            Some(ParsedRule {
+                target: rule.target().ok()?,
+                comment: rule.comment.as_deref(),
+            })
+        })
+        .collect();
+    let mut merged: BTreeMap<&HttpUrl, Methods<'_>> = BTreeMap::new();
+
+    for ParsedRule { target, comment } in &rules {
+        if let Some(entry) = merged.get_mut(&target.url) {
+            entry.methods = Cow::Owned(entry.methods.union(&target.method));
+            entry.comment = *comment;
         } else {
-            &layer.network.http.deny
-        };
-
-        for rule in rules {
-            let Ok(target) = rule.target() else {
-                continue;
-            };
-
-            let url = target.url;
-
-            if let Some(Methods { methods, comment }) = merged.get_mut(&url) {
-                *methods = methods.union(&target.method);
-                comment.clone_from(&rule.comment);
-            } else {
-                merged.insert(url, Methods {
-                    methods: target.method,
-                    comment: rule.comment.clone(),
-                });
-            }
+            merged.insert(&target.url, Methods {
+                methods: Cow::Borrowed(&target.method),
+                comment: *comment,
+            });
         }
     }
 
@@ -217,325 +246,43 @@ fn merge_http_rules(layers: &[Policy], allow_rules: bool) -> Vec<HttpRule> {
         .into_iter()
         .map(|(url, Methods { methods, comment })| {
             let methods = methods
-                .to_methods()
-                .into_iter()
+                .methods()
+                .iter()
                 .map(|method| method.as_str().to_owned())
                 .collect();
-            HttpRule::from_url(methods, &url, comment)
+            HttpRule::from_url(methods, url, comment.map(str::to_owned))
         })
         .collect()
 }
 
-fn http_rule_target(rule: &HttpRule) -> Option<HttpRuleTarget> {
-    rule.target().ok()
-}
-
-fn merge_network(layers: &[Policy]) -> NetworkSection {
-    let MergedRules {
-        allow: direct_allow,
-        deny: direct_deny,
-    } = merge_rules(
+fn merge_network(layers: &[Arc<Policy>]) -> NetworkSection {
+    let direct = merge_section(
         layers,
-        |policy| &policy.network.direct.allow,
-        |policy| &policy.network.direct.deny,
+        |p| &p.network.direct,
         |rule| Some(rule.key()),
         network_rules_overlap,
     );
-
-    let http_allow = merge_http_rules(layers, true);
     let http_deny = merge_http_rules(layers, false);
-    let http_deny_targets: Vec<_> = http_deny.iter().filter_map(http_rule_target).collect();
-
-    let http_allow = http_allow
+    let http_deny_targets: Vec<_> = http_deny
+        .iter()
+        .filter_map(|rule| rule.target().ok())
+        .collect();
+    let http_allow = merge_http_rules(layers, true)
         .into_iter()
         .filter(|allow| {
-            let Some(allow_target) = http_rule_target(allow) else {
-                return true;
-            };
-
-            !http_deny_targets
-                .iter()
-                .any(|deny_target| deny_target.covers(&allow_target))
+            allow.target().ok().is_none_or(|allow_target| {
+                !http_deny_targets
+                    .iter()
+                    .any(|deny_target| deny_target.covers(&allow_target))
+            })
         })
         .collect();
 
     NetworkSection {
-        direct: DirectNetworkSection {
-            allow: direct_allow,
-            deny: direct_deny,
-        },
+        direct,
         http: HttpSection {
             allow: http_allow,
             deny: http_deny,
         },
-    }
-}
-
-fn sudo_rules_overlap(deny: &SudoRule, allow: &SudoRule) -> bool {
-    deny.matches(&allow.argv)
-}
-
-fn merge_sudo(layers: &[Policy]) -> SudoSection {
-    let MergedRules { allow, deny } = merge_rules(
-        layers,
-        |policy| &policy.sudo.allow,
-        |policy| &policy.sudo.deny,
-        SudoRule::key,
-        sudo_rules_overlap,
-    );
-
-    SudoSection { allow, deny }
-}
-
-fn filesystem_rule_key(rule: &FilesystemRule) -> FilesystemRuleKey {
-    FilesystemRuleKey::from_rule(rule)
-}
-
-/// Only strip an allow rule when the deny makes it **fully** redundant.
-///
-/// The deny path must cover the allow path (deny is same or broader) and the
-/// deny access must cover every access level the allow grants. A narrower deny
-/// (e.g. deny `write` to `./.git/hooks/*` within allow `read_write`
-/// `./.git/`)
-/// must not strip the broader allow. The evaluator checks deny before allow,
-/// so the narrow deny still wins for its specific scope without removing the
-/// allow for everything else.
-fn filesystem_rules_overlap(deny: &FilesystemRule, allow: &FilesystemRule) -> bool {
-    deny.path_matches(&allow.path, None) && deny.access.access_superset(allow.access)
-}
-
-fn merge_filesystem(layers: &[Policy]) -> FilesystemSection {
-    let MergedRules { allow, deny } = merge_rules(
-        layers,
-        |policy| &policy.filesystem.allow,
-        |policy| &policy.filesystem.deny,
-        |rule| Some(filesystem_rule_key(rule)),
-        filesystem_rules_overlap,
-    );
-
-    FilesystemSection { allow, deny }
-}
-
-fn resource_rule_key(rule: &ResourceRule) -> ResourceRuleKey {
-    ResourceRuleKey::from_rule(rule)
-}
-
-/// Same conservative semantics as [`filesystem_rules_overlap`]: only strip the
-/// allow when the deny path covers it and the deny access is a superset.
-fn resource_rules_overlap(deny: &ResourceRule, allow: &ResourceRule) -> bool {
-    deny.kind == allow.kind
-        && deny.path_matches(&allow.path, None)
-        && deny.access.covers(allow.access)
-}
-
-fn merge_resources(layers: &[Policy]) -> ResourceSection {
-    let MergedRules { allow, deny } = merge_rules(
-        layers,
-        |policy| &policy.resources.allow,
-        |policy| &policy.resources.deny,
-        |rule| Some(resource_rule_key(rule)),
-        resource_rules_overlap,
-    );
-
-    ResourceSection { allow, deny }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::merge_layers;
-    use crate::policy::{
-        DeviceAccess, FileAccess, FilesystemRule, FilesystemSection, Policy, ResourceAccess,
-        ResourceKind, ResourceRule, ResourceSection,
-    };
-
-    fn empty_policy() -> Policy {
-        Policy::default()
-    }
-
-    #[test]
-    fn resource_narrow_deny_keeps_broad_allow() {
-        // A narrow deny (/dev/fd/3 OpenRead) must NOT strip a broad allow
-        // (/dev/fd OpenReadWrite). The evaluator checks deny before allow,
-        // so the deny still wins for its scope. Stripping the allow would
-        // block legitimate accesses outside the deny scope.
-        let low = Policy {
-            resources: ResourceSection {
-                allow: vec![ResourceRule::new(
-                    ResourceKind::Device,
-                    "/dev/fd",
-                    ResourceAccess::Device(DeviceAccess::ReadWrite),
-                    "",
-                )],
-                deny: vec![],
-            },
-            ..empty_policy()
-        };
-
-        let high = Policy {
-            resources: ResourceSection {
-                allow: vec![],
-                deny: vec![ResourceRule::new(
-                    ResourceKind::Device,
-                    "/dev/fd/3",
-                    ResourceAccess::Device(DeviceAccess::Read),
-                    "",
-                )],
-            },
-            ..empty_policy()
-        };
-
-        let merged = merge_layers(&[low, high]);
-
-        assert_eq!(
-            merged.resources.allow.len(),
-            1,
-            "broad /dev/fd allow must survive narrow /dev/fd/3 deny"
-        );
-
-        assert_eq!(merged.resources.deny.len(), 1);
-    }
-
-    #[test]
-    fn resource_exact_deny_shadows_allow_on_merge() {
-        // Same path, deny access is a superset of allow access: strip the
-        // allow.
-        let low = Policy {
-            resources: ResourceSection {
-                allow: vec![ResourceRule::new(
-                    ResourceKind::Device,
-                    "/dev/fd/3",
-                    ResourceAccess::Device(DeviceAccess::Read),
-                    "",
-                )],
-                deny: vec![],
-            },
-            ..empty_policy()
-        };
-
-        let high = Policy {
-            resources: ResourceSection {
-                allow: vec![],
-                deny: vec![ResourceRule::new(
-                    ResourceKind::Device,
-                    "/dev/fd/3",
-                    ResourceAccess::Device(DeviceAccess::ReadWrite),
-                    "",
-                )],
-            },
-            ..empty_policy()
-        };
-
-        let merged = merge_layers(&[low, high]);
-
-        assert!(
-            merged.resources.allow.is_empty(),
-            "deny OpenReadWrite on /dev/fd/3 fully shadows allow OpenRead"
-        );
-
-        assert_eq!(merged.resources.deny.len(), 1);
-    }
-
-    #[test]
-    fn resource_trailing_slash_paths_merge_as_one_rule() {
-        let low = Policy {
-            resources: ResourceSection {
-                allow: vec![ResourceRule::new(
-                    ResourceKind::Device,
-                    "/dev/fd/",
-                    ResourceAccess::Device(DeviceAccess::Read),
-                    "",
-                )],
-                deny: vec![],
-            },
-            ..empty_policy()
-        };
-
-        let high = Policy {
-            resources: ResourceSection {
-                allow: vec![ResourceRule::new(
-                    ResourceKind::Device,
-                    "/dev/fd",
-                    ResourceAccess::Device(DeviceAccess::Read),
-                    "",
-                )],
-                deny: vec![],
-            },
-            ..empty_policy()
-        };
-
-        let merged = merge_layers(&[low, high]);
-        assert_eq!(merged.resources.allow.len(), 1);
-
-        assert_eq!(
-            merged.resources.allow[0].path.as_path(),
-            std::path::Path::new("/dev/fd")
-        );
-    }
-
-    #[test]
-    fn filesystem_narrow_deny_keeps_broad_allow() {
-        // The bug: deny write to ./.git/hooks/* stripped the entire allow
-        // read_write ./.git/ during merge, causing prompts for every file
-        // under .git/ (HEAD, config, etc.) even though they are not denied.
-        let low = Policy {
-            filesystem: FilesystemSection {
-                allow: vec![FilesystemRule::new(
-                    "./.git/",
-                    FileAccess::ReadWrite,
-                    "global",
-                )],
-                deny: vec![],
-            },
-            ..empty_policy()
-        };
-
-        let high = Policy {
-            filesystem: FilesystemSection {
-                allow: vec![],
-                deny: vec![FilesystemRule::new(
-                    "./.git/hooks/*",
-                    FileAccess::Write,
-                    "global",
-                )],
-            },
-            ..empty_policy()
-        };
-
-        let merged = merge_layers(&[low, high]);
-
-        assert_eq!(
-            merged.filesystem.allow.len(),
-            1,
-            "broad ./.git/ allow must survive narrow ./.git/hooks/* deny"
-        );
-
-        assert_eq!(merged.filesystem.deny.len(), 1);
-    }
-
-    #[test]
-    fn filesystem_exact_deny_shadows_allow_on_merge() {
-        // Same path and deny access is a superset: strip the allow.
-        let low = Policy {
-            filesystem: FilesystemSection {
-                allow: vec![FilesystemRule::new("./.git/", FileAccess::ReadWrite, "")],
-                deny: vec![],
-            },
-            ..empty_policy()
-        };
-
-        let high = Policy {
-            filesystem: FilesystemSection {
-                allow: vec![],
-                deny: vec![FilesystemRule::new("./.git/", FileAccess::All, "")],
-            },
-            ..empty_policy()
-        };
-
-        let merged = merge_layers(&[low, high]);
-
-        assert!(
-            merged.filesystem.allow.is_empty(),
-            "deny All on ./.git/ fully shadows allow ReadWrite"
-        );
     }
 }

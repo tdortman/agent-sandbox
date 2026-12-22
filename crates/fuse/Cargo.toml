@@ -22,9 +22,5 @@ rustix = { workspace = true, features = ["fs", "mount", "process", "stdio", "thr
 serde_json.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-nix = { workspace = true, features = ["pthread", "signal"] }
-tempfile.workspace = true
-
 [lints]
 workspace = true

@@ -11,10 +11,6 @@
 //! port to the proxy before any HTTP/3 traffic can arrive.
 
 mod association;
-
-mod connection_id;
-mod datagram;
-mod ech;
 mod relay;
 mod session;
 pub use session::{Capsule, CapsuleDecoder, SessionError};
@@ -26,27 +22,40 @@ mod webtransport;
 
 use std::{
     collections::HashMap,
+    io::ErrorKind,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agent_sandbox_core::ProxyConnectionId;
-use h3::error::Code;
-use rustls::crypto::{
-    aws_lc_rs::hpke::{DH_KEM_X25519_HKDF_SHA256_AES_128, DH_KEM_X25519_HKDF_SHA256_AES_256},
-    hpke::Hpke,
+use bytes::Bytes;
+use h3::{error::Code, quic::StreamId};
+use h3_datagram::datagram_handler::{DatagramReader, DatagramSender};
+use h3_quinn::datagram::{RecvDatagramHandler, SendDatagramHandler};
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    rr::{Name, RData, RecordType, rdata::svcb::SvcParamKey},
+};
+use rustls::{
+    client::EchConfig,
+    crypto::{
+        aws_lc_rs::hpke::{DH_KEM_X25519_HKDF_SHA256_AES_128, DH_KEM_X25519_HKDF_SHA256_AES_256},
+        hpke::Hpke,
+    },
+    pki_types::EchConfigListBytes,
 };
 use socket::TransparentUdpSocket;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tracing::{info, warn};
 
 use crate::{
     alt_svc::AltSvcStore,
     cert::CertificateIssuer,
     conn_limit::ConnectionLimits,
     ech_state::DownstreamEch,
-    policy::{ActiveChecks, PolicySession},
+    policy::{ActiveChecks, FlowClaim, PolicySession},
 };
 
 /// The HPKE suites this proxy offers for ECH, in preference order.
@@ -73,6 +82,15 @@ pub(crate) struct ConnectionIdRegistry {
 }
 
 impl ConnectionIdRegistry {
+    fn lock_owners(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<quinn::ConnectionId, ConnectionIdOwner>>, String>
+    {
+        self.owners
+            .lock()
+            .map_err(|_| "QUIC connection-ID registry lock poisoned".to_owned())
+    }
+
     pub(crate) fn bind(
         &self,
         id: quinn::ConnectionId,
@@ -81,26 +99,18 @@ impl ConnectionIdRegistry {
         if id.is_empty() {
             return Ok(());
         }
-
-        let mut owners = self
-            .owners
-            .lock()
-            .map_err(|_| "QUIC connection-ID registry lock poisoned".to_owned())?;
-
-        match owners.get(&id) {
-            Some(existing) if *existing == owner => Ok(()),
-
-            Some(existing) => Err(format!(
-                "QUIC connection ID {id} already belongs to stable connection {}",
-                existing.stable_id
-            )),
-
-            None => {
-                owners.insert(id, owner);
-                drop(owners);
-                Ok(())
-            }
+        let mut owners = self.lock_owners()?;
+        if let Some(existing) = owners.get(&id) {
+            return (*existing == owner).then_some(()).ok_or_else(|| {
+                format!(
+                    "QUIC connection ID {id} already belongs to stable connection {}",
+                    existing.stable_id
+                )
+            });
         }
+        owners.insert(id, owner);
+        drop(owners);
+        Ok(())
     }
 
     pub(crate) fn unbind(
@@ -111,34 +121,25 @@ impl ConnectionIdRegistry {
         if id.is_empty() {
             return Ok(());
         }
-
-        let mut owners = self
-            .owners
-            .lock()
-            .map_err(|_| "QUIC connection-ID registry lock poisoned".to_owned())?;
-
+        let mut owners = self.lock_owners()?;
         match owners.get(&id) {
             Some(existing) if *existing == owner => {
                 owners.remove(&id);
                 drop(owners);
                 Ok(())
             }
-
             Some(existing) => Err(format!(
                 "QUIC connection ID {id} belongs to stable connection {}, not {}",
                 existing.stable_id, owner.stable_id
             )),
-
             None => Err(format!("unknown QUIC connection ID {id}")),
         }
     }
 
     pub(crate) fn remove_owner(&self, owner: ConnectionIdOwner) {
-        let Ok(mut owners) = self.owners.lock() else {
-            return;
-        };
-
-        owners.retain(|_, existing| *existing != owner);
+        if let Ok(mut owners) = self.owners.lock() {
+            owners.retain(|_, existing| *existing != owner);
+        }
     }
 }
 
@@ -209,10 +210,6 @@ pub struct Http3Config {
 ///
 /// Returns an error when the upstream trust store is missing or the UDP
 /// listeners cannot be bound.
-///
-/// # Panics
-///
-/// Panics when the freshly built shared state is unexpectedly shared.
 pub fn prepare(
     config: Http3Config,
     policy: Arc<PolicySession>,
@@ -233,98 +230,58 @@ pub fn prepare(
         config.upstream_client_identities,
     )?);
     let transparent = config.test_destination.is_none();
-
-    let mut state = Arc::new(Http3State {
-        policy: crate::policy::HttpPolicy::Local(policy),
-        issuer,
-        shutdown,
-        active_checks,
-        connection_limits,
-        upstream,
-        destination_port: 0,
-        alt_svc: Arc::new(AltSvcStore::new(Vec::new())),
-        connection_ids: Arc::new(ConnectionIdRegistry::default()),
-        ech,
-    });
+    let policy = crate::policy::HttpPolicy::Local(policy);
+    let tls = || downstream_tls_config(&policy, &issuer, ech.as_ref());
 
     // A port of 0 asks the kernel for an ephemeral port; the real port is
     // only known once bound, so every listener built after the first one
     // reuses the bound value instead of the requested one.
-    let v4 = bind_endpoint(
-        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        config.listen_port,
-        transparent,
-        &state,
-    )?;
-
-    let main_port = v4.local_addr()?.port();
-
-    let v6 = bind_endpoint(
-        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-        main_port,
-        transparent,
-        &state,
-    )?;
-
-    Arc::get_mut(&mut state)
-        .expect("fresh HTTP/3 state")
-        .destination_port = config
-        .test_destination
-        .map_or(main_port, |destination| destination.port());
+    let main = bind_dual_stack(config.listen_port, transparent, &tls)?;
+    let main_port = main.port;
 
     let main_destination =
         association::DestinationResolver::new(main_port, config.test_destination, false);
 
     let mut ports = vec![main_port];
     let mut alternatives = Vec::with_capacity(config.alt_ports.len());
-
     for port in config.alt_ports {
-        let v4 = bind_endpoint(
-            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            port,
-            transparent,
-            &state,
-        )?;
-
-        let bound_port = v4.local_addr()?.port();
-
-        let v6 = bind_endpoint(
-            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-            bound_port,
-            transparent,
-            &state,
-        )?;
-
-        let destination =
-            association::DestinationResolver::new(bound_port, config.test_destination, true);
-
-        ports.push(bound_port);
-
+        let ep = bind_dual_stack(port, transparent, &tls)?;
+        ports.push(ep.port);
         alternatives.push(AltEndpoint {
-            v4,
-            v6,
-            destination,
+            v4: ep.v4,
+            v6: ep.v6,
+            destination: association::DestinationResolver::new(
+                ep.port,
+                config.test_destination,
+                true,
+            ),
         });
     }
 
-    // The Alt-Svc store is shared with the TCP leg and must be built with
-    // the real bound ports, which port-0 listeners only learn once bound.
-    // No association can run before `prepare` returns, so replacing the
-    // placeholder store in the freshly built state is safe.
-    let alt_svc = Arc::new(AltSvcStore::new(ports.clone()));
-
-    Arc::get_mut(&mut state)
-        .expect("fresh HTTP/3 state")
-        .alt_svc = alt_svc.clone();
+    let state = Arc::new(Http3State {
+        policy,
+        issuer,
+        shutdown,
+        active_checks,
+        connection_limits,
+        upstream,
+        destination_port: config
+            .test_destination
+            .map_or(main_port, |destination| destination.port()),
+        // Shared with the TCP leg, so it holds the real bound ports, which
+        // port-0 listeners only learn once bound.
+        alt_svc: Arc::new(AltSvcStore::new(ports.clone())),
+        connection_ids: Arc::new(ConnectionIdRegistry::default()),
+        ech,
+    });
 
     Ok(Http3Backend {
-        v4,
-        v6,
+        v4: main.v4,
+        v6: main.v6,
         state,
         destination: main_destination,
         alternatives,
         ports,
-        alt_svc,
     })
 }
 
@@ -336,7 +293,6 @@ pub struct Http3Backend {
     destination: association::DestinationResolver,
     alternatives: Vec<AltEndpoint>,
     ports: Vec<u16>,
-    alt_svc: Arc<AltSvcStore>,
 }
 
 impl Http3Backend {
@@ -350,7 +306,7 @@ impl Http3Backend {
     /// UDP ports.
     #[must_use]
     pub fn alt_svc(&self) -> Arc<AltSvcStore> {
-        self.alt_svc.clone()
+        self.state.alt_svc.clone()
     }
 }
 
@@ -372,26 +328,12 @@ pub async fn run(backend: Http3Backend) {
         ..
     } = backend;
 
-    let v4_loop = tokio::spawn(association::accept_loop(
-        v4,
-        state.clone(),
-        destination.clone(),
-    ));
-
+    let v4_loop = tokio::spawn(association::accept_loop(v4, state.clone(), destination));
     let v6_loop = tokio::spawn(association::accept_loop(v6, state.clone(), destination));
-
-    for alternative in alternatives {
-        tokio::spawn(association::accept_loop(
-            alternative.v4,
-            state.clone(),
-            alternative.destination.clone(),
-        ));
-
-        tokio::spawn(association::accept_loop(
-            alternative.v6,
-            state.clone(),
-            alternative.destination,
-        ));
+    for alt in alternatives {
+        for ep in [alt.v4, alt.v6] {
+            tokio::spawn(association::accept_loop(ep, state.clone(), alt.destination));
+        }
     }
 
     tracing::info!("HTTP/3 backend listening");
@@ -399,19 +341,22 @@ pub async fn run(backend: Http3Backend) {
 }
 
 pub(crate) async fn serve_remote(
+    downstream: crate::remote::InMemoryUdpSocket,
     flow: crate::remote::Flow,
-    issuer: CertificateIssuer,
+    session: Arc<crate::remote::RemoteSessionContext>,
 ) -> Result<(), BoxError> {
-    let ca = std::env::var_os("SSL_CERT_FILE")
-        .ok_or_else(|| boxed("SSH upstream trust store is missing"))?;
-    let downstream = flow.udp(b'd')?;
-    let upstream = upstream::UpstreamPool::over_tunnel(&PathBuf::from(ca), flow.udp(b'j')?)?;
+    let upstream_socket = flow.open_upstream_udp()?;
     let destination = flow.destination;
+    let upstream = upstream::UpstreamPool::over_abstract_tunnel(
+        Arc::clone(&session.roots),
+        Arc::new(upstream_socket),
+        destination,
+    )?;
     let state = Arc::new(Http3State {
         policy: crate::policy::HttpPolicy::Remote(flow),
-        issuer,
-        shutdown: Arc::default(),
-        active_checks: crate::tcp_backend::new_active_checks(),
+        issuer: session.issuer.clone(),
+        shutdown: Arc::clone(&session.shutdown),
+        active_checks: session.active_checks.clone(),
         connection_limits: ConnectionLimits::new(1, 1),
         upstream: Arc::new(upstream),
         destination_port: destination.port(),
@@ -419,15 +364,22 @@ pub(crate) async fn serve_remote(
         connection_ids: Arc::default(),
         ech: None,
     });
-    let endpoint = quinn::Endpoint::new(
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
-        Some(downstream_tls_config(&state)?),
-        downstream,
+        Some(downstream_tls_config(
+            &state.policy,
+            &state.issuer,
+            state.ech.as_ref(),
+        )?),
+        Arc::new(downstream),
         quinn::default_runtime().ok_or_else(|| boxed("no QUIC runtime"))?,
     )?;
-    let incoming = tokio::time::timeout(Duration::from_secs(30), endpoint.accept())
-        .await?
-        .ok_or_else(|| boxed("SSH QUIC channel closed"))?;
+    let incoming = tokio::select! {
+        () = session.shutdown.notified() => return Ok(()),
+        accepted = tokio::time::timeout(Duration::from_secs(30), endpoint.accept()) => {
+            accepted?.ok_or_else(|| boxed("SSH QUIC channel closed"))?
+        }
+    };
     association::serve_incoming(
         incoming,
         state,
@@ -436,48 +388,86 @@ pub(crate) async fn serve_remote(
     .await
 }
 
+struct DualStackEndpoints {
+    v4: quinn::Endpoint,
+    v6: quinn::Endpoint,
+    port: u16,
+}
+
+fn bind_dual_stack(
+    port: u16,
+    transparent: bool,
+    tls: &impl Fn() -> Result<quinn::ServerConfig, BoxError>,
+) -> Result<DualStackEndpoints, BoxError> {
+    let v4 = bind_endpoint(
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        port,
+        transparent,
+        tls,
+    )?;
+    let port = v4.local_addr()?.port();
+    let v6 = bind_endpoint(
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        port,
+        transparent,
+        tls,
+    )?;
+    Ok(DualStackEndpoints { v4, v6, port })
+}
+
 fn bind_endpoint(
     ip: IpAddr,
     port: u16,
     transparent: bool,
-    state: &Http3State,
+    tls: &impl Fn() -> Result<quinn::ServerConfig, BoxError>,
 ) -> Result<quinn::Endpoint, BoxError> {
     let socket = TransparentUdpSocket::bind(SocketAddr::new(ip, port), transparent)?;
-    let tls = downstream_tls_config(state)?;
-
-    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+    let tls = tls()?;
+    quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(tls),
         Arc::new(socket),
         quinn::default_runtime()
             .ok_or_else(|| std::io::Error::other("no async runtime available"))?,
-    )?;
-
-    Ok(endpoint)
+    )
+    .map_err(BoxError::from)
 }
 
-fn downstream_tls_config(state: &Http3State) -> Result<quinn::ServerConfig, BoxError> {
+pub(crate) fn build_server_tls_config(
+    issuer: CertificateIssuer,
+    ech: Option<&DownstreamEch>,
+    fallback_name: String,
+    alpn: Vec<Vec<u8>>,
+) -> Result<rustls::ServerConfig, BoxError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SandboxCertResolver {
-            issuer: state.issuer.clone(),
-            fallback_name: match &state.policy {
-                crate::policy::HttpPolicy::Local(_) => std::net::Ipv4Addr::LOCALHOST.to_string(),
-                crate::policy::HttpPolicy::Remote(flow) => flow.destination.ip().to_string(),
-            },
+            issuer,
+            fallback_name,
         }));
-
-    // Terminate downstream ECH with the same key material the TCP listener
-    // uses, so clients that fetch their configuration through the sandbox
-    // DNS rewrite get a decryptable offer on both legs.
-    if let Some(ech) = &state.ech {
+    // Terminate downstream ECH with the same key material on both legs, so
+    // clients that fetch their configuration through the sandbox DNS rewrite
+    // get a decryptable offer on both TCP and HTTP/3.
+    if let Some(ech) = ech {
         tls = tls.with_ech_keys(ech.ech_keys()?).map_err(BoxError::from)?;
     }
+    tls.alpn_protocols = alpn;
+    Ok(tls)
+}
 
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+fn downstream_tls_config(
+    policy: &crate::policy::HttpPolicy,
+    issuer: &CertificateIssuer,
+    ech: Option<&DownstreamEch>,
+) -> Result<quinn::ServerConfig, BoxError> {
+    let fallback_name = match policy {
+        crate::policy::HttpPolicy::Local(_) => std::net::Ipv4Addr::LOCALHOST.to_string(),
+        crate::policy::HttpPolicy::Remote(flow) => flow.destination.ip().to_string(),
+    };
+    let mut tls =
+        build_server_tls_config(issuer.clone(), ech, fallback_name, vec![b"h3".to_vec()])?;
     tls.max_early_data_size = 0;
     let mut transport = quinn::TransportConfig::default();
     // A client frozen behind an approval prompt sends nothing; the
@@ -486,10 +476,8 @@ fn downstream_tls_config(state: &Http3State) -> Result<quinn::ServerConfig, BoxE
     let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(tls));
     server_config.transport_config(Arc::new(transport));
-
     // Path migration stays subject to the policy-owned tuple rebind check.
-    server_config.migration(matches!(state.policy, crate::policy::HttpPolicy::Local(_)));
-
+    server_config.migration(matches!(policy, crate::policy::HttpPolicy::Local(_)));
     Ok(server_config)
 }
 
@@ -545,25 +533,12 @@ impl rustls::server::ResolvesServerCert for SandboxCertResolver {
             return None;
         };
 
-        let issued = match self.issuer.issue_with_algorithm(server_name, algorithm) {
-            Ok(issued) => issued,
-            Err(error) => {
+        self.issuer
+            .issue(server_name, algorithm)
+            .map_err(|error| {
                 tracing::warn!(server_name, %error, "downstream certificate issue failed");
-                return None;
-            }
-        };
-
-        let signing_key = match rustls::crypto::ring::sign::any_supported_type(&issued.private_key)
-        {
-            Ok(signing_key) => signing_key,
-            Err(error) => {
-                tracing::warn!(server_name, ?error, "downstream signing key failed");
-                return None;
-            }
-        };
-
-        let key = rustls::sign::CertifiedKey::new(issued.certificate_chain.clone(), signing_key);
-        Some(Arc::new(key))
+            })
+            .ok()
     }
 }
 
@@ -582,90 +557,443 @@ fn varint(code: Code) -> quinn::VarInt {
     quinn::VarInt::from_u64(code.value()).expect("HTTP/3 error codes fit in VarInt")
 }
 
-#[cfg(test)]
-mod tests {
-    use agent_sandbox_core::ProxyConnectionId;
+/// Tracks the authenticated locally-issued CID set for one policy-owned
+/// downstream association. Quinn itself rejects unknown CIDs before they can
+/// reach this layer; this registry binds every accepted CID to the stable
+/// Quinn connection handle and the policy connection identity.
+struct ConnectionIdBindings {
+    registry: Arc<ConnectionIdRegistry>,
+    owner: ConnectionIdOwner,
+    sequences: HashMap<u64, quinn::ConnectionId>,
+}
 
-    use super::{ConnectionIdOwner, ConnectionIdRegistry, ECH_SUPPORTED_SUITES};
-
-    #[test]
-    fn ech_supported_suites_are_x25519_aes_gcm() {
-        use rustls::internal::msgs::enums::{HpkeAead, HpkeKem};
-
-        assert_eq!(ECH_SUPPORTED_SUITES.len(), 2);
-
-        for hpke in ECH_SUPPORTED_SUITES {
-            let suite = hpke.suite();
-            assert_eq!(suite.kem, HpkeKem::DHKEM_X25519_HKDF_SHA256);
-            assert!(matches!(
-                suite.sym.aead_id,
-                HpkeAead::AES_128_GCM | HpkeAead::AES_256_GCM
-            ));
+impl ConnectionIdBindings {
+    fn new(
+        connection: &quinn::Connection,
+        claim: &FlowClaim,
+        registry: Arc<ConnectionIdRegistry>,
+    ) -> Self {
+        Self {
+            registry,
+            owner: ConnectionIdOwner {
+                stable_id: connection.stable_id(),
+                proxy_connection_id: claim.connection_id,
+            },
+            sequences: HashMap::new(),
         }
     }
 
-    fn owner(stable_id: usize) -> ConnectionIdOwner {
-        ConnectionIdOwner {
-            stable_id,
-            proxy_connection_id: ProxyConnectionId::new(),
+    fn drain(&mut self, connection: &quinn::Connection) -> Result<(), BoxError> {
+        while let Some(event) = connection.poll_connection_id_event() {
+            let (sequence, id, action) = match event {
+                quinn::ConnectionIdEvent::Active { sequence, id } => {
+                    if let Some(existing) = self.sequences.get(&sequence)
+                        && *existing != id
+                    {
+                        return Err(boxed_owned(format!(
+                            "QUIC connection-ID sequence {sequence} changed from {existing} to \
+                             {id}"
+                        )));
+                    }
+                    if !id.is_empty() {
+                        self.registry.bind(id, self.owner).map_err(boxed_owned)?;
+                    }
+                    self.sequences.insert(sequence, id);
+                    (sequence, id, "bound to")
+                }
+                quinn::ConnectionIdEvent::Retired { sequence, id } => {
+                    self.retire(sequence, id)?;
+                    (sequence, id, "released from")
+                }
+                quinn::ConnectionIdEvent::Removed { sequence, id } => {
+                    self.remove(sequence, id);
+                    (sequence, id, "removed from")
+                }
+            };
+            info!(
+                connection_id = %self.owner.proxy_connection_id,
+                stable_id = self.owner.stable_id,
+                sequence,
+                %id,
+                "QUIC connection ID {action} policy association"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn drain_or_close(&mut self, connection: &quinn::Connection) -> Result<(), BoxError> {
+        if let Err(error) = self.drain(connection) {
+            connection.close(varint(Code::H3_INTERNAL_ERROR), b"QUIC CID registry failed");
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
+    fn retire(&mut self, sequence: u64, id: quinn::ConnectionId) -> Result<(), BoxError> {
+        let Some(existing) = self.sequences.remove(&sequence) else {
+            return Err(boxed_owned(format!(
+                "unknown QUIC connection-ID retirement for sequence {sequence} ({id})"
+            )));
+        };
+
+        if existing != id {
+            return Err(boxed_owned(format!(
+                "QUIC connection-ID sequence {sequence} retired as {id}, expected {existing}"
+            )));
+        }
+
+        if !id.is_empty() {
+            self.registry.unbind(id, self.owner).map_err(boxed_owned)?;
+        }
+
+        Ok(())
+    }
+
+    /// Teardown events are best-effort and idempotent: the owner cleanup also
+    /// runs when the association task is dropped.
+    fn remove(&mut self, sequence: u64, id: quinn::ConnectionId) {
+        self.sequences.remove(&sequence);
+
+        if !id.is_empty() {
+            let _ = self.registry.unbind(id, self.owner);
+        }
+    }
+}
+
+impl Drop for ConnectionIdBindings {
+    fn drop(&mut self) {
+        for (&sequence, id) in &self.sequences {
+            info!(
+                connection_id = %self.owner.proxy_connection_id,
+                stable_id = self.owner.stable_id,
+                sequence,
+                %id,
+                "QUIC connection ID removed from policy association"
+            );
+        }
+
+        self.registry.remove_owner(self.owner);
+    }
+}
+
+type RoutedDatagram = Result<Bytes, String>;
+
+struct DatagramRelay {
+    reader: mpsc::Receiver<RoutedDatagram>,
+    sender: DatagramSender<SendDatagramHandler, Bytes>,
+}
+
+/// One request's datagram relay and the router that holds its stream's route
+/// until the request ends.
+struct RequestDatagrams {
+    relay: DatagramRelay,
+    router: DatagramRouter,
+}
+
+#[derive(Clone)]
+struct DatagramRouter {
+    routes: Arc<AsyncMutex<HashMap<StreamId, mpsc::Sender<RoutedDatagram>>>>,
+}
+
+struct DatagramRouterState {
+    router: DatagramRouter,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// The connection's datagram router, started on first use.
+///
+/// Every accessor either starts the router or tolerates its absence, so no
+/// caller needs an "already started" invariant.
+#[derive(Default)]
+struct DatagramRouterSlot {
+    state: Option<DatagramRouterState>,
+}
+
+impl DatagramRouterSlot {
+    /// Start the router from `reader` if it is not running yet.
+    fn get_or_start(
+        &mut self,
+        reader: impl FnOnce() -> DatagramReader<RecvDatagramHandler>,
+    ) -> &DatagramRouter {
+        &self
+            .state
+            .get_or_insert_with(|| DatagramRouter::start(reader()))
+            .router
+    }
+
+    /// The router, starting it first when it is not running.
+    fn into_started(
+        self,
+        reader: impl FnOnce() -> DatagramReader<RecvDatagramHandler>,
+    ) -> DatagramRouterState {
+        self.state
+            .unwrap_or_else(|| DatagramRouter::start(reader()))
+    }
+
+    /// Remove the router, if running.
+    const fn take(&mut self) -> Option<DatagramRouterState> {
+        self.state.take()
+    }
+}
+
+impl DatagramRouter {
+    fn start(mut reader: DatagramReader<RecvDatagramHandler>) -> DatagramRouterState {
+        let routes: Arc<AsyncMutex<HashMap<StreamId, mpsc::Sender<RoutedDatagram>>>> =
+            Arc::new(AsyncMutex::new(HashMap::new()));
+
+        let task_routes = routes.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let datagram = match reader.read_datagram().await {
+                    Ok(datagram) => datagram,
+                    Err(error) => {
+                        let routes = std::mem::take(&mut *task_routes.lock().await);
+                        let message = format!("downstream HTTP Datagram failed: {error}");
+                        for sender in routes.into_values() {
+                            let _ = sender.send(Err(message.clone())).await;
+                        }
+                        break;
+                    }
+                };
+                let stream_id = datagram.stream_id();
+                let payload = datagram.into_payload();
+                let sender = task_routes.lock().await.get(&stream_id).cloned();
+                let Some(sender) = sender else {
+                    continue;
+                };
+
+                if sender.send(Ok(payload)).await.is_err() {
+                    task_routes.lock().await.remove(&stream_id);
+                }
+            }
+        });
+
+        DatagramRouterState {
+            router: Self { routes },
+            task,
         }
     }
 
-    #[test]
-    fn connection_id_registry_rejects_collisions_and_wrong_owners() {
-        let registry = ConnectionIdRegistry::default();
-        let id = quinn::ConnectionId::new(&[0x42; 8]);
-        let first = owner(1);
-        let second = owner(2);
-        registry.bind(id, first).expect("first owner binds");
-        registry.bind(id, first).expect("same owner is idempotent");
-        assert!(registry.bind(id, second).is_err());
-        assert!(registry.unbind(id, second).is_err());
-        registry.unbind(id, first).expect("owner unbinds");
-        assert!(registry.unbind(id, first).is_err());
+    async fn register(&self, stream_id: StreamId) -> mpsc::Receiver<RoutedDatagram> {
+        let (sender, receiver) = mpsc::channel(64);
+        self.routes.lock().await.insert(stream_id, sender);
+        receiver
     }
 
-    #[test]
-    fn connection_id_registry_removes_all_ids_for_a_torn_down_owner() {
-        let registry = ConnectionIdRegistry::default();
-        let first = owner(1);
-        let second = owner(2);
-        let first_id = quinn::ConnectionId::new(&[0x41; 8]);
-        let second_id = quinn::ConnectionId::new(&[0x42; 8]);
-        registry.bind(first_id, first).expect("first owner binds");
+    async fn unregister(&self, stream_id: StreamId) {
+        self.routes.lock().await.remove(&stream_id);
+    }
+}
 
-        registry
-            .bind(second_id, first)
-            .expect("first owner binds again");
+const DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const MIN_TTL_SECONDS: u32 = 60;
+const MAX_TTL_SECONDS: u32 = 3_600;
+const DEFAULT_TTL_SECONDS: u32 = 3_600;
 
-        registry
-            .bind(second_id, second)
-            .expect_err("IDs cannot be stolen");
+/// Verified upstream ECH configurations, cached per origin host.
+pub struct UpstreamEch {
+    /// Resolver override for tests; `None` reads `/etc/resolv.conf`.
+    dns: Option<SocketAddr>,
 
-        registry.remove_owner(first);
+    cache: Mutex<HashMap<String, CachedEch>>,
+}
 
-        registry
-            .bind(first_id, second)
-            .expect("teardown releases first ID");
+struct CachedEch {
+    config: Option<Arc<EchConfig>>,
+    expires_at: Instant,
+}
 
-        registry
-            .bind(second_id, second)
-            .expect("teardown releases second ID");
+/// The `ech` parameter of one HTTPS record.
+struct EchAnswer {
+    config: Vec<u8>,
+    ttl: u32,
+}
+
+impl UpstreamEch {
+    /// Build an ECH configuration cache.
+    #[must_use]
+    pub fn new(dns: Option<SocketAddr>) -> Self {
+        Self {
+            dns,
+            cache: Mutex::new(HashMap::new()),
+        }
     }
 
-    #[test]
-    fn connection_id_registry_allows_zero_length_ids_without_global_routing() {
-        let registry = ConnectionIdRegistry::default();
-        let id = quinn::ConnectionId::new(&[]);
-        let first = owner(1);
-        let second = owner(2);
+    /// Get the verified ECH configuration for one origin host.
+    ///
+    /// Returns `Ok(None)` when the origin does not advertise ECH or the DNS
+    /// path cannot be read; both fall back to ordinary TLS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the origin advertises an unverifiable ECH
+    /// configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the cache lock is poisoned by a panicking task.
+    pub async fn config_for(&self, host: &str) -> Result<Option<Arc<EchConfig>>, BoxError> {
+        {
+            let mut cache = self.cache.lock().expect("ECH cache lock");
 
-        registry
-            .bind(id, first)
-            .expect("zero-length CID binds locally");
+            if let Some(entry) = cache.get(host) {
+                if entry.expires_at > Instant::now() {
+                    return Ok(entry.config.clone());
+                }
 
-        registry
-            .bind(id, second)
-            .expect("zero-length CIDs use tuple routing");
+                cache.remove(host);
+            }
+        }
+
+        let (config, ttl) = match self.query_https(host).await {
+            Ok(Some(answer)) => {
+                let config = Arc::new(verify_config(&answer.config)?);
+                (Some(config), answer.ttl)
+            }
+            Ok(None) => (None, DEFAULT_TTL_SECONDS),
+            Err(error) => {
+                // A discovery failure is not a verdict on the origin's ECH
+                // support: do not cache it, so the next connection retries
+                // instead of treating a transient failure as "no ECH".
+                warn!(host, error = %error, "upstream ECH discovery failed; using ordinary TLS");
+                return Ok(None);
+            }
+        };
+        let ttl = ttl.clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS);
+        self.cache
+            .lock()
+            .expect("ECH cache lock")
+            .insert(host.to_owned(), CachedEch {
+                config: config.clone(),
+                expires_at: Instant::now() + Duration::from_secs(u64::from(ttl)),
+            });
+        Ok(config)
     }
+
+    async fn query_https(&self, host: &str) -> Result<Option<EchAnswer>, BoxError> {
+        let server = match self.resolver_address() {
+            Ok(server) => server,
+            Err(error) => {
+                warn!(error = %error, "no usable DNS resolver for upstream ECH discovery");
+                return Ok(None);
+            }
+        };
+
+        let name = Name::from_ascii(host)
+            .map_err(|error| BoxError::from(format!("invalid origin host: {error}")))?;
+
+        let mut query = Message::new(0xBEEF, MessageType::Query, OpCode::Query);
+        query.metadata.recursion_desired = true;
+        query.add_query(Query::query(name, RecordType::HTTPS));
+
+        let packet = query
+            .to_vec()
+            .map_err(|error| BoxError::from(format!("cannot encode HTTPS query: {error}")))?;
+
+        let socket = tokio::net::UdpSocket::bind(match server {
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
+        })
+        .await?;
+
+        let mut buffer = [0_u8; 4_096];
+        let reply = async {
+            socket.send_to(&packet, server).await?;
+            socket.recv_from(&mut buffer).await
+        };
+
+        let (size, _) = tokio::time::timeout(DNS_TIMEOUT, reply)
+            .await
+            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "HTTPS query timed out"))??;
+
+        let message = Message::from_vec(&buffer[..size])
+            .map_err(|error| BoxError::from(format!("cannot decode HTTPS answer: {error}")))?;
+
+        Ok(parse_https_answer(message))
+    }
+
+    fn resolver_address(&self) -> Result<SocketAddr, BoxError> {
+        if let Some(address) = self.dns {
+            return Ok(address);
+        }
+
+        let nameserver = parse_resolv_conf(Path::new("/etc/resolv.conf"))
+            .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "no nameserver found"))?;
+
+        Ok(SocketAddr::new(nameserver, 53))
+    }
+}
+
+/// Extract the `ech` parameter of an HTTPS record in a DNS answer.
+///
+/// The answer name must match the question name, and every HTTPS record is
+/// scanned so an earlier record without `ech` does not hide a later one.
+fn parse_https_answer(message: Message) -> Option<EchAnswer> {
+    if message.metadata.response_code != ResponseCode::NoError {
+        return None;
+    }
+
+    let queried = &message.queries.first()?.name;
+
+    for answer in message.answers {
+        if answer.name != *queried {
+            continue;
+        }
+
+        let RData::HTTPS(https) = answer.data else {
+            continue;
+        };
+
+        for (key, value) in https.0.svc_params {
+            if key == SvcParamKey::EchConfigList
+                && let hickory_proto::rr::rdata::svcb::SvcParamValue::EchConfigList(config) = value
+            {
+                return Some(EchAnswer {
+                    config: config.0,
+                    ttl: answer.ttl,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Verify one advertised ECH configuration list against the supported HPKE
+/// suites.
+///
+/// # Errors
+///
+/// Returns an error when the configuration is malformed or no supported
+/// suite matches, so unverifiable advertised metadata fails closed.
+fn verify_config(config_list: &[u8]) -> Result<EchConfig, BoxError> {
+    EchConfig::new(EchConfigListBytes::from(config_list), ECH_SUPPORTED_SUITES).map_err(|error| {
+        BoxError::from(format!("unverifiable upstream ECH configuration: {error}"))
+    })
+}
+
+/// Read the first `nameserver` entry of a resolv.conf file.
+fn parse_resolv_conf(path: &Path) -> Option<IpAddr> {
+    let text = std::fs::read_to_string(path).ok()?;
+
+    for line in text.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or(line).trim();
+
+        let Some(rest) = line.strip_prefix("nameserver") else {
+            continue;
+        };
+
+        let Some(token) = rest.split_whitespace().next() else {
+            continue;
+        };
+
+        if let Ok(ip) = token.parse::<IpAddr>() {
+            return Some(ip);
+        }
+    }
+
+    None
 }

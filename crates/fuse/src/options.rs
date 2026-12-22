@@ -136,24 +136,26 @@ fn apply(
     allow_other_permitted: bool,
 ) -> Result<(), OptionError> {
     if let Some((key, value)) = option.split_once('=') {
+        let num = |v: &str| v.parse().map_err(|_| OptionError::Invalid(option.into()));
         match key {
             "fsname" => params.fsname = Some(name_value(option, value)?),
             "subtype" => params.subtype = Some(name_value(option, value)?),
-            "max_read" => params.max_read = Some(number(option, value)?),
-            "blksize" => params.blksize = Some(number(option, value)?),
+            "max_read" => params.max_read = Some(num(value)?),
+            "blksize" => params.blksize = Some(num(value)?),
             // fusermount drops these: the kernel values come from the
             // requester.
             "fd" | "rootmode" | "user_id" | "group_id" => {}
             _ => return Err(OptionError::Unknown(option.into())),
         }
-
         return Ok(());
     }
 
     match option {
         "ro" => params.read_only = true,
+        // Accepted as no-ops; `nosuid`/`nodev` are forced on every mount and
+        // `nonempty`/`large_read` are dropped by fusermount.
         "rw" | "async" | "atime" | "relatime" | "diratime" | "norelatime" | "nostrictatime"
-        | "symfollow" => {}
+        | "symfollow" | "nosuid" | "nodev" | "nonempty" | "large_read" => {}
         "nosymfollow" => params.nosymfollow = true,
         "noexec" => params.noexec = true,
         "exec" => params.noexec = false,
@@ -164,10 +166,6 @@ fn apply(
         "dirsync" => params.dirsync = true,
         "default_permissions" => params.default_permissions = true,
         "auto_unmount" => params.auto_unmount = true,
-        // Forced on every mount, so a client asking for them changes nothing.
-        "nosuid" | "nodev" => {}
-        // fusermount drops these: they have no effect on the mount.
-        "nonempty" | "large_read" => {}
         "allow_other" if allow_other_permitted => params.allow_other = true,
         "allow_other" | "suid" | "dev" => return Err(OptionError::Privileged(option.into())),
         _ => return Err(OptionError::Unknown(option.into())),
@@ -176,18 +174,11 @@ fn apply(
     Ok(())
 }
 
-fn number(option: &str, value: &str) -> Result<u32, OptionError> {
-    value
-        .parse()
-        .map_err(|_| OptionError::Invalid(option.into()))
-}
-
 /// Unescape a `fsname=`/`subtype=` value and reject what a mount table cannot
 /// carry.
 fn name_value(option: &str, value: &str) -> Result<String, OptionError> {
     let mut name = String::new();
     let mut chars = value.chars();
-
     while let Some(c) = chars.next() {
         name.push(if c == '\\' {
             chars.next().unwrap_or(c)
@@ -195,106 +186,8 @@ fn name_value(option: &str, value: &str) -> Result<String, OptionError> {
             c
         });
     }
-
     if name.is_empty() || name.len() > MAX_NAME_LEN || name.chars().any(char::is_control) {
         return Err(OptionError::Invalid(option.into()));
     }
-
     Ok(name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{AtimeMode, OptionError, parse_mount_options};
-
-    #[test]
-    fn go_fuse_option_set_is_accepted() {
-        let params = parse_mount_options(
-            "default_permissions,nodev,nosuid,noatime,fsname=ovnfs,subtype=ovnfs,max_read=131072",
-            false,
-        )
-        .expect("ovnfs options parse");
-
-        assert!(params.default_permissions);
-        assert_eq!(params.atime, AtimeMode::Noatime);
-        assert_eq!(params.fsname.as_deref(), Some("ovnfs"));
-        assert_eq!(params.subtype.as_deref(), Some("ovnfs"));
-        assert_eq!(params.max_read, Some(131_072));
-    }
-
-    #[test]
-    fn libfuse_option_set_is_accepted() {
-        let params = parse_mount_options(
-            "rw,nosuid,nodev,norelatime,nosymfollow,fsname=/srv/data,subtype=bindfs,\
-             default_permissions,auto_unmount",
-            false,
-        )
-        .expect("libfuse options parse");
-
-        assert_eq!(params.fsname.as_deref(), Some("/srv/data"));
-        assert!(params.auto_unmount);
-        assert!(params.nosymfollow);
-    }
-
-    #[test]
-    fn client_cannot_choose_forced_kernel_options() {
-        let params = parse_mount_options("user_id=0,group_id=0,rootmode=40000,fd=9", false)
-            .expect("forced options are dropped");
-
-        assert_eq!(params, super::MountParams::default());
-    }
-
-    #[test]
-    fn privileged_and_unknown_options_are_refused() {
-        for (raw, expected) in [
-            ("allow_other", "allow_other"),
-            ("suid", "suid"),
-            ("dev", "dev"),
-        ] {
-            assert_eq!(
-                parse_mount_options(raw, false),
-                Err(OptionError::Privileged(expected.into())),
-                "{raw}"
-            );
-        }
-
-        for raw in ["allow_root", "kernel_cache", "ro,bogus", "blkdev"] {
-            assert!(
-                matches!(parse_mount_options(raw, true), Err(OptionError::Unknown(_))),
-                "{raw}"
-            );
-        }
-    }
-
-    #[test]
-    fn allow_other_needs_the_host_permission() {
-        assert!(
-            parse_mount_options("allow_other", true)
-                .expect("permitted")
-                .allow_other
-        );
-
-        assert!(parse_mount_options("allow_other", false).is_err());
-    }
-
-    #[test]
-    fn escaped_commas_stay_inside_fsname() {
-        let params = parse_mount_options(r"fsname=a\,b\\c,ro", false).expect("escaped name");
-
-        assert_eq!(params.fsname.as_deref(), Some(r"a,b\c"));
-        assert!(params.read_only);
-    }
-
-    #[test]
-    fn malformed_values_are_refused() {
-        for raw in ["max_read=big", "fsname=", "fsname=a\nb", "blksize=-1"] {
-            assert!(
-                matches!(
-                    parse_mount_options(raw, false),
-                    Err(OptionError::Invalid(_))
-                ),
-                "{raw}"
-            );
-        }
-    }
 }

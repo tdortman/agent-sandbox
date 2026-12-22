@@ -7,16 +7,9 @@
   ...
 }:
 let
-  inherit (agentSandboxLib)
-    dbusRuleJson
-    httpRuleJson
-    packageHasPolicy
-    secretRuleJson
-    ;
-  agentSandboxLib = import ./lib.nix {
-    inherit lib;
-    inherit (flake) jail-nix;
-  };
+  inherit (agentSandboxLib) packageHasPolicy policyToJson;
+  agentSandboxLib = import ./lib.nix { inherit lib; };
+  bin = name: "${sandboxPkg}/bin/agent-sandbox-${name}";
   cPortMatch =
     ports:
     if ports == [ ] then
@@ -24,6 +17,14 @@ let
     else
       lib.concatMapStringsSep " || " (port: "port == ${toString port}") ports;
   cfg = config.agent-sandbox.network;
+  compileBpf =
+    name: src: extraFlags:
+    pkgs.runCommand name { } ''
+      ${pkgs.llvmPackages.clang-unwrapped}/bin/clang -O2 -g -target bpf ${extraFlags} \
+        -I${pkgs.libbpf}/include -I${pkgs.linuxHeaders}/include -c ${src} -o "$out"
+    '';
+  declRules = s: pair s.declarativeAllow s.declarativeDeny;
+  dnsSvc = "agent-sandbox-dns.service";
   egressDeviceUnits = map (
     interface: "sys-subsystem-net-devices-${utils.escapeSystemdPath interface}.device"
   ) (lib.attrNames cfg.egressInterfaces);
@@ -41,101 +42,57 @@ let
       ) cfg.egressInterfaces
     )}
     ip rule add priority ${egressRouteTable} from "$NETNS_IP" lookup ${egressRouteTable}
-    ip -6 rule add priority ${egressRouteTable} from ${runtime.network.netnsIp6} lookup ${egressRouteTable}
+    ip -6 rule add priority ${egressRouteTable} from ${net.netnsIp6} lookup ${egressRouteTable}
   '';
+  esc = lib.escapeShellArgs;
   flake = import ../../../lib/consumer.nix { inherit inputs pkgs; };
-  hostNatPkg = mkNetnsLauncher {
-    name = "agent-sandbox-host-nat";
-
-    runtimeInputs = [
-      pkgs.iproute2
-      pkgs.nftables
-      pkgs.procps # sysctl
-    ];
-
-    script = hostNatScript;
+  fsRule = path: {
+    inherit path;
+    access = "all";
   };
+  fwSvc = "agent-sandbox-proxy-firewall.service";
+  hasRules = s: s.declarativeAllow != [ ] || s.declarativeDeny != [ ];
+  hostNatPkg = mkNetnsLauncher "agent-sandbox-host-nat" [
+    pkgs.iproute2
+    pkgs.nftables
+    pkgs.procps # sysctl
+  ] hostNatScript;
   hostNatScript = pkgs.replaceVars ./netns/host-nat.sh {
     inherit loopbackHandoffIp6;
+    inherit (net) vethHost;
     # Host services then see a loopback peer and reply over loopback, so a
     # wildcard-bound UDP server's reply source matches the conntrack entry.
-    hostLoopbackInputRule = lib.escapeShellArg ''iifname "${runtime.network.vethHost}" ip saddr ${runtime.network.netnsIp} ip daddr 127.0.0.1 ct status dnat snat to 127.0.0.1'';
+    hostLoopbackInputRule = lib.escapeShellArg ''iifname "${net.vethHost}" ip saddr ${net.netnsIp} ip daddr 127.0.0.1 ct status dnat snat to 127.0.0.1'';
+    hostLoopbackOutputRule = mkLoopbackNat "ip daddr 127.0.0.2" "dnat" net.netnsIp;
+    hostLoopbackOutputRule6 = mkLoopbackNat "ip6 daddr ${loopbackHandoffIp6}" "dnat" net.netnsIp6;
 
-    hostLoopbackOutputRule = lib.escapeShellArg (
-      loopbackProtocolRules (
-        protocol: ports:
-        "ip daddr 127.0.0.2 ${protocol} dport { ${portSet ports} } dnat to ${runtime.network.netnsIp}"
-      )
-    );
+    hostLoopbackPostroutingRule =
+      mkLoopbackNat "ip saddr 127.0.0.0/8 ip daddr ${net.netnsIp}" "snat"
+        runtime.hostIp;
 
-    hostLoopbackOutputRule6 = lib.escapeShellArg (
-      loopbackProtocolRules (
-        protocol: ports:
-        "ip6 daddr ${loopbackHandoffIp6} ${protocol} dport { ${portSet ports} } dnat to ${runtime.network.netnsIp6}"
-      )
-    );
-
-    hostLoopbackPostroutingRule = lib.escapeShellArg (
-      loopbackProtocolRules (
-        protocol: ports:
-        "ip saddr 127.0.0.0/8 ip daddr ${runtime.network.netnsIp} ${protocol} dport { ${portSet ports} } snat to ${runtime.hostIp}"
-      )
-    );
-
-    hostLoopbackPostroutingRule6 = lib.escapeShellArg (
-      loopbackProtocolRules (
-        protocol: ports:
-        "ip6 daddr ${runtime.network.netnsIp6} ${protocol} dport { ${portSet ports} } snat to ${runtime.hostIp6}"
-      )
-    );
-
+    hostLoopbackPostroutingRule6 = mkLoopbackNat "ip6 daddr ${net.netnsIp6}" "snat" runtime.hostIp6;
     # Every sandbox handoff port except the veth DNS forwarder lands on host
     # localhost; network policy gates each destination inside the sandbox.
-    hostLoopbackPreroutingRule = lib.escapeShellArg ''iifname "${runtime.network.vethHost}" ip saddr ${runtime.network.netnsIp} ip daddr ${runtime.hostIp} meta l4proto { tcp, udp } th dport != 53 dnat to 127.0.0.1'';
+    hostLoopbackPreroutingRule = lib.escapeShellArg ''iifname "${net.vethHost}" ip saddr ${net.netnsIp} ip daddr ${runtime.hostIp} meta l4proto { tcp, udp } th dport != 53 dnat to 127.0.0.1'';
     hostLoopbackPreroutingRule6 = lib.escapeShellArg "";
-    vethHost = runtime.network.vethHost;
   };
-  http3UdpPorts = [
-    (toString runtime.httpProxy.http3.udpPort)
-  ]
-  ++ map toString runtime.httpProxy.http3.altUdpPorts;
+  http3UdpPorts = map toString ([ rtProxy.http3.udpPort ] ++ rtProxy.http3.altUdpPorts);
   http3UdpPortsComma = lib.concatStringsSep "," http3UdpPorts;
   http3UdpPortsSpace = lib.concatStringsSep " " http3UdpPorts;
+  initSvc = "agent-sandbox-proxy-init.service";
   loopbackBpfObject =
-    pkgs.runCommand "agent-sandbox-loopback-bpf.o"
-      {
-        nativeBuildInputs = [
-          pkgs.libbpf
-          pkgs.linuxHeaders
-          pkgs.llvmPackages.clang-unwrapped
-        ];
-      }
-      ''
-        ${pkgs.llvmPackages.clang-unwrapped}/bin/clang -O2 -g -target bpf \
-          -DTCP_PORT_MATCH='(${cPortMatch loopbackTcpPorts})' \
-          -DUDP_PORT_MATCH='(${cPortMatch loopbackUdpPorts})' \
-          -I${pkgs.libbpf}/include \
-          -I${pkgs.linuxHeaders}/include \
-          -c ${./loopback/redirect.bpf.c} \
-          -o "$out"
-      '';
-  loopbackBpfPkg = mkNetnsLauncher {
-    name = "agent-sandbox-loopback-bpf";
-
-    runtimeInputs = [
-      pkgs.bpftools
-      pkgs.coreutils
-      pkgs.iproute2
-    ];
-
-    script = loopbackBpfScript;
-  };
+    compileBpf "agent-sandbox-loopback-bpf.o" ./loopback/redirect.bpf.c
+      "-DTCP_PORT_MATCH='(${cPortMatch loopbackTcpPorts})' -DUDP_PORT_MATCH='(${cPortMatch loopbackUdpPorts})'";
+  loopbackBpfPkg = mkNetnsLauncher "agent-sandbox-loopback-bpf" [
+    pkgs.bpftools
+    pkgs.coreutils
+    pkgs.iproute2
+  ] loopbackBpfScript;
   loopbackBpfScript = pkgs.replaceVars ./loopback/bpf.sh {
     inherit (runtime) hostIp6;
-    inherit (runtime.network) netnsIp6;
+    inherit (net) netnsIp6 netnsName;
     bpfObject = loopbackBpfObject;
     helperBin = "${loopbackHelperPkg}/bin/agent-sandbox-netns-helper";
-    netnsName = runtime.network.netnsName;
   };
   loopbackHandoffIp6 = "::2";
   loopbackHelperPkg = pkgs.stdenv.mkDerivation {
@@ -157,61 +114,97 @@ let
       runHook postInstall
     '';
   };
+  loopbackNat =
+    prefix: action: target:
+    loopbackProtocolRules (p: ps: "${prefix} ${p} dport { ${portSet ps} } ${action} to ${target}");
   loopbackPolicyRules = lib.concatMap (
     port:
     map (host: { inherit host port; }) [
       "127.0.0.1"
       "::1"
-      runtime.network.netnsIp6
+      net.netnsIp6
     ]
   ) loopbackPorts;
   loopbackPorts = lib.unique (loopbackTcpPorts ++ loopbackUdpPorts);
   loopbackProtocolRules =
     rule:
     lib.concatStringsSep "\n" (
-      lib.optional (loopbackTcpPorts != [ ]) (rule "tcp" loopbackTcpPorts)
-      ++ lib.optional (loopbackUdpPorts != [ ]) (rule "udp" loopbackUdpPorts)
+      optL (loopbackTcpPorts != [ ]) (rule "tcp" loopbackTcpPorts)
+      ++ optL (loopbackUdpPorts != [ ]) (rule "udp" loopbackUdpPorts)
     );
   loopbackTcpPorts = lib.unique cfg.loopback.tcpPorts;
   loopbackUdpPorts = lib.unique cfg.loopback.udpPorts;
-  mkNetnsLauncher =
+  mkDaemon =
+    { serviceConfig, ... }@args:
     {
-      name,
-      runtimeInputs,
-      script,
-    }:
-    pkgs.writeShellApplication {
-      inherit name runtimeInputs;
-
-      text = ''
-        exec ${pkgs.bash}/bin/bash ${script} "$@"
-      '';
+      wantedBy = [ "multi-user.target" ];
+    }
+    // removeAttrs args [ "serviceConfig" ]
+    // {
+      serviceConfig = networkDaemonHardening // { Type = "simple"; } // serviceConfig;
     };
-  netnsDownPkg = mkNetnsLauncher {
-    name = "agent-sandbox-netns-down";
-    runtimeInputs = [ pkgs.iproute2 ];
-    script = netnsDownScript;
+  mkFlags =
+    flag:
+    lib.concatMap (v: [
+      flag
+      (toString v)
+    ]);
+  mkLoopbackNat =
+    prefix: action: target:
+    lib.escapeShellArg (loopbackNat prefix action target);
+  mkNetnsLauncher =
+    name: runtimeInputs: script:
+    mkScriptApp name runtimeInputs ''exec ${pkgs.bash}/bin/bash ${script} "$@"'';
+  mkOneshot =
+    { serviceConfig, ... }@args:
+    {
+      wantedBy = [ "multi-user.target" ];
+    }
+    // removeAttrs args [ "serviceConfig" ]
+    // {
+      serviceConfig = {
+        RemainAfterExit = true;
+        Type = "oneshot";
+      }
+      // serviceConfig;
+    };
+  mkReadiness = path: "${readinessMarkerPkg}/bin/agent-sandbox-readiness-marker ${path}";
+  mkScriptApp =
+    name: runtimeInputs: text:
+    pkgs.writeShellApplication { inherit name runtimeInputs text; };
+  mkSocket = description: fdName: listenStream: extra: {
+    inherit description;
+
+    socketConfig = {
+      FileDescriptorName = fdName;
+      ListenStream = listenStream;
+    }
+    // extra;
+
+    wantedBy = [ "sockets.target" ];
   };
+  net = runtime.network;
+  netnsDownPkg = mkNetnsLauncher "agent-sandbox-netns-down" [ pkgs.iproute2 ] netnsDownScript;
   netnsDownScript = pkgs.replaceVars ./netns/down.sh {
     inherit egressRouteTable loopbackHandoffIp6;
-    inherit (runtime.network) netnsIp netnsIp6;
-    netnsName = runtime.network.netnsName;
-    vethHost = runtime.network.vethHost;
-  };
-  netnsUpPkg = mkNetnsLauncher {
-    name = "agent-sandbox-netns-up";
 
-    runtimeInputs = [
-      hostNatPkg
-      pkgs.coreutils
-      pkgs.iproute2
-      pkgs.nftables
-      pkgs.procps # sysctl
-      pkgs.util-linux # unshare
-    ];
-
-    script = netnsUpScript;
+    inherit (net)
+      netnsIp
+      netnsIp6
+      netnsName
+      vethHost
+      ;
   };
+  netnsPath = "/run/netns/${net.netnsName}";
+  netnsSvc = "agent-sandbox-netns.service";
+  netnsUpPkg = mkNetnsLauncher "agent-sandbox-netns-up" [
+    hostNatPkg
+    pkgs.coreutils
+    pkgs.iproute2
+    pkgs.nftables
+    pkgs.procps # sysctl
+    pkgs.util-linux # unshare
+  ] netnsUpScript;
   netnsUpScript = pkgs.replaceVars ./netns/up.sh {
     inherit (runtime) hostIp hostIp6;
 
@@ -222,20 +215,22 @@ let
       nftRules
       ;
 
-    inherit (runtime.network) netnsIp6;
-    hostIp6Cidr = "${runtime.hostIp6}/${toString runtime.network.netnsIp6Prefix}";
+    inherit (net)
+      netnsIp
+      netnsIp6
+      netnsName
+      vethHost
+      vethNetns
+      ;
+
+    hostIp6Cidr = "${runtime.hostIp6}/${toString net.netnsIp6Prefix}";
     hostIpCidr = "${runtime.hostIp}/30";
     hostNatBin = "${hostNatPkg}/bin/agent-sandbox-host-nat";
-    netnsIp = runtime.network.netnsIp;
-    netnsIp6Cidr = "${runtime.network.netnsIp6}/${toString runtime.network.netnsIp6Prefix}";
-    netnsName = runtime.network.netnsName;
+    netnsIp6Cidr = "${net.netnsIp6}/${toString net.netnsIp6Prefix}";
 
-    proxyUidElement = lib.optionalString cfg.httpProxy.enable ''
+    proxyUidElement = lib.optionalString proxyCfg.enable ''
       ip netns exec "$NETNS" nft add element inet agent_sandbox proxy_uid { $(id -u "${proxyUser}") }
     '';
-
-    vethHost = runtime.network.vethHost;
-    vethNetns = runtime.network.vethNetns;
   };
   # These daemons do not execute approved host commands, so they can be
   # confined without changing the policy daemon's executor namespace.
@@ -243,8 +238,6 @@ let
     NoNewPrivileges = true;
     ReadWritePaths = [ "/run/agent-sandbox" ];
   };
-  # These daemons do not execute approved host commands, so they can be
-  # confined without changing the policy daemon's executor namespace.
   networkHardening = {
     LockPersonality = true;
     PrivateTmp = true;
@@ -266,11 +259,7 @@ let
   # the oneshot exits, so keep only restrictions that do not create a private
   # mount namespace.
   networkNamespaceSetupHardening = {
-    inherit (networkHardening)
-      LockPersonality
-      RestrictAddressFamilies
-      RestrictSUIDSGID
-      ;
+    inherit (networkHardening) LockPersonality RestrictAddressFamilies RestrictSUIDSGID;
   };
   # Setup units retain their existing root capabilities for netlink/nftables
   # operations, but do not need host home directories or a shared /tmp.
@@ -298,13 +287,14 @@ let
     if ${pkgs.util-linux}/bin/mount -t bpf bpf "$pins"; then
       ${pkgs.coreutils}/bin/mkdir -p "$pins/maps"
       if ${pkgs.bpftools}/bin/bpftool prog loadall ${ownerHintBpfObject} "$pins" pinmaps "$pins/maps"; then
-        exec ${sandboxPkg}/bin/agent-sandbox-nfq --owner-hints "$pins" "$@" ''${proxy_args[@]}
+        exec ${bin "nfq"} --owner-hints "$pins" "$@" ''${proxy_args[@]}
       fi
     fi
     echo "kernel ownership hints unavailable; continuing with iterator" >&2
-    exec ${sandboxPkg}/bin/agent-sandbox-nfq "$@" ''${proxy_args[@]}
+    exec ${bin "nfq"} "$@" ''${proxy_args[@]}
   '';
   nfqReadyPath = "/run/agent-sandbox/nfq-ready";
+  nfqSvc = "agent-sandbox-nfq.service";
   # The DNS forwarder runs on the host and listens on the veth gateway. It
   # forwards raw DNS queries to the upstream resolver (configured via
   # `agent-sandbox.network.dnsForwardTarget`) and writes IP->hostname mappings
@@ -338,9 +328,7 @@ let
       chain handoff {
         type filter hook output priority -110; policy accept;
         ct state established,related accept
-        meta mark ${rejectMark} meta l4proto tcp reject with tcp reset
-        meta mark ${rejectMark} meta nfproto ipv4 meta l4proto udp reject
-        meta mark ${rejectMark} meta nfproto ipv6 meta l4proto udp reject with icmpv6 type port-unreachable
+        ${rejectRules}
         ip daddr 127.0.0.2 tcp flags & (syn | ack) == syn queue num ${toString runtime.queueNumber}
         ip daddr 127.0.0.2 meta l4proto udp queue num ${toString runtime.queueNumber}
         ip6 daddr ${loopbackHandoffIp6} tcp flags & (syn | ack) == syn queue num ${toString runtime.queueNumber}
@@ -373,26 +361,25 @@ let
         # fails fast: reset for TCP, port unreachable for UDP. The mark
         # belongs to that packet alone, so other flows to the same
         # destination, including another sandbox's, are not affected.
-        meta mark ${rejectMark} meta l4proto tcp reject with tcp reset
-        meta mark ${rejectMark} meta nfproto ipv4 meta l4proto udp reject
-        meta mark ${rejectMark} meta nfproto ipv6 meta l4proto udp reject with icmpv6 type port-unreachable
+        ${rejectRules}
         # Encrypted DNS transports have no policy-controlled resolver path.
         tcp dport 853 reject with tcp reset
-        ${lib.optionalString (
-          cfg.httpProxy.enable && cfg.httpProxy.http3.enable
-        ) "udp dport 853 reject\n"}
-        ${lib.optionalString (!cfg.httpProxy.http3.enable) "udp dport { 443, 853 } reject\n"}
-        ${lib.optionalString (!cfg.httpProxy.enable)
-          "    ip protocol tcp tcp flags & (syn | ack) == syn queue num ${toString runtime.queueNumber}\n    ip protocol udp queue num ${toString runtime.queueNumber}\n    meta nfproto ipv6 meta l4proto tcp tcp flags & (syn | ack) == syn queue num ${toString runtime.queueNumber}\n    meta nfproto ipv6 meta l4proto udp queue num ${toString runtime.queueNumber}\n"
-        }
-        ${lib.optionalString cfg.httpProxy.enable ''
+        ${lib.optionalString (proxyCfg.enable && proxyCfg.http3.enable) "udp dport 853 reject\n"}
+        ${lib.optionalString (!proxyCfg.http3.enable) "udp dport { 443, 853 } reject\n"}
+        ${lib.optionalString (!proxyCfg.enable) ''
+          ip protocol tcp tcp flags & (syn | ack) == syn queue num ${toString runtime.queueNumber}
+          ip protocol udp queue num ${toString runtime.queueNumber}
+          meta nfproto ipv6 meta l4proto tcp tcp flags & (syn | ack) == syn queue num ${toString runtime.queueNumber}
+          meta nfproto ipv6 meta l4proto udp queue num ${toString runtime.queueNumber}
+        ''}
+        ${lib.optionalString proxyCfg.enable ''
           # The proxy's own upstream sockets must not be queued back for
           # policy; without this its HTTP/3 backend flows would be
           # registered as intercepted proxy flows.
           meta skuid @proxy_uid accept
-          # TCP leaves the namespace only through the proxy. The interception
-          # table gives every non-local SYN the proxy mark, which routes it to
-          # loopback; with that table absent, or only its fail-closed variant
+          # TCP leaves the namespace only through the proxy. nfq marks the
+          # SYN of a flow it registered, which routes it to loopback; with
+          # the interception table absent, or only its fail-closed variant
           # installed, external TCP carries no mark and meets the drop policy.
           # New UDP flows are queued for a transport check (one deduped
           # prompt per host:port), then established flows pass via the
@@ -406,6 +393,18 @@ let
           meta nfproto ipv6 meta l4proto udp ct state new,untracked queue num ${toString runtime.queueNumber}
         ''}
       }
+      ${lib.optionalString proxyCfg.enable ''
+        # An intercepted flow, TCP or QUIC, only ever leaves through loopback.
+        # While the interception table or its route is missing, the ordinary
+        # route would take it past the proxy: its established packets carry the
+        # conntrack mark, and a QUIC datagram nfq has just registered carries
+        # the packet mark alone.
+        chain proxied {
+          type filter hook postrouting priority 0; policy accept;
+          oifname != "lo" ct mark ${proxyMark} counter drop
+          oifname != "lo" meta mark ${proxyMark} counter drop
+        }
+      ''}
     }
     # Handoff DNAT only: the packet filter judges these flows in the
     # agent_sandbox handoff chain first.
@@ -416,30 +415,24 @@ let
       }
       chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
-        ip saddr 127.0.0.0/8 ip daddr ${runtime.hostIp} meta l4proto { tcp, udp } snat to ${runtime.network.netnsIp}
+        ip saddr 127.0.0.0/8 ip daddr ${runtime.hostIp} meta l4proto { tcp, udp } snat to ${net.netnsIp}
       }
       chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
-        ${loopbackProtocolRules (
-          protocol: ports:
-          ''iifname "${runtime.network.vethNetns}" ip saddr ${runtime.hostIp} ip daddr ${runtime.network.netnsIp} ${protocol} dport { ${portSet ports} } dnat to 127.0.0.1''
-        )}
+        ${loopbackNat ''iifname "${net.vethNetns}" ip saddr ${runtime.hostIp} ip daddr ${net.netnsIp}''
+          "dnat"
+          "127.0.0.1"
+        }
       }
     }
     table ip6 agent_sandbox_loopback {
       chain output {
         type nat hook output priority dstnat; policy accept;
-        ${loopbackProtocolRules (
-          protocol: ports:
-          "ip6 daddr ${loopbackHandoffIp6} ${protocol} dport { ${portSet ports} } dnat to ${runtime.hostIp6}"
-        )}
+        ${loopbackNat "ip6 daddr ${loopbackHandoffIp6}" "dnat" runtime.hostIp6}
       }
       chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
-        ${loopbackProtocolRules (
-          protocol: ports:
-          "ip6 daddr ${runtime.hostIp6} ${protocol} dport { ${portSet ports} } snat to ${runtime.network.netnsIp6}"
-        )}
+        ${loopbackNat "ip6 daddr ${runtime.hostIp6}" "snat" net.netnsIp6}
       }
     }
   '';
@@ -448,38 +441,26 @@ let
     hosts: files dns
     networks: files
   '';
-  ownerBpfObject = pkgs.runCommand "agent-sandbox-owner-bpf.o" { } ''
-    ${pkgs.llvmPackages.clang-unwrapped}/bin/clang -O2 -g -target bpf \
-      -I${pkgs.libbpf}/include \
-      -I${pkgs.linuxHeaders}/include \
-      -c ${./owner}/resolve.bpf.c -o "$out"
-  '';
-  ownerHintBpfObject = pkgs.runCommand "agent-sandbox-owner-hint-bpf.o" { } ''
-    ${pkgs.llvmPackages.clang-unwrapped}/bin/clang -O2 -g -target bpf -mcpu=v4 \
-      -I${pkgs.libbpf}/include \
-      -I${pkgs.linuxHeaders}/include \
-      -c ${./owner}/hint.bpf.c -o "$out"
-  '';
+  optFlag =
+    cond: flag: val:
+    optsL cond [
+      flag
+      val
+    ];
+  optL = lib.optional;
+  optsL = lib.optionals;
+  ownerBpfObject = compileBpf "agent-sandbox-owner-bpf.o" "${./owner}/resolve.bpf.c" "";
+  ownerHintBpfObject = compileBpf "agent-sandbox-owner-hint-bpf.o" "${./owner}/hint.bpf.c" "-mcpu=v4";
   packageEffectiveName =
     value: if value.name != null then value.name else lib.baseNameOf (lib.getExe value.package);
-  policyEnabled =
-    cfg.enable
-    || rootCfg.policy.dbus.enable
-    || rootCfg.sudoPolicy == "approve"
-    || rootCfg.gates.filesystem.enable
-    || rootCfg.policy.filesystem.declarativeAllow != [ ]
-    || rootCfg.policy.filesystem.declarativeDeny != [ ]
-    || rootCfg.policy.resources.declarativeAllow != [ ]
-    || rootCfg.policy.resources.declarativeDeny != [ ]
-    || rootCfg.policy.secrets.declarativeAllow != [ ]
-    || rootCfg.policy.secrets.declarativeDeny != [ ]
-    || rootCfg.policy.sudo.declarativeAllow != [ ]
-    || rootCfg.policy.sudo.declarativeDeny != [ ]
-    || lib.any packageHasPolicy rootCfg.packages;
+  pair = allow: deny: { inherit allow deny; };
+  polSvc = "agent-sandbox-policy.service";
   portSet = ports: lib.concatStringsSep ", " (map toString ports);
   proxyBundlePath = "${agentSandboxLib.sandboxSharedDir}/proxy-ca-bundle.pem";
-  proxyCaCertificate = cfg.httpProxy.caCertificateFile;
-  proxyCaPrivateKey = cfg.httpProxy.caPrivateKeyFile;
+  proxyCaCertificate = proxyCfg.caCertificateFile;
+  proxyCaPrivateKey = proxyCfg.caPrivateKeyFile;
+  proxyCaps = [ "CAP_NET_ADMIN" ] ++ optL proxyCfg.http3.enable "CAP_NET_BIND_SERVICE";
+  proxyCfg = cfg.httpProxy;
   proxyCidrsPath = "/etc/agent-sandbox/proxy-upstream-cidrs.json";
   proxyFirewallArgs = [
     "${proxyFirewallPkg}/bin/agent-sandbox-proxy-firewall"
@@ -488,142 +469,112 @@ let
     runtime.hostIp
     proxyCidrsPath
     "agent_sandbox_proxy"
-    (if runtime.httpProxy.http3.enable then http3UdpPortsComma else "0")
+    (if rtProxy.http3.enable then http3UdpPortsComma else "0")
   ];
-  proxyFirewallPkg = pkgs.writeShellApplication {
-    name = "agent-sandbox-proxy-firewall";
-
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.jq
-      pkgs.nftables
-    ];
-
-    text = builtins.readFile ./proxy-firewall.sh;
-  };
+  proxyFirewallPkg = mkScriptApp "agent-sandbox-proxy-firewall" [
+    pkgs.coreutils
+    pkgs.jq
+    pkgs.nftables
+  ] (builtins.readFile ./proxy-firewall.sh);
   proxyGroup = "agent-sandbox-proxy";
-  proxyGroupLookupPkg = pkgs.writeShellApplication {
-    name = "agent-sandbox-proxy-group-gid";
-
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.getent
-      pkgs.glibc.bin
-    ];
-
-    text = builtins.readFile ./proxy-group-gid.sh;
-  };
-  proxyInitPkg = pkgs.writeShellApplication {
-    name = "agent-sandbox-proxy-init";
-
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.gnugrep
-      pkgs.openssl
-    ];
-
-    text = builtins.readFile ./proxy-init.sh;
-  };
-  proxyLaunchPkg = pkgs.writeShellApplication {
-    name = "agent-sandbox-proxy-launch";
-    runtimeInputs = [ pkgs.coreutils ];
-
-    text = ''
-      set -euo pipefail
-      exec ${
-        lib.escapeShellArgs (
-          [
-            "${sandboxPkg}/bin/agent-sandbox-proxy"
-            "--policy-socket"
-            runtime.httpProxy.socketPath
-            "--ca-certificate"
-            "${proxyStateDir}/proxy-ca-cert.pem"
-            "--ca-private-key"
-            "${proxyStateDir}/proxy-ca.key"
-            "--ech-state-dir"
-            proxyStateDir
-            "--listen-port"
-            "18080"
-            "--policy-timeout-ms"
-            (toString (builtins.floor (runtime.policyTimeout * 1000)))
-          ]
-          ++ lib.concatMap (url: [
-            "--websocket-http11-url"
-            url
-          ]) runtime.httpProxy.websocketHttp11Urls
-          ++ lib.concatMap (origin: [
-            "--http10-upstream-origin"
-            origin
-          ]) runtime.httpProxy.http10UpstreamOrigins
-          ++ lib.concatMap (origin: [
-            "--h2c-upstream-origin"
-            origin
-          ]) runtime.httpProxy.h2cUpstreamOrigins
-          ++ lib.optionals (runtime.httpProxy.upstreamClientIdentitiesFile != null) [
-            "--upstream-client-identities"
-            runtime.httpProxy.upstreamClientIdentitiesFile
-          ]
-          ++ lib.optionals runtime.httpProxy.http3.enable [
-            "--enable-http3-backend"
-            "--http3-upstream-handshake-timeout-ms"
-            (toString runtime.httpProxy.http3.upstreamHandshakeTimeoutMs)
-            "--http3-listen-port"
-            (toString runtime.httpProxy.http3.udpPort)
-          ]
-          ++ lib.concatMap (port: [
-            "--http3-alt-port"
-            (toString port)
-          ]) runtime.httpProxy.http3.altUdpPorts
-        )
-      }
-    '';
-  };
+  proxyGroupLookupPkg = mkScriptApp "agent-sandbox-proxy-group-gid" [
+    pkgs.coreutils
+    pkgs.getent
+    pkgs.glibc.bin
+  ] (builtins.readFile ./proxy-group-gid.sh);
+  proxyInitPkg = mkScriptApp "agent-sandbox-proxy-init" [
+    pkgs.coreutils
+    pkgs.gnugrep
+    pkgs.openssl
+  ] (builtins.readFile ./proxy-init.sh);
+  proxyLaunchPkg = mkScriptApp "agent-sandbox-proxy-launch" [ pkgs.coreutils ] ''
+    set -euo pipefail
+    exec ${
+      esc (
+        [
+          (bin "proxy")
+          "--policy-socket"
+          rtProxy.socketPath
+          "--ca-certificate"
+          "${proxyStateDir}/proxy-ca-cert.pem"
+          "--ca-private-key"
+          "${proxyStateDir}/proxy-ca.key"
+          "--ech-state-dir"
+          proxyStateDir
+          "--listen-port"
+          "18080"
+          "--policy-timeout-ms"
+          (toString (builtins.floor (runtime.policyTimeout * 1000)))
+        ]
+        ++ mkFlags "--websocket-http11-url" rtProxy.websocketHttp11Urls
+        ++ mkFlags "--http10-upstream-origin" rtProxy.http10UpstreamOrigins
+        ++ mkFlags "--h2c-upstream-origin" rtProxy.h2cUpstreamOrigins
+        ++ optFlag (
+          rtProxy.upstreamClientIdentitiesFile != null
+        ) "--upstream-client-identities" rtProxy.upstreamClientIdentitiesFile
+        ++ optsL rtProxy.http3.enable [
+          "--enable-http3-backend"
+          "--http3-upstream-handshake-timeout-ms"
+          (toString rtProxy.http3.upstreamHandshakeTimeoutMs)
+          "--http3-listen-port"
+          (toString rtProxy.http3.udpPort)
+        ]
+        ++ mkFlags "--http3-alt-port" rtProxy.http3.altUdpPorts
+      )
+    }
+  '';
   # Mark the proxy interception table gives intercepted TCP. Must equal
   # `PROXY_MARK` in crates/nfq/src/flow.rs.
   proxyMark = "51820";
-  proxyPolicyLauncher = pkgs.writeShellApplication {
-    name = "agent-sandbox-policy-launch";
-    runtimeInputs = [ proxyGroupLookupPkg ];
-
-    text = ''
-      set -euo pipefail
-      proxy_gid="''${AGENT_SANDBOX_PROXY_GID_OVERRIDE:-}"
-      if [[ -z "$proxy_gid" ]]; then
-        proxy_gid="$(${proxyGroupLookupPkg}/bin/agent-sandbox-proxy-group-gid ${lib.escapeShellArg proxyGroup})"
-      fi
-      [[ "$proxy_gid" =~ ^[1-9][0-9]*$ ]] || {
-        echo "agent-sandbox policy: proxy group ID is invalid" >&2
-        exit 1
-      }
-      exec ${sandboxPkg}/bin/agent-sandbox-policyd "$@" --proxy-gid "$proxy_gid"
-    '';
-  };
+  proxyPolicyLauncher = mkScriptApp "agent-sandbox-policy-launch" [ proxyGroupLookupPkg ] ''
+    set -euo pipefail
+    proxy_gid="''${AGENT_SANDBOX_PROXY_GID_OVERRIDE:-}"
+    if [[ -z "$proxy_gid" ]]; then
+      proxy_gid="$(${proxyGroupLookupPkg}/bin/agent-sandbox-proxy-group-gid ${lib.escapeShellArg proxyGroup})"
+    fi
+    [[ "$proxy_gid" =~ ^[1-9][0-9]*$ ]] || {
+      echo "agent-sandbox policy: proxy group ID is invalid" >&2
+      exit 1
+    }
+    exec ${bin "policyd"} "$@" --proxy-gid "$proxy_gid"
+  '';
   proxyReadyPath = "${proxyStateDir}/proxy-ready";
   proxyStateDir = "/var/lib/agent-sandbox/proxy";
-  proxyTproxyRoutePkg = pkgs.writeShellApplication {
-    name = "agent-sandbox-proxy-tproxy-route";
-
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.iproute2
-      pkgs.nftables
-      pkgs.systemd
-    ];
-
-    text = "reject_mark=${rejectMark}\n" + builtins.readFile ./proxy-tproxy-route.sh;
-  };
+  proxySvc = "agent-sandbox-proxy.service";
+  proxyTproxyRouteBaseArgs = [
+    "${proxyTproxyRoutePkg}/bin/agent-sandbox-proxy-tproxy-route"
+    "18080"
+    "51820"
+    proxyMark
+    "agent_sandbox_proxy_tproxy"
+    (toString runtime.queueNumber)
+    proxyUser
+    proxySvc
+    nfqSvc
+    proxyReadyPath
+    nfqReadyPath
+  ];
+  proxyTproxyRoutePkg = mkScriptApp "agent-sandbox-proxy-tproxy-route" [
+    pkgs.coreutils
+    pkgs.iproute2
+    pkgs.nftables
+    pkgs.systemd
+  ] ("reject_mark=${rejectMark}\n" + builtins.readFile ./proxy-tproxy-route.sh);
   proxyUser = "agent-sandbox-proxy";
-  readinessMarkerPkg = pkgs.writeShellApplication {
-    name = "agent-sandbox-readiness-marker";
-    runtimeInputs = [ pkgs.coreutils ];
-    text = builtins.readFile ./readiness-marker.sh;
-  };
+  readinessMarkerPkg = mkScriptApp "agent-sandbox-readiness-marker" [ pkgs.coreutils ] (
+    builtins.readFile ./readiness-marker.sh
+  );
   # Packet mark nfq sets on a rejected packet. The repeat verdict re-runs the
   # queueing chain, whose first rules reject marked packets, so the denial
   # applies to that one packet. The sandbox table's chains and the TPROXY
   # route script's output chain (which receives it as `reject_mark`) both
   # carry those rules. Must equal `REJECT_MARK` in crates/nfq/src/policy.rs.
   rejectMark = "51821";
+  rejectRules = ''
+    meta mark ${rejectMark} meta l4proto tcp reject with tcp reset
+    meta mark ${rejectMark} meta nfproto ipv4 meta l4proto udp reject
+    meta mark ${rejectMark} meta nfproto ipv6 meta l4proto udp reject with icmpv6 type port-unreachable
+  '';
   # forwards raw DNS queries to the configured upstream resolver and writes
   # IP->hostname mappings to a shared cache for NFQUEUE prompts.
   resolvConfText = ''
@@ -631,179 +582,102 @@ let
     options edns0 trust-ad
   '';
   rootCfg = config.agent-sandbox;
+  routeSvc = "agent-sandbox-proxy-route.service";
+  rtProxy = runtime.httpProxy;
+  runDir = {
+    RuntimeDirectory = "agent-sandbox";
+    RuntimeDirectoryPreserve = "yes";
+  };
   runtime = agentSandboxLib.mkRuntime { inherit rootCfg; };
   sandboxPkg = flake.package "agent-sandbox";
-  verdictBpfObject =
-    pkgs.runCommand "agent-sandbox-verdict-gate-bpf.o"
-      {
-        nativeBuildInputs = [
-          pkgs.libbpf
-          pkgs.linuxHeaders
-          pkgs.llvmPackages.clang-unwrapped
-        ];
-      }
-      ''
-        ${pkgs.llvmPackages.clang-unwrapped}/bin/clang -O2 -g -target bpf \
-          -I${pkgs.libbpf}/include \
-          -I${pkgs.linuxHeaders}/include \
-          -c ${./policy/gate.bpf.c} \
-          -o "$out"
-      '';
+  verdictBpfObject = compileBpf "agent-sandbox-verdict-gate-bpf.o" ./policy/gate.bpf.c "";
   verdictBpfScript = pkgs.replaceVars ./policy/bpf.sh {
     inherit verdictMapDir;
     bpfObject = verdictBpfObject;
   };
-  verdictGateBpfPkg = mkNetnsLauncher {
-    name = "agent-sandbox-verdict-gate-bpf";
-
-    runtimeInputs = [
-      pkgs.bpftools
-      pkgs.coreutils
-    ];
-
-    script = verdictBpfScript;
-  };
+  verdictGateBpfPkg = mkNetnsLauncher "agent-sandbox-verdict-gate-bpf" [
+    pkgs.bpftools
+    pkgs.coreutils
+  ] verdictBpfScript;
   verdictGateEnabled = cfg.verdictGate.enable;
   verdictMapDir = "/sys/fs/bpf/agent-sandbox-verdict";
 in
 {
-  config = lib.mkIf policyEnabled (
+  config = lib.mkIf rootCfg.enable (
     lib.mkMerge [
       {
-        environment.etc."agent-sandbox/policy.json".text = builtins.toJSON (
-          {
-            network = {
-              direct = {
-                allow = map (r: { inherit (r) host port; }) (cfg.declarativeAllow ++ loopbackPolicyRules);
-                deny = map (r: { inherit (r) host port; }) cfg.declarativeDeny;
-              };
+        environment.etc."agent-sandbox/policy.json".text = builtins.toJSON (policyToJson {
+          inherit (rootCfg.policy) remoteHosts;
+          dbus = if rootCfg.policy.dbus.enable then declRules rootCfg.policy.dbus else null;
+          direct = pair (cfg.declarativeAllow ++ loopbackPolicyRules) cfg.declarativeDeny;
 
-              http = {
-                allow = map httpRuleJson cfg.httpProxy.declarativeAllow;
-                deny = map httpRuleJson cfg.httpProxy.declarativeDeny;
-              };
-            };
+          filesystem = pair ([ (fsRule "/nix/store") ] ++ rootCfg.policy.filesystem.declarativeAllow) (
+            [
+              (fsRule "~/.config/agent-sandbox")
+              (fsRule "./.agent-sandbox")
+            ]
+            ++ rootCfg.policy.filesystem.declarativeDeny
+          );
 
-            sudo = {
-              allow = map (r: { inherit (r) argv; }) rootCfg.policy.sudo.declarativeAllow;
-              deny = map (r: { inherit (r) argv; }) rootCfg.policy.sudo.declarativeDeny;
-            };
-          }
-          // lib.optionalAttrs (rootCfg.policy.remoteHosts != { }) {
-            remote_hosts = rootCfg.policy.remoteHosts;
-          }
-          // lib.optionalAttrs rootCfg.policy.dbus.enable {
-            dbus = {
-              allow = map dbusRuleJson rootCfg.policy.dbus.declarativeAllow;
-              deny = map dbusRuleJson rootCfg.policy.dbus.declarativeDeny;
-            };
-          }
-          //
-            lib.optionalAttrs
-              (
-                config.agent-sandbox.gates.filesystem.enable
-                || rootCfg.policy.filesystem.declarativeAllow != [ ]
-                || rootCfg.policy.filesystem.declarativeDeny != [ ]
-              )
-              {
-                filesystem = {
-                  allow = [
-                    {
-                      access = "all";
-                      path = "/nix/store";
-                    }
-                  ]
-                  ++ map (r: { inherit (r) access path; }) rootCfg.policy.filesystem.declarativeAllow;
+          http = declRules proxyCfg;
 
-                  deny = [
-                    {
-                      access = "all";
-                      path = "~/.config/agent-sandbox";
-                    }
-                    {
-                      access = "all";
-                      path = "./.agent-sandbox";
-                    }
-                  ]
-                  ++ map (r: { inherit (r) access path; }) rootCfg.policy.filesystem.declarativeDeny;
-                };
-              }
-          //
-            lib.optionalAttrs
-              (
-                rootCfg.policy.fuse.enable
-                || rootCfg.policy.resources.declarativeAllow != [ ]
-                || rootCfg.policy.resources.declarativeDeny != [ ]
-              )
-              {
-                resources = {
-                  allow =
-                    # libfuse opens /dev/fuse before it falls back to the
-                    # fusermount3 shim and gives up when the open fails. A
-                    # descriptor with no mount behind it is inert: the sandbox
-                    # can mount only through the shim.
-                    lib.optional rootCfg.policy.fuse.enable {
-                      access = "open_read_write";
-                      kind = "device";
-                      path = "/dev/fuse";
-                    }
-                    ++ map (r: { inherit (r) access kind path; }) rootCfg.policy.resources.declarativeAllow;
+          resources =
+            if rootCfg.policy.fuse.enable || hasRules rootCfg.policy.resources then
+              pair (
+                # libfuse opens /dev/fuse before it falls back to the
+                # fusermount3 shim and gives up when the open fails. A
+                # descriptor with no mount behind it is inert: the sandbox
+                # can mount only through the shim.
+                optL rootCfg.policy.fuse.enable {
+                  access = "open_read_write";
+                  kind = "device";
+                  path = "/dev/fuse";
+                }
+                ++ rootCfg.policy.resources.declarativeAllow
+              ) rootCfg.policy.resources.declarativeDeny
+            else
+              null;
 
-                  deny = map (r: { inherit (r) access kind path; }) rootCfg.policy.resources.declarativeDeny;
-                };
-              }
-          //
-            lib.optionalAttrs
-              (rootCfg.policy.secrets.declarativeAllow != [ ] || rootCfg.policy.secrets.declarativeDeny != [ ])
-              {
-                secrets = {
-                  allow = map secretRuleJson rootCfg.policy.secrets.declarativeAllow;
-                  deny = map secretRuleJson rootCfg.policy.secrets.declarativeDeny;
-                };
-              }
-        );
+          secrets = if hasRules rootCfg.policy.secrets then declRules rootCfg.policy.secrets else null;
+          sudo = declRules rootCfg.policy.sudo;
+        });
 
-        networking.dhcpcd.denyInterfaces = lib.optional cfg.enable runtime.network.vethHost;
+        networking.dhcpcd.denyInterfaces = optL cfg.enable net.vethHost;
 
         systemd = {
           services.agent-sandbox-policy = {
             description = "Policy daemon for agent-sandbox";
-            before = lib.optionals cfg.enable [ "agent-sandbox-nfq.service" ];
+            before = optL cfg.enable nfqSvc;
 
             after =
-              lib.optionals cfg.enable [
-                "agent-sandbox-dns.service"
-                "agent-sandbox-netns.service"
+              optsL cfg.enable [
+                dnsSvc
+                netnsSvc
               ]
               ++ [
                 "agent-sandbox-policy.socket"
                 "network.target"
               ]
-              ++ lib.optional runtime.httpProxy.enable "agent-sandbox-policy-proxy.socket";
+              ++ optL rtProxy.enable "agent-sandbox-policy-proxy.socket";
 
-            wants = lib.optional cfg.enable "agent-sandbox-dns.service";
+            wants = optL cfg.enable dnsSvc;
 
             # Hard dependencies propagate restarts. policyd outlives a DNS
             # forwarder restart, so the forwarder is only wanted.
             requires = [
               "agent-sandbox-policy.socket"
             ]
-            ++ lib.optional cfg.enable "agent-sandbox-netns.service"
-            ++ lib.optional runtime.httpProxy.enable "agent-sandbox-policy-proxy.socket";
+            ++ optL cfg.enable netnsSvc
+            ++ optL rtProxy.enable "agent-sandbox-policy-proxy.socket";
 
             wantedBy = [ "multi-user.target" ];
 
-            serviceConfig = {
+            serviceConfig = runDir // {
               Type = "simple";
 
-              ExecStart = lib.escapeShellArgs (
+              ExecStart = esc (
                 [
-                  (
-                    if runtime.httpProxy.enable then
-                      "${proxyPolicyLauncher}/bin/agent-sandbox-policy-launch"
-                    else
-                      "${sandboxPkg}/bin/agent-sandbox-policyd"
-                  )
+                  (if rtProxy.enable then "${proxyPolicyLauncher}/bin/agent-sandbox-policy-launch" else bin "policyd")
                   "--socket"
                   runtime.policySocket
                   "--sandbox-socket"
@@ -814,57 +688,34 @@ in
                   runtime.exportedJson
                   "--approval-timeout"
                   (toString runtime.approvalTimeout)
-                ]
-                ++ lib.concatMap (value: [
-                  "--package-declarative"
-                  "${packageEffectiveName value}=/etc/agent-sandbox/packages/${packageEffectiveName value}.json"
-                ]) (lib.filter packageHasPolicy rootCfg.packages)
-                ++ lib.optionals (!runtime.interactiveApproval) [
-                  "--no-interactive-approval"
-                ]
-                ++ lib.optionals (runtime.autoSpawnPolicyUi && runtime.uiBackend != "none") [
-                  "--ui-spawn-cmd"
-                  "${sandboxPkg}/bin/agent-sandbox-ui"
-                ]
-                ++ lib.optionals runtime.httpProxy.enable [
-                  "--proxy-socket"
-                  runtime.httpProxy.socketPath
-                ]
-                ++ lib.optionals (runtime.exportedNix != "") [
-                  "--export-nix"
-                  runtime.exportedNix
-                ]
-                ++ lib.optionals runtime.pauseClockWhileFrozen [
-                  "--pause-clock-while-frozen"
-                ]
-                ++ lib.optionals config.agent-sandbox.gates.filesystem.enable [
                   "--fs-monitor-cmd"
-                  "${sandboxPkg}/bin/agent-sandbox-fsmon"
+                  (bin "fsmon")
+                  "--syscall-broker-cmd"
+                  (bin "syscall-broker")
                 ]
-                ++ lib.optionals config.agent-sandbox.policy.fuse.enable [
-                  "--fuse-mount-cmd"
-                  "${sandboxPkg}/bin/agent-sandbox-fuse-mount"
-                ]
-                ++
-                  lib.optionals
-                    (
-                      (config.agent-sandbox.gates.syscalls.enable && config.agent-sandbox.network.enable)
-                      || config.agent-sandbox.gates.resources.enable
-                      || config.agent-sandbox.gates.filesystem.enable
-                    )
-                    [
-                      "--syscall-broker-cmd"
-                      "${sandboxPkg}/bin/agent-sandbox-syscall-broker"
-                    ]
+                ++ lib.concatMap (
+                  v:
+                  let
+                    n = packageEffectiveName v;
+                  in
+                  [
+                    "--package-declarative"
+                    "${n}=/etc/agent-sandbox/packages/${n}.json"
+                  ]
+                ) (lib.filter packageHasPolicy rootCfg.packages)
+                ++ optL (!runtime.interactiveApproval) "--no-interactive-approval"
+                ++ optFlag (runtime.autoSpawnPolicyUi && runtime.uiBackend != "none") "--ui-spawn-cmd" (bin "ui")
+                ++ optFlag rtProxy.enable "--proxy-socket" rtProxy.socketPath
+                ++ optL runtime.pauseClockWhileFrozen "--pause-clock-while-frozen"
+                ++ optFlag rootCfg.policy.fuse.enable "--fuse-mount-cmd" (bin "fuse-mount")
               );
 
-              ExecStopPost = "+${sandboxPkg}/bin/agent-sandbox-policyd --cleanup-cgroup-freeze";
-              # Per-sandbox fsmon children outlive a policyd restart; they exit when their sandbox ends.
-              # A restarted policyd does not adopt them, so it does not notice one that dies afterwards.
+              ExecStopPost = "+${bin "policyd"} --cleanup-cgroup-freeze";
+              # Per-sandbox fsmon children outlive a stop or restart of policyd and keep gating their
+              # sandboxes; killing them with the unit would leave those sandboxes unchecked. The next
+              # policyd finds them in its state file and watches them.
               KillMode = "process";
               Restart = "on-failure";
-              RuntimeDirectory = "agent-sandbox";
-              RuntimeDirectoryPreserve = "yes";
               StateDirectory = "agent-sandbox";
             };
 
@@ -875,11 +726,8 @@ in
               AGENT_SANDBOX_RUNUSER = "${pkgs.util-linux}/bin/runuser";
               AGENT_SANDBOX_UI_BACKEND = runtime.uiBackend;
             }
-            // lib.optionalAttrs (runtime.httpProxy.enable && runtime.httpProxy.gid != null) {
-              AGENT_SANDBOX_PROXY_GID_OVERRIDE = toString runtime.httpProxy.gid;
-            }
-            // lib.optionalAttrs (runtime.uiBackend == "zenity") {
-              AGENT_SANDBOX_ZENITY = "${pkgs.zenity}/bin/zenity";
+            // lib.optionalAttrs (rtProxy.enable && rtProxy.gid != null) {
+              AGENT_SANDBOX_PROXY_GID_OVERRIDE = toString rtProxy.gid;
             };
 
             # Restart in place on a config switch. A stop-and-start makes
@@ -887,41 +735,27 @@ in
             # requests fail while a socket is gone. The stopping daemon hands
             # the proxy session and UI session approvals to its successor.
             stopIfChanged = false;
-
           };
 
           # systemd owns the sandbox socket so connections queue across policyd
           # restarts. Sandboxes bind its directory, which also creates it here,
           # so a re-created socket stays reachable from running sandboxes.
           sockets = {
-            agent-sandbox-policy = {
-              description = "Sandbox-facing policy socket for agent-sandbox";
-
-              socketConfig = {
-                FileDescriptorName = "sandbox";
-                ListenStream = agentSandboxLib.sandboxPolicySocket;
-                SocketMode = "0666";
-              };
-
-              wantedBy = [ "sockets.target" ];
-            };
+            agent-sandbox-policy =
+              mkSocket "Sandbox-facing policy socket for agent-sandbox" "sandbox"
+                agentSandboxLib.sandboxPolicySocket
+                { SocketMode = "0666"; };
           }
-          // lib.optionalAttrs runtime.httpProxy.enable {
+          // lib.optionalAttrs rtProxy.enable {
             # The transparent proxy's requests queue across policyd restarts
             # too, so it can resume its session instead of failing closed.
-            agent-sandbox-policy-proxy = {
-              description = "Proxy-facing policy socket for agent-sandbox";
-
-              socketConfig = {
-                FileDescriptorName = "proxy";
-                ListenStream = runtime.httpProxy.socketPath;
-                Service = "agent-sandbox-policy.service";
-                SocketGroup = if runtime.httpProxy.gid != null then toString runtime.httpProxy.gid else proxyGroup;
-                SocketMode = "0660";
-              };
-
-              wantedBy = [ "sockets.target" ];
-            };
+            agent-sandbox-policy-proxy =
+              mkSocket "Proxy-facing policy socket for agent-sandbox" "proxy" rtProxy.socketPath
+                {
+                  Service = polSvc;
+                  SocketGroup = if rtProxy.gid != null then toString rtProxy.gid else proxyGroup;
+                  SocketMode = "0660";
+                };
           };
         };
       }
@@ -934,7 +768,7 @@ in
             "net.ipv6.conf.all.forwarding" = 1;
           };
 
-          kernelModules = lib.optionals cfg.httpProxy.enable [
+          kernelModules = optsL proxyCfg.enable [
             "nf_tproxy_ipv4"
             "nf_tproxy_ipv6"
           ];
@@ -944,10 +778,10 @@ in
           "agent-sandbox/nsswitch.conf".text = nsswitchConfText;
           "agent-sandbox/resolv.conf".text = resolvConfText;
         }
-        // lib.optionalAttrs cfg.httpProxy.enable {
+        // lib.optionalAttrs proxyCfg.enable {
           "agent-sandbox/proxy-upstream-cidrs.json" = {
             mode = "0644";
-            text = builtins.toJSON cfg.httpProxy.upstreamAllowCidrs;
+            text = builtins.toJSON proxyCfg.upstreamAllowCidrs;
           };
         };
 
@@ -955,15 +789,15 @@ in
         # later input chains. Open bridge ports declaratively on the veth interface.
         networking.firewall = {
           extraCommands = lib.mkIf (!config.networking.nftables.enable) ''
-            iptables -A nixos-fw -i ${runtime.network.vethHost} -d 127.0.0.1 -m conntrack --ctstate DNAT -j nixos-fw-accept
+            iptables -A nixos-fw -i ${net.vethHost} -d 127.0.0.1 -m conntrack --ctstate DNAT -j nixos-fw-accept
           '';
 
           # Sandbox flows DNATed to host localhost may use any port.
           extraInputRules = lib.mkIf config.networking.nftables.enable ''
-            iifname "${runtime.network.vethHost}" ip daddr 127.0.0.1 ct status dnat accept
+            iifname "${net.vethHost}" ip daddr 127.0.0.1 ct status dnat accept
           '';
 
-          interfaces.${runtime.network.vethHost} = {
+          interfaces.${net.vethHost} = {
             allowedTCPPorts = lib.mkAfter ([ 53 ] ++ loopbackTcpPorts);
             allowedUDPPorts = lib.mkAfter ([ 53 ] ++ loopbackUdpPorts);
           };
@@ -976,37 +810,34 @@ in
           owner = "root";
           setgid = false;
           setuid = false;
-          source = "${sandboxPkg}/bin/agent-sandbox-enter";
+          source = bin "enter";
         };
 
         systemd.services = {
-          agent-sandbox-dns = {
+          agent-sandbox-dns = mkDaemon {
             description = "DNS forwarder for agent-sandbox (forwards raw DNS and records IP→hostname cache)";
 
             before = [
-              "agent-sandbox-nfq.service"
-              "agent-sandbox-policy.service"
+              nfqSvc
+              polSvc
             ];
 
             after = [
-              "agent-sandbox-netns.service"
+              netnsSvc
               "network.target"
               "systemd-resolved.service"
             ]
-            ++ lib.optional cfg.httpProxy.enable "agent-sandbox-proxy-init.service";
+            ++ optL proxyCfg.enable initSvc;
 
             # Ordered after the CA init for its ECH config, but a re-run of
             # the init must not restart the forwarder.
-            wants = lib.optional cfg.httpProxy.enable "agent-sandbox-proxy-init.service";
-            requires = [ "agent-sandbox-netns.service" ];
-            wantedBy = [ "multi-user.target" ];
+            wants = optL proxyCfg.enable initSvc;
+            requires = [ netnsSvc ];
 
-            serviceConfig = networkDaemonHardening // {
-              Type = "simple";
-
-              ExecStart = lib.escapeShellArgs (
+            serviceConfig = runDir // {
+              ExecStart = esc (
                 [
-                  "${sandboxPkg}/bin/agent-sandbox-dns-forwarder"
+                  (bin "dns-forwarder")
                   "--listen-host"
                   runtime.hostIp
                   "--listen-port"
@@ -1018,43 +849,54 @@ in
                   "--push-socket"
                   "/run/agent-sandbox/dns-push.sock"
                 ]
-                ++ lib.optionals cfg.httpProxy.enable [
+                ++ optsL proxyCfg.enable [
                   "--cache-client-ip"
-                  runtime.network.netnsIp
+                  net.netnsIp
                   "--ech-config-path"
                   "${proxyStateDir}/ech-config-list"
+                  "--suppress-https-svcb"
                 ]
-                ++ lib.optional cfg.httpProxy.enable "--suppress-https-svcb"
               );
 
               KillMode = "control-group";
               LimitNOFILE = 2048;
               MemoryMax = "256M";
               Restart = "on-failure";
-              RuntimeDirectory = "agent-sandbox";
-              RuntimeDirectoryPreserve = "yes";
               TasksMax = 512;
             };
 
-            bindsTo = [ "agent-sandbox-netns.service" ];
+            bindsTo = [ netnsSvc ];
           };
 
-          agent-sandbox-netns = {
+          agent-sandbox-loopback = mkOneshot {
+            description = "Share localhost with the agent-sandbox network namespace";
+            before = [ "multi-user.target" ];
+            after = [ netnsSvc ];
+            requires = [ netnsSvc ];
+
+            serviceConfig = {
+              ExecStart = "${loopbackBpfPkg}/bin/agent-sandbox-loopback-bpf";
+              ExecStop = "${loopbackBpfPkg}/bin/agent-sandbox-loopback-bpf cleanup";
+            };
+
+            # A restart detaches the bridge before reattaching it, cutting
+            # sandbox access to host localhost services, so a switch keeps it.
+            restartIfChanged = false;
+          };
+
+          agent-sandbox-netns = mkOneshot {
             before = [
-              "agent-sandbox-dns.service"
-              "agent-sandbox-nfq.service"
-              "agent-sandbox-policy.service"
+              dnsSvc
+              nfqSvc
+              polSvc
             ];
 
             after = [ "network-pre.target" ] ++ egressDeviceUnits;
             wants = egressDeviceUnits;
-            wantedBy = [ "multi-user.target" ];
 
             serviceConfig = networkNamespaceSetupHardening // {
-              Type = "oneshot";
               ExecStart = "${netnsUpPkg}/bin/agent-sandbox-netns-up";
               ExecStop = "${netnsDownPkg}/bin/agent-sandbox-netns-down";
-              RemainAfterExit = true;
             };
 
             # Every sandbox network stack lives in this namespace; netns-down
@@ -1063,29 +905,26 @@ in
             restartIfChanged = false;
           };
 
-          agent-sandbox-nfq = {
+          agent-sandbox-nfq = mkDaemon {
             description = "Transport-layer policy enforcer inside agent-sandbox netns";
 
             after = [
-              "agent-sandbox-dns.service"
-              "agent-sandbox-netns.service"
-              "agent-sandbox-policy.service"
+              dnsSvc
+              netnsSvc
+              polSvc
             ];
 
             # nfq reaches policyd and the forwarder through sockets that
             # outlive their restarts, so neither restart may restart nfq.
             wants = [
-              "agent-sandbox-dns.service"
-              "agent-sandbox-policy.service"
+              dnsSvc
+              polSvc
             ];
 
-            requires = [ "agent-sandbox-netns.service" ];
-            wantedBy = [ "multi-user.target" ];
+            requires = [ netnsSvc ];
 
-            serviceConfig = networkDaemonHardening // {
-              Type = "simple";
-
-              ExecStart = lib.escapeShellArgs (
+            serviceConfig = runDir // {
+              ExecStart = esc (
                 [
                   (toString nfqLauncher)
                   "--owner-iterator"
@@ -1101,74 +940,71 @@ in
                   "--push-socket"
                   "/run/agent-sandbox/dns-push.sock"
                 ]
-                ++ lib.optionals verdictGateEnabled [
-                  "--verdict-map"
-                  verdictMapDir
-                ]
-                ++ lib.optionals cfg.httpProxy.enable [
+                ++ optFlag verdictGateEnabled "--verdict-map" verdictMapDir
+                ++ optsL proxyCfg.enable [
                   "--proxy-mode"
                   "--ready-file"
                   nfqReadyPath
                 ]
-                ++ lib.optionals (cfg.httpProxy.enable && cfg.httpProxy.http3.enable) [
-                  "--udp-proxy-ports"
-                  http3UdpPortsComma
-                ]
+                ++ optFlag (proxyCfg.enable && proxyCfg.http3.enable) "--udp-proxy-ports" http3UdpPortsComma
               );
 
-              ExecStartPre = lib.optionals cfg.httpProxy.enable [
-                "${readinessMarkerPkg}/bin/agent-sandbox-readiness-marker ${nfqReadyPath}"
-              ];
-
-              ExecStopPost = lib.optionals cfg.httpProxy.enable [
-                "${readinessMarkerPkg}/bin/agent-sandbox-readiness-marker ${nfqReadyPath}"
-              ];
-
-              NetworkNamespacePath = "/run/netns/${runtime.network.netnsName}";
-              RuntimeDirectory = "agent-sandbox";
-              RuntimeDirectoryPreserve = "yes";
+              ExecStartPre = optL proxyCfg.enable (mkReadiness nfqReadyPath);
+              ExecStopPost = optL proxyCfg.enable (mkReadiness nfqReadyPath);
+              NetworkNamespacePath = netnsPath;
             };
 
             environment.AGENT_SANDBOX_DNS_CACHE = "/run/agent-sandbox/dns-cache.json";
           };
         }
-        // lib.optionalAttrs cfg.httpProxy.enable {
-          agent-sandbox-proxy = {
+        // lib.optionalAttrs verdictGateEnabled {
+          agent-sandbox-verdict-gate = mkOneshot {
+            description = "Fail denied sandbox destinations in the kernel from the published verdict map";
+
+            before = [
+              "multi-user.target"
+              nfqSvc
+            ];
+
+            after = [ netnsSvc ];
+            requires = [ netnsSvc ];
+
+            serviceConfig = {
+              ExecStart = "${verdictGateBpfPkg}/bin/agent-sandbox-verdict-gate-bpf";
+              ExecStop = "${verdictGateBpfPkg}/bin/agent-sandbox-verdict-gate-bpf cleanup";
+            };
+          };
+        }
+        // lib.optionalAttrs proxyCfg.enable {
+          agent-sandbox-proxy = mkDaemon {
             description = "Fail-closed transparent HTTP interceptor";
-            before = [ "agent-sandbox-proxy-route.service" ];
+            before = [ routeSvc ];
 
             after = [
-              "agent-sandbox-dns.service"
-              "agent-sandbox-netns.service"
-              "agent-sandbox-policy.service"
-              "agent-sandbox-proxy-firewall.service"
-              "agent-sandbox-proxy-init.service"
+              dnsSvc
+              fwSvc
+              initSvc
+              netnsSvc
+              polSvc
             ];
 
             wants = [
-              "agent-sandbox-dns.service"
-              "agent-sandbox-policy.service"
-              "agent-sandbox-proxy-init.service"
-              "agent-sandbox-proxy-route.service"
+              dnsSvc
+              initSvc
+              polSvc
+              routeSvc
             ];
 
             # Only a lost namespace or egress firewall must stop the proxy.
             # It resumes its policy session across policyd restarts, and the
             # forwarder and CA init may re-run beneath it.
             requires = [
-              "agent-sandbox-netns.service"
-              "agent-sandbox-proxy-firewall.service"
+              fwSvc
+              netnsSvc
             ];
 
-            wantedBy = [ "multi-user.target" ];
-
-            serviceConfig = networkDaemonHardening // {
-              Type = "simple";
-
-              AmbientCapabilities = [
-                "CAP_NET_ADMIN"
-              ]
-              ++ lib.optional cfg.httpProxy.http3.enable "CAP_NET_BIND_SERVICE";
+            serviceConfig = {
+              AmbientCapabilities = proxyCaps;
 
               # Every lookup the proxy makes goes through the resolver the
               # sandbox itself uses: the same nsswitch (files, then DNS) and the
@@ -1180,24 +1016,13 @@ in
                 "/etc/agent-sandbox/resolv.conf:/etc/resolv.conf"
               ];
 
-              CapabilityBoundingSet = [
-                "CAP_NET_ADMIN"
-              ]
-              ++ lib.optional cfg.httpProxy.http3.enable "CAP_NET_BIND_SERVICE";
-
+              CapabilityBoundingSet = proxyCaps;
               ExecStart = "${proxyLaunchPkg}/bin/agent-sandbox-proxy-launch";
-
-              ExecStartPre = [
-                "+${readinessMarkerPkg}/bin/agent-sandbox-readiness-marker ${proxyReadyPath}"
-              ];
-
-              ExecStopPost = [
-                "+${readinessMarkerPkg}/bin/agent-sandbox-readiness-marker ${proxyReadyPath}"
-              ];
-
+              ExecStartPre = [ "+${mkReadiness proxyReadyPath}" ];
+              ExecStopPost = [ "+${mkReadiness proxyReadyPath}" ];
               Group = proxyGroup;
               InaccessiblePaths = [ "-/run/nscd" ];
-              NetworkNamespacePath = "/run/netns/${runtime.network.netnsName}";
+              NetworkNamespacePath = netnsPath;
 
               # Read-only and not a RuntimeDirectory: systemd chowns a runtime
               # directory recursively to its unit's user, which would hand the
@@ -1216,7 +1041,7 @@ in
 
             environment = {
               AGENT_SANDBOX_PROXY_SESSION_READY = proxyReadyPath;
-              AGENT_SANDBOX_PROXY_SOCKET = runtime.httpProxy.socketPath;
+              AGENT_SANDBOX_PROXY_SOCKET = rtProxy.socketPath;
               CURL_CA_BUNDLE = proxyBundlePath;
               REQUESTS_CA_BUNDLE = proxyBundlePath;
               SSL_CERT_FILE = proxyBundlePath;
@@ -1226,31 +1051,27 @@ in
             # the running proxy; a new proxy takes over at the next boot or
             # an explicit restart.
             restartIfChanged = false;
-
           };
 
-          agent-sandbox-proxy-firewall = {
+          agent-sandbox-proxy-firewall = mkOneshot {
             description = "Restrictive egress firewall for agent-sandbox transparent proxy";
-            before = [ "agent-sandbox-proxy.service" ];
+            before = [ proxySvc ];
 
             after = [
-              "agent-sandbox-netns.service"
-              "agent-sandbox-proxy-init.service"
+              initSvc
+              netnsSvc
               "network.target"
             ];
 
-            wants = [ "agent-sandbox-proxy-init.service" ];
-            requires = [ "agent-sandbox-netns.service" ];
-            wantedBy = [ "multi-user.target" ];
-            partOf = [ "agent-sandbox-proxy.service" ];
+            wants = [ initSvc ];
+            requires = [ netnsSvc ];
+            partOf = [ proxySvc ];
 
             serviceConfig = networkSetupHardening // {
-              Type = "oneshot";
-              ExecReload = lib.escapeShellArgs proxyFirewallArgs;
-              ExecStart = lib.escapeShellArgs proxyFirewallArgs;
-              ExecStopPost = lib.escapeShellArgs (proxyFirewallArgs ++ [ "cleanup" ]);
-              NetworkNamespacePath = "/run/netns/${runtime.network.netnsName}";
-              RemainAfterExit = true;
+              ExecReload = esc proxyFirewallArgs;
+              ExecStart = esc proxyFirewallArgs;
+              ExecStopPost = esc (proxyFirewallArgs ++ [ "cleanup" ]);
+              NetworkNamespacePath = netnsPath;
             };
 
             # A restart would run the cleanup and open a window without the
@@ -1259,175 +1080,92 @@ in
             reloadIfChanged = true;
           };
 
-          agent-sandbox-proxy-init = {
+          agent-sandbox-proxy-init = mkOneshot {
             description = "Initialize agent-sandbox interception CA";
 
             before = [
-              "agent-sandbox-proxy-firewall.service"
-              "agent-sandbox-proxy.service"
+              fwSvc
+              proxySvc
             ];
 
             after = [
-              "agent-sandbox-netns.service"
+              netnsSvc
               "network-pre.target"
             ];
 
-            requires = [ "agent-sandbox-netns.service" ];
-            wantedBy = [ "multi-user.target" ];
+            requires = [ netnsSvc ];
 
-            serviceConfig = networkSetupHardening // {
-              Type = "oneshot";
-
-              ExecStart = lib.escapeShellArgs [
-                "${proxyInitPkg}/bin/agent-sandbox-proxy-init"
-                proxyStateDir
-                proxyBundlePath
-                "/etc/ssl/certs/ca-bundle.crt"
-                "${sandboxPkg}/bin/agent-sandbox-proxy"
-              ];
-
-              ExecStartPost = "${pkgs.coreutils}/bin/chown -R ${proxyUser}:${proxyGroup} ${proxyStateDir}";
-
-              LoadCredential =
-                lib.optionals (proxyCaCertificate != null) [
-                  "proxy-ca-cert:${proxyCaCertificate}"
-                ]
-                ++ lib.optionals (proxyCaPrivateKey != null) [
-                  "proxy-ca-key:${proxyCaPrivateKey}"
+            serviceConfig =
+              networkSetupHardening
+              // runDir
+              // {
+                ExecStart = esc [
+                  "${proxyInitPkg}/bin/agent-sandbox-proxy-init"
+                  proxyStateDir
+                  proxyBundlePath
+                  "/etc/ssl/certs/ca-bundle.crt"
+                  (bin "proxy")
                 ];
 
-              RemainAfterExit = true;
-              RuntimeDirectory = "agent-sandbox";
-              RuntimeDirectoryPreserve = "yes";
-              StateDirectory = "agent-sandbox/proxy";
-              StateDirectoryMode = "0700";
-            };
+                ExecStartPost = "${pkgs.coreutils}/bin/chown -R ${proxyUser}:${proxyGroup} ${proxyStateDir}";
+
+                LoadCredential =
+                  optL (proxyCaCertificate != null) "proxy-ca-cert:${proxyCaCertificate}"
+                  ++ optL (proxyCaPrivateKey != null) "proxy-ca-key:${proxyCaPrivateKey}";
+
+                StateDirectory = "agent-sandbox/proxy";
+                StateDirectoryMode = "0700";
+              };
           };
 
-          agent-sandbox-proxy-route = {
+          agent-sandbox-proxy-route = mkOneshot {
             description = "Install fail-closed TPROXY routes for the proxy generation";
 
             after = [
-              "agent-sandbox-proxy-firewall.service"
-              "agent-sandbox-proxy.service"
+              fwSvc
+              proxySvc
             ];
 
             requires = [
-              "agent-sandbox-proxy-firewall.service"
-              "agent-sandbox-proxy.service"
+              fwSvc
+              proxySvc
             ];
 
-            wantedBy = [ "multi-user.target" ];
-            partOf = [ "agent-sandbox-proxy.service" ];
+            partOf = [ proxySvc ];
 
             serviceConfig = networkSetupHardening // {
-              Type = "oneshot";
+              ExecStart = esc (proxyTproxyRouteBaseArgs ++ optL rtProxy.http3.enable http3UdpPortsSpace);
 
-              ExecStart = lib.escapeShellArgs (
-                [
-                  "${proxyTproxyRoutePkg}/bin/agent-sandbox-proxy-tproxy-route"
-                  "18080"
-                  "51820"
-                  proxyMark
-                  "agent_sandbox_proxy_tproxy"
-                  (toString runtime.queueNumber)
-                  proxyUser
-                  "agent-sandbox-proxy.service"
-                  "agent-sandbox-nfq.service"
-                  proxyReadyPath
-                  nfqReadyPath
-                ]
-                ++ lib.optionals runtime.httpProxy.http3.enable [
-                  http3UdpPortsSpace
-                ]
-              );
-
-              ExecStopPost = lib.escapeShellArgs (
-                [
-                  "${proxyTproxyRoutePkg}/bin/agent-sandbox-proxy-tproxy-route"
-                  "18080"
-                  "51820"
-                  proxyMark
-                  "agent_sandbox_proxy_tproxy"
-                  (toString runtime.queueNumber)
-                  proxyUser
-                  "agent-sandbox-proxy.service"
-                  "agent-sandbox-nfq.service"
-                  proxyReadyPath
-                  nfqReadyPath
-                ]
+              ExecStopPost = esc (
+                proxyTproxyRouteBaseArgs
                 ++ [
-                  (lib.optionalString runtime.httpProxy.http3.enable http3UdpPortsSpace)
+                  (lib.optionalString rtProxy.http3.enable http3UdpPortsSpace)
                   "cleanup"
                 ]
               );
 
-              NetworkNamespacePath = "/run/netns/${runtime.network.netnsName}";
-              RemainAfterExit = true;
+              NetworkNamespacePath = netnsPath;
               Restart = "on-failure";
               RestartSec = 1;
               SuccessExitStatus = [ "143" ];
             };
 
-            bindsTo = [ "agent-sandbox-proxy.service" ];
+            bindsTo = [ proxySvc ];
             # A re-run fails closed first, resetting every intercepted
             # connection, so a switch keeps the installed routes.
             restartIfChanged = false;
           };
         };
 
-        users = {
-          groups.${proxyGroup} = lib.mkIf cfg.httpProxy.enable { };
+        users = lib.mkIf proxyCfg.enable {
+          groups.${proxyGroup} = { };
 
-          users.${proxyUser} = lib.mkIf cfg.httpProxy.enable {
+          users.${proxyUser} = {
             createHome = false;
             description = "agent-sandbox transparent HTTP proxy";
             group = proxyGroup;
             home = "/var/empty";
             isSystemUser = true;
-          };
-        };
-      })
-
-      (lib.mkIf cfg.enable {
-        systemd.services.agent-sandbox-loopback = {
-          description = "Share localhost with the agent-sandbox network namespace";
-          before = [ "multi-user.target" ];
-          after = [ "agent-sandbox-netns.service" ];
-          requires = [ "agent-sandbox-netns.service" ];
-          wantedBy = [ "multi-user.target" ];
-
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = "${loopbackBpfPkg}/bin/agent-sandbox-loopback-bpf";
-            ExecStop = "${loopbackBpfPkg}/bin/agent-sandbox-loopback-bpf cleanup";
-            RemainAfterExit = true;
-          };
-
-          # A restart detaches the bridge before reattaching it, cutting
-          # sandbox access to host localhost services, so a switch keeps it.
-          restartIfChanged = false;
-        };
-      })
-
-      (lib.mkIf (cfg.enable && verdictGateEnabled) {
-        systemd.services.agent-sandbox-verdict-gate = {
-          description = "Fail denied sandbox destinations in the kernel from the published verdict map";
-
-          before = [
-            "agent-sandbox-nfq.service"
-            "multi-user.target"
-          ];
-
-          after = [ "agent-sandbox-netns.service" ];
-          requires = [ "agent-sandbox-netns.service" ];
-          wantedBy = [ "multi-user.target" ];
-
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = "${verdictGateBpfPkg}/bin/agent-sandbox-verdict-gate-bpf";
-            ExecStop = "${verdictGateBpfPkg}/bin/agent-sandbox-verdict-gate-bpf cleanup";
-            RemainAfterExit = true;
           };
         };
       })

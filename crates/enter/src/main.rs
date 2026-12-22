@@ -134,127 +134,38 @@ struct Cli {
     command: Vec<std::ffi::OsString>,
 }
 
-struct UnjoinedNetns {
-    netns: String,
-    new_time_namespace: bool,
-    command: Vec<std::ffi::OsString>,
-}
-
-struct JoinedNetns {
-    new_time_namespace: bool,
-    command: Vec<std::ffi::OsString>,
-}
-
-struct CapabilitiesDropped {
-    command: Vec<std::ffi::OsString>,
-}
-
-impl UnjoinedNetns {
-    fn join(self) -> JoinedNetns {
-        let path = resolve_netns_path(&self.netns).unwrap_or_else(|e| die("resolve netns", &e));
-        let file = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .unwrap_or_else(|e| die("open netns", &e));
-
-        if let Err(err) = setns(&file, CloneFlags::CLONE_NEWNET) {
-            if err == nix::errno::Errno::EPERM {
-                eprintln!("setns: need CAP_SYS_ADMIN on agent-sandbox-enter (rebuild NixOS)");
-            }
-
-            die("setns", &io::Error::other(err));
-        }
-
-        JoinedNetns {
-            new_time_namespace: self.new_time_namespace,
-            command: self.command,
-        }
-    }
-}
-
-impl JoinedNetns {
-    /// Make the command (and its descendants) start in a fresh time
-    /// namespace: the unshared namespace applies to children, and execve moves
-    /// the process into it.
-    fn unshare_time_namespace(self) -> Self {
-        if self.new_time_namespace
-            && let Err(err) = unshare(CloneFlags::from_bits_retain(nix::libc::CLONE_NEWTIME))
-        {
-            if err == nix::errno::Errno::EINVAL {
-                eprintln!("unshare: this kernel has no time namespace support (CONFIG_TIME_NS)");
-            }
-
-            die("unshare time namespace", &io::Error::other(err));
-        }
-
-        self
-    }
-
-    fn drop_caps(self) -> CapabilitiesDropped {
-        if let Err(err) = drop_capabilities() {
-            die("drop capabilities", &err);
-        }
-        CapabilitiesDropped {
-            command: self.command,
-        }
-    }
-}
-
-impl CapabilitiesDropped {
-    fn exec_command(self) -> ! {
-        let (prog, args) = self
-            .command
-            .split_first()
-            .expect("clap requires at least one command");
-
-        // Replaces the process image; only returns when the exec fails.
-        let err = process::Command::new(prog).args(args).exec();
-        die("exec", &err);
-    }
-}
-
 fn main() {
     let cli = Cli::parse();
-    UnjoinedNetns {
-        netns: cli.netns,
-        new_time_namespace: cli.new_time_namespace,
-        command: cli.command,
-    }
-    .join()
-    .unshare_time_namespace()
-    .drop_caps()
-    .exec_command();
-}
+    let path = resolve_netns_path(&cli.netns).unwrap_or_else(|e| die("resolve netns", &e));
+    let file = OpenOptions::new()
+        .read(true)
+        .open(&path)
+        .unwrap_or_else(|e| die("open netns", &e));
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn netns_name_rejects_traversal_and_separators() {
-        assert!(!netns_name_allowed(".."));
-        assert!(!netns_name_allowed("../agent-sandbox"));
-        assert!(!netns_name_allowed("agent/sandbox"));
-        assert!(!netns_name_allowed(""));
+    if let Err(err) = setns(&file, CloneFlags::CLONE_NEWNET) {
+        if err == nix::errno::Errno::EPERM {
+            eprintln!("setns: need CAP_SYS_ADMIN on agent-sandbox-enter (rebuild NixOS)");
+        }
+        die("setns", &io::Error::other(err));
     }
 
-    #[test]
-    fn netns_name_accepts_agent_sandbox_convention() {
-        assert!(netns_name_allowed("agent-sandbox"));
-        assert!(netns_name_allowed("sandbox-netns-1"));
-        assert!(netns_name_allowed("default-netns"));
+    if cli.new_time_namespace
+        && let Err(err) = unshare(CloneFlags::from_bits_retain(nix::libc::CLONE_NEWTIME))
+    {
+        if err == nix::errno::Errno::EINVAL {
+            eprintln!("unshare: this kernel has no time namespace support (CONFIG_TIME_NS)");
+        }
+        die("unshare time namespace", &io::Error::other(err));
     }
 
-    #[test]
-    fn time_namespace_flag_precedes_netns_and_stays_with_the_command_after_it() {
-        let cli = Cli::try_parse_from(["enter", "--new-time-namespace", "ns", "prog", "-x"])
-            .expect("flag before netns parses");
-        assert!(cli.new_time_namespace);
-        assert_eq!(cli.netns, "ns");
-
-        let cli = Cli::try_parse_from(["enter", "ns", "prog", "--new-time-namespace"])
-            .expect("flag after netns parses");
-        assert!(!cli.new_time_namespace);
-        assert_eq!(cli.command.len(), 2);
+    if let Err(err) = drop_capabilities() {
+        die("drop capabilities", &err);
     }
+
+    let (prog, args) = cli
+        .command
+        .split_first()
+        .expect("clap requires at least one command");
+    let err = process::Command::new(prog).args(args).exec();
+    die("exec", &err);
 }

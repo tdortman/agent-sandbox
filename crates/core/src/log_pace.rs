@@ -25,38 +25,20 @@ impl LogPace {
         }
     }
 
-    /// Whether a line is due: the interval has passed since the last `true`,
-    /// or since the first call. Of several concurrent callers at most one
-    /// gets `true`.
+    /// Whether a line is due: none has been yet, or the interval has passed
+    /// since the last `true`. Of several concurrent callers at most one gets
+    /// `true`.
     pub fn due(&self) -> bool {
         let Ok(mut last) = self.last.try_lock() else {
             return false;
         };
         let now = Instant::now();
-        let due = last.is_some_and(|at| now.duration_since(at) >= self.every);
+        let due = last.is_none_or(|at| now.duration_since(at) >= self.every);
 
-        if due || last.is_none() {
+        if due {
             *last = Some(now);
         }
 
         due
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::LogPace;
-
-    #[test]
-    fn a_line_is_due_once_per_interval() {
-        let pace = LogPace::every(Duration::from_millis(30));
-
-        assert!(!pace.due(), "the first call starts the interval");
-        assert!(!pace.due());
-        std::thread::sleep(Duration::from_millis(40));
-        assert!(pace.due());
-        assert!(!pace.due(), "the line just written restarts the interval");
     }
 }

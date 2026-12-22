@@ -44,14 +44,14 @@ impl NetworkPolicyRevocation {
     /// Returns an error for inaccessible pins or an incompatible map.
     pub fn open(path: &Path) -> io::Result<Self> {
         let data = MapData::from_pin(path).map_err(io::Error::other)?;
-        let info = data.info().map_err(io::Error::other)?;
-        if info.map_type().map_err(io::Error::other)? != MapType::Array
-            || info.key_size() != 4
-            || info.value_size() != 8
-            || info.max_entries() != 1
-        {
-            return Err(io::Error::other("invalid network revocation map layout"));
-        }
+        crate::internal::check_map_layout(
+            &data,
+            MapType::Array,
+            4,
+            8,
+            Some(1),
+            "invalid network revocation map layout",
+        )?;
         let map = Map::Array(data);
         let value = Array::<_, u64>::try_from(&map)
             .map_err(io::Error::other)?

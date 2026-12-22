@@ -20,7 +20,6 @@ use bytes::{Buf, Bytes};
 use clap::Parser;
 use h3::quic::SendStream as _;
 use h3_datagram::datagram_handler::HandleDatagramsExt;
-use rustls::pki_types::pem::PemObject;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -93,13 +92,11 @@ fn expect(name: &str, actual: &[u8], expected: &[u8]) -> Result<(), Failure> {
     .into())
 }
 
-fn client_endpoint(ca_file: &PathBuf, remote: &SocketAddr) -> Result<quinn::Endpoint, Failure> {
-    let mut roots = rustls::RootCertStore::empty();
-
-    for certificate in rustls::pki_types::CertificateDer::pem_file_iter(ca_file)? {
-        roots.add(certificate?)?;
-    }
-
+fn client_endpoint(
+    ca_file: &std::path::Path,
+    remote: &SocketAddr,
+) -> Result<quinn::Endpoint, Failure> {
+    let roots = agent_sandbox_proxy::remote::load_root_cert_store(ca_file)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -136,18 +133,14 @@ async fn drive_connection(
                 connection.inner.accepted_streams_mut().wt_uni_streams.pop()
             {
                 let stream = h3_webtransport::stream::RecvStream::new(stream);
-
                 if incoming.send(IncomingUni { session_id, stream }).is_err() {
                     return Poll::Ready(());
                 }
-
                 continue;
             }
-
             if connection.poll_close(context).is_ready() {
                 return Poll::Ready(());
             }
-
             if connection
                 .inner
                 .accepted_streams_mut()
@@ -161,30 +154,25 @@ async fn drive_connection(
     .await;
 }
 
-async fn read_to_end<R>(stream: &mut R) -> Result<Vec<u8>, Failure>
-where
-    R: h3::quic::RecvStream<Buf = Bytes>,
-{
+async fn read_to_end<R: h3::quic::RecvStream<Buf = Bytes>>(
+    stream: &mut R,
+) -> Result<Vec<u8>, Failure> {
     let mut received = Vec::new();
-
-    while let Some(mut chunk) = std::future::poll_fn(|context| stream.poll_data(context)).await? {
+    while let Some(mut chunk) = std::future::poll_fn(|cx| stream.poll_data(cx)).await? {
         received.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
     }
-
     Ok(received)
 }
 
-async fn write_and_finish<S>(stream: &mut S, payload: &[u8]) -> Result<(), Failure>
-where
-    S: h3::quic::SendStream<Bytes> + h3::quic::SendStreamUnframed<Bytes>,
-{
+async fn write_and_finish<S: h3::quic::SendStream<Bytes> + h3::quic::SendStreamUnframed<Bytes>>(
+    stream: &mut S,
+    payload: &[u8],
+) -> Result<(), Failure> {
     let mut payload = Bytes::copy_from_slice(payload);
-
     while payload.has_remaining() {
-        std::future::poll_fn(|context| stream.poll_send(context, &mut payload)).await?;
+        std::future::poll_fn(|cx| stream.poll_send(cx, &mut payload)).await?;
     }
-
-    std::future::poll_fn(|context| stream.poll_finish(context)).await?;
+    std::future::poll_fn(|cx| stream.poll_finish(cx)).await?;
     Ok(())
 }
 
@@ -230,16 +218,16 @@ async fn run(args: Args) -> Result<(), Failure> {
     };
 
     let endpoint = client_endpoint(&args.ca_file, &server)?;
-
     let quic = step("QUIC handshake", async {
         Ok(endpoint.connect(server, &host)?.await?)
     })
     .await?;
 
     let mut builder = h3::client::builder();
-    builder.enable_extended_connect(true);
-    builder.enable_datagram(true);
-    builder.enable_webtransport(true);
+    builder
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .enable_webtransport(true);
 
     let (connection, mut send_request) = builder
         .build::<_, _, Bytes>(h3_quinn::Connection::new(quic.clone()))

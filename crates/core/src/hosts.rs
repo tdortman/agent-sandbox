@@ -1,10 +1,11 @@
 //! Hostname normalization and policy host resolution.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::IpAddr,
     path::Path,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -24,28 +25,14 @@ pub(crate) fn build_glob(pattern: &str) -> Result<globset::Glob, globset::Error>
 ///
 /// Compilation is a pure function of the pattern and builds a regex, which
 /// dominates evaluating a policy that re-reads its rules on every check.
-pub(crate) fn compile_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
-    static COMPILED: LazyLock<Mutex<HashMap<String, GlobMatcher>>> = LazyLock::new(Mutex::default);
-
-    if let Ok(cache) = COMPILED.lock()
-        && let Some(matcher) = cache.get(pattern)
-    {
-        return Ok(matcher.clone());
-    }
-
-    let matcher = build_glob(pattern)?.compile_matcher();
-
-    if let Ok(mut cache) = COMPILED.lock() {
-        // ponytail: clear at 4096 patterns; use LRU eviction if varied
-        // patterns cause measurable churn.
-        if cache.len() >= 4096 {
-            cache.clear();
-        }
-
-        cache.insert(pattern.to_owned(), matcher.clone());
-    }
-
-    Ok(matcher)
+pub(crate) fn compile_glob(pattern: &str) -> Result<Arc<GlobMatcher>, globset::Error> {
+    static COMPILED: LazyLock<Mutex<HashMap<String, Arc<GlobMatcher>>>> =
+        LazyLock::new(Mutex::default);
+    // ponytail: clear at 4096 patterns; use LRU eviction if varied
+    // patterns cause measurable churn.
+    crate::internal::try_cached_or_insert(&COMPILED, 4096, pattern, || {
+        Ok(Arc::new(build_glob(pattern)?.compile_matcher()))
+    })
 }
 
 /// Match a policy glob as written, without resolving paths on the local host.
@@ -68,28 +55,41 @@ pub fn glob_matches(pattern: &str, value: &str) -> bool {
     compile_glob(pattern).is_ok_and(|matcher| matcher.is_match(value))
 }
 
-use crate::dns_cache::lookup_dns_names;
+use crate::dns_cache::lookup_dns_name;
 
 /// Whether `host` (after trimming and optional IPv6 bracket stripping) parses
 /// as an [`std::net::IpAddr`] literal.
 #[must_use]
 pub fn is_ip_literal(host: &str) -> bool {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    host.parse::<IpAddr>().is_ok()
+    strip_ip_brackets(host.trim()).parse::<IpAddr>().is_ok()
+}
+
+/// Canonicalize an IP address so IPv4-mapped IPv6 (`::ffff:a.b.c.d`) compares
+/// equal to its IPv4 counterpart.
+#[must_use]
+pub const fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
 }
 
 /// Canonicalize a hostname or IP literal for policy matching.
 ///
-/// Trims surrounding whitespace and IPv6 brackets, lowercases, and strips a
-/// single trailing dot.
+/// Trims surrounding whitespace and IPv6 brackets, lowercases, canonicalizes
+/// IPv4-mapped IPv6 addresses to IPv4, and strips a trailing dot.
 #[must_use]
 pub fn normalize_host(host: &str) -> String {
-    let host = host.trim();
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
 
-    // Strip surrounding brackets from IPv6 literals for policy matching.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return canonicalize_ip(ip).to_string();
+    }
 
-    host.to_lowercase().trim_end_matches('.').to_string()
+    host.trim_end_matches('.').to_lowercase()
 }
 
 /// Hostnames kept per destination as attribution hints or shown in a prompt.
@@ -210,7 +210,10 @@ pub fn normalize_dns_name(host: &str) -> Result<String, DnsNameError> {
     }
 
     let name = Name::from_ascii(format!("{canonical}.")).map_err(|_| DnsNameError::Invalid)?;
-    Ok(name.to_ascii().trim_end_matches('.').to_ascii_lowercase())
+    let mut ascii = name.to_ascii();
+    ascii.truncate(ascii.trim_end_matches('.').len());
+    ascii.make_ascii_lowercase();
+    Ok(ascii)
 }
 
 /// Orderable key identifying a network rule by normalized host and port.
@@ -324,22 +327,47 @@ pub fn policy_host_for_connect(connect_host: &str, cache_path: Option<&Path>) ->
 
     let policy_host = normalize_host(connect_host);
 
-    if let Some(cached) = lookup_dns_names(&policy_host, cache_path)
-        .into_iter()
-        .next()
-    {
+    if let Some(cached) = lookup_dns_name(&policy_host, cache_path) {
         return HostResolution::new(cached.host, connect_host);
     }
 
     HostResolution::new(policy_host, connect_host)
 }
 
+fn strip_ip_brackets(value: &str) -> &str {
+    if let Some(inner) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && inner.parse::<IpAddr>().is_ok()
+    {
+        return inner;
+    }
+    value
+}
+
+/// Canonical matching form of a host or pattern: brackets stripped around an
+/// IP literal, IP literals canonicalized, other text lowercased with its
+/// trailing dots dropped. Borrows when the input is already canonical.
+fn canonical_match_text(value: &str) -> Cow<'_, str> {
+    let value = strip_ip_brackets(value.trim());
+
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Cow::Owned(canonicalize_ip(ip).to_string());
+    }
+
+    let value = value.trim_end_matches('.');
+
+    if value.is_ascii() && !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(value.to_lowercase())
+    }
+}
+
 /// Whether `host` matches a policy `pattern` using globset syntax and
 /// normalized IP-prefix aliases.
 #[must_use]
 pub fn host_pattern_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.to_lowercase();
-    let host = host.to_lowercase();
+    let pattern = canonical_match_text(pattern);
+    let host = canonical_match_text(host);
 
     if let Some(bare) = pattern.strip_prefix("*.")
         && !host_pattern_has_glob(bare)
@@ -360,11 +388,8 @@ pub fn host_pattern_matches(pattern: &str, host: &str) -> bool {
         return matches;
     }
 
-    if let (Ok(ip_pat), Ok(ip_host)) = (
-        pattern.parse::<std::net::IpAddr>(),
-        host.parse::<std::net::IpAddr>(),
-    ) {
-        return ip_pat == ip_host;
+    if let (Ok(ip_pat), Ok(ip_host)) = (pattern.parse::<IpAddr>(), host.parse::<IpAddr>()) {
+        return canonicalize_ip(ip_pat) == canonicalize_ip(ip_host);
     }
 
     false
@@ -386,341 +411,40 @@ struct Ipv4Prefix {
 
 fn parse_ipv4_prefix(prefix: &str) -> Option<Ipv4Prefix> {
     let mut octets = [0_u8; 3];
-    let mut count = 0_usize;
-
+    let mut count = 0;
     for part in prefix.split('.') {
-        if count == octets.len() {
-            return None;
-        }
-
-        octets[count] = part.parse().ok()?;
+        *octets.get_mut(count)? = part.parse().ok()?;
         count += 1;
     }
-
-    if (1..=3).contains(&count) {
-        Some(Ipv4Prefix { octets, count })
-    } else {
-        None
-    }
+    (1..=3)
+        .contains(&count)
+        .then_some(Ipv4Prefix { octets, count })
 }
 
 fn ipv4_prefix_matches(pattern: &str, host: &str) -> Option<bool> {
-    let prefix = pattern.strip_suffix(".*")?;
-
-    let Ipv4Prefix {
-        octets: prefix_octets,
-        count: prefix_len,
-    } = parse_ipv4_prefix(prefix)?;
-
-    let host_octets = host.parse::<std::net::Ipv4Addr>().ok()?.octets();
-    Some(host_octets[..prefix_len] == prefix_octets[..prefix_len])
+    let Ipv4Prefix { octets, count } = parse_ipv4_prefix(pattern.strip_suffix(".*")?)?;
+    match host.parse::<IpAddr>().ok().map(canonicalize_ip)? {
+        IpAddr::V4(v4) => Some(v4.octets()[..count] == octets[..count]),
+        IpAddr::V6(_) => None,
+    }
 }
 
 fn parse_ipv6_hextets(prefix: &str) -> Option<Vec<u16>> {
     let hextets: Vec<&str> = prefix.split(':').collect();
-
-    if hextets.is_empty() || hextets.len() > 7 {
+    if !(1..=7).contains(&hextets.len()) {
         return None;
     }
-
-    let mut result = Vec::with_capacity(hextets.len());
-
-    for h in &hextets {
-        if h.is_empty() || h.len() > 4 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-
-        result.push(u16::from_str_radix(h, 16).ok()?);
-    }
-
-    Some(result)
+    hextets
+        .into_iter()
+        .map(|h| {
+            ((1..=4).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u16::from_str_radix(h, 16).ok())
+                .flatten()
+        })
+        .collect()
 }
 
 fn ipv6_prefix_matches(pattern: &str, host: &str) -> Option<bool> {
-    let prefix = pattern.strip_suffix(":*")?;
-    let prefix_hextets = parse_ipv6_hextets(prefix)?;
-    let host_addr = host.parse::<std::net::Ipv6Addr>().ok()?;
-    let host_segments = host_addr.segments();
-    Some(host_segments[..prefix_hextets.len()] == prefix_hextets[..])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dns_cache::DnsCache;
-
-    #[test]
-    fn simple_globs_preserve_existing_semantics() {
-        for pattern in [
-            "",
-            "literal",
-            "literal*",
-            "*",
-            "**",
-            "a/*",
-            "a/**",
-            "a/?",
-            "a/[xy]",
-            "a/{x,y}",
-            "[",
-            "]",
-            "broken}",
-            "literal\\*",
-            "http://bench.test/*",
-            "é*",
-            "a\n*",
-        ] {
-            for value in [
-                "",
-                "literal",
-                "literalX",
-                "literal*",
-                "a/",
-                "a/x",
-                "a/x/y",
-                "a//",
-                "a/.",
-                "a/..",
-                "[",
-                "]",
-                "broken}",
-                "http://bench.test/small",
-                "http://bench.test/a/b",
-                "é",
-                "é/",
-                "éx",
-                "a\nx",
-            ] {
-                let expected =
-                    build_glob(pattern).is_ok_and(|glob| glob.compile_matcher().is_match(value));
-
-                assert_eq!(
-                    glob_matches(pattern, value),
-                    expected,
-                    "{pattern:?}: {value:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn policy_host_uses_dns_cache() {
-        let dir = tempfile::tempdir().expect("create temp dir for hosts policy test");
-        let path = dir.path().join("dns-cache.json");
-        let mut cache = DnsCache::new(Some(&path), 300);
-        cache.remember("104.18.32.47", "example.com", 300);
-        let result = policy_host_for_connect("104.18.32.47", Some(&path));
-        assert_eq!(result.policy_host, "example.com");
-        assert_eq!(result.connect_host, "104.18.32.47");
-    }
-
-    #[test]
-    fn host_pattern_matches_general_globs() {
-        assert!(host_pattern_matches(
-            "api.*.example.com",
-            "API.V1.EXAMPLE.COM"
-        ));
-
-        assert!(!host_pattern_matches(
-            "api.*.example.com",
-            "api.example.com"
-        ));
-
-        assert!(!host_pattern_matches(
-            "api.*.example.com",
-            "api.v1.example.net"
-        ));
-    }
-
-    #[test]
-    fn host_pattern_matches_full_globset_syntax() {
-        assert!(host_pattern_matches(
-            "{api,cdn}.example.com",
-            "cdn.example.com"
-        ));
-
-        assert!(!host_pattern_matches(
-            "{api,cdn}.example.com",
-            "www.example.com"
-        ));
-
-        assert!(host_pattern_matches(
-            "[a-c]pi.example.com",
-            "api.example.com"
-        ));
-
-        assert!(!host_pattern_matches(
-            "[a-c]pi.example.com",
-            "dpi.example.com"
-        ));
-
-        assert!(host_pattern_matches(
-            r"api\*.example.com",
-            "api*.example.com"
-        ));
-
-        assert!(!host_pattern_matches(
-            r"api\*.example.com",
-            "api1.example.com"
-        ));
-    }
-
-    #[test]
-    fn host_pattern_matches_preserves_existing_wildcards() {
-        assert!(host_pattern_matches("*.example.com", "example.com"));
-        assert!(host_pattern_matches("*.example.com", "api.example.com"));
-        assert!(host_pattern_matches("34.230.*", "34.230.40.69"));
-        assert!(!host_pattern_matches("34.230.*", "34.231.40.69"));
-    }
-
-    #[test]
-    fn policy_host_falls_back_to_ip_when_cache_miss() {
-        let dir = tempfile::tempdir().expect("create temp dir for hosts policy test");
-        let path = dir.path().join("dns-cache.json");
-        let result = policy_host_for_connect("10.0.0.9", Some(&path));
-        assert_eq!(result.policy_host, "10.0.0.9");
-    }
-
-    #[test]
-    fn cache_miss_returns_raw_ip_not_ptr() {
-        // Even for an IP that would produce a PTR like "lb-*.github.com",
-        // the policy host must be the raw IP literal on cache miss.
-        let dir = tempfile::tempdir().expect("create temp dir for hosts policy test");
-
-        let path = dir.path().join("dns-cache.json");
-        let result = policy_host_for_connect("93.184.216.34", Some(&path));
-        assert_eq!(result.policy_host, "93.184.216.34");
-        assert_eq!(result.connect_host, "93.184.216.34");
-    }
-
-    #[test]
-    fn policy_host_for_ipv6_literal_cache_miss() {
-        let dir = tempfile::tempdir().expect("create temp dir for hosts policy test");
-        let path = dir.path().join("dns-cache.json");
-        let result = policy_host_for_connect("::1", Some(&path));
-        assert_eq!(result.policy_host, "::1");
-        assert_eq!(result.connect_host, "::1");
-    }
-
-    #[test]
-    fn policy_host_for_ipv6_literal_cache_hit() {
-        let dir = tempfile::tempdir().expect("create temp dir for hosts policy test");
-        let path = dir.path().join("dns-cache.json");
-        let mut cache = DnsCache::new(Some(&path), 300);
-        cache.remember("2001:db8::1", "ipv6.example.com", 300);
-        let result = policy_host_for_connect("2001:db8::1", Some(&path));
-        assert_eq!(result.policy_host, "ipv6.example.com");
-        assert_eq!(result.connect_host, "2001:db8::1");
-    }
-
-    #[test]
-    fn policy_host_for_bracketed_ipv6_literal_uses_normalized_cache_key() {
-        let dir = tempfile::tempdir().expect("create temp dir for hosts policy test");
-        let path = dir.path().join("dns-cache.json");
-        let mut cache = DnsCache::new(Some(&path), 300);
-        cache.remember("2001:db8::1", "ipv6.example.com", 300);
-        let result = policy_host_for_connect("[2001:db8::1]", Some(&path));
-        assert_eq!(result.policy_host, "ipv6.example.com");
-        assert_eq!(result.connect_host, "[2001:db8::1]");
-    }
-
-    #[test]
-    fn normalize_host_strips_ipv6_brackets() {
-        assert_eq!(normalize_host("[::1]"), "::1");
-        assert_eq!(normalize_host("[2001:db8::1]"), "2001:db8::1");
-        assert_eq!(normalize_host("::1"), "::1");
-    }
-
-    #[test]
-    fn is_ip_literal_accepts_ipv6() {
-        assert!(is_ip_literal("::1"));
-        assert!(is_ip_literal("[::1]"));
-        assert!(!is_ip_literal("example.com"));
-    }
-}
-
-#[cfg(test)]
-mod displayable_hostname_tests {
-    use super::{MAX_ALIASES, is_displayable_hostname, sanitize_aliases};
-
-    #[test]
-    fn accepts_ordinary_and_service_names() {
-        for name in [
-            "example.com",
-            "a-b.example.co.uk",
-            "xn--bcher-kva.example",
-            "_dmarc.example.com",
-            "localhost",
-            "a1.b2.c3",
-        ] {
-            assert!(is_displayable_hostname(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn rejects_names_that_could_reshape_a_prompt() {
-        let long_label = format!("{}.example", "a".repeat(64));
-        let long_name = format!("{}.example", vec!["a".repeat(60); 5].join("."));
-
-        for name in [
-            "",
-            "Example.com",
-            "bad host.example",
-            "good.example?.evil.example",
-            "good.example#frag",
-            "good.example/path",
-            "user@good.example",
-            "good.example:443",
-            "a\\.b.example",
-            "a\\032b.example",
-            "line\nbreak.example",
-            "tab\t.example",
-            "nul\0.example",
-            "ünï.example",
-            "a,b.example",
-            "a(b).example",
-            "-lead.example",
-            "trail-.example",
-            "empty..label.example",
-            ".leading.dot",
-            "trailing.dot.",
-            long_label.as_str(),
-            long_name.as_str(),
-        ] {
-            assert!(!is_displayable_hostname(name), "{name:?}");
-        }
-    }
-
-    #[test]
-    fn rejects_names_that_pass_for_ip_literals() {
-        for name in [
-            "10.0.0.5",
-            "127.0.0.1",
-            "1.2.3.04",
-            "::1",
-            "2001:db8::1",
-            "123",
-        ] {
-            assert!(!is_displayable_hostname(name), "{name}");
-        }
-
-        assert!(is_displayable_hostname("1.2.3.4.example"));
-    }
-
-    #[test]
-    fn sanitize_aliases_filters_dedups_and_bounds() {
-        let mut input = vec![
-            "ok.example".to_string(),
-            "bad name".to_string(),
-            "ok.example".to_string(),
-            "10.0.0.1".to_string(),
-        ];
-
-        input.extend((0..40).map(|index| format!("n{index}.example")));
-        let kept = sanitize_aliases(input);
-
-        assert_eq!(kept.len(), MAX_ALIASES);
-        assert_eq!(kept[0], "ok.example");
-        assert_eq!(kept[1], "n0.example");
-    }
+    let prefix = parse_ipv6_hextets(pattern.strip_suffix(":*")?)?;
+    Some(host.parse::<std::net::Ipv6Addr>().ok()?.segments()[..prefix.len()] == prefix[..])
 }

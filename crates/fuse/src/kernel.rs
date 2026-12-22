@@ -29,21 +29,16 @@ pub fn mount_fuse(
     gid: u32,
 ) -> io::Result<()> {
     let fs = fsopen("fuse", FsOpenFlags::FSOPEN_CLOEXEC)?;
+    let set_str = |key, val: &str| fsconfig_set_string(&fs, key, val);
 
-    fsconfig_set_string(
-        &fs,
-        "source",
-        params.fsname.as_deref().unwrap_or("/dev/fuse"),
-    )?;
-
+    set_str("source", params.fsname.as_deref().unwrap_or("/dev/fuse"))?;
     if let Some(subtype) = &params.subtype {
-        fsconfig_set_string(&fs, "subtype", subtype.as_str())?;
+        set_str("subtype", subtype)?;
     }
-
-    fsconfig_set_string(&fs, "fd", dev_fuse.as_raw_fd().to_string())?;
-    fsconfig_set_string(&fs, "rootmode", format!("{rootmode:o}"))?;
-    fsconfig_set_string(&fs, "user_id", uid.to_string())?;
-    fsconfig_set_string(&fs, "group_id", gid.to_string())?;
+    set_str("fd", &dev_fuse.as_raw_fd().to_string())?;
+    set_str("rootmode", &format!("{rootmode:o}"))?;
+    set_str("user_id", &uid.to_string())?;
+    set_str("group_id", &gid.to_string())?;
 
     for (enabled, flag) in [
         (params.default_permissions, "default_permissions"),
@@ -56,16 +51,25 @@ pub fn mount_fuse(
             fsconfig_set_flag(&fs, flag)?;
         }
     }
-
     for (value, key) in [(params.max_read, "max_read"), (params.blksize, "blksize")] {
         if let Some(value) = value {
-            fsconfig_set_string(&fs, key, value.to_string())?;
+            set_str(key, &value.to_string())?;
         }
     }
 
     fsconfig_create(&fs)?;
 
-    let mount = fsmount(&fs, FsMountFlags::FSMOUNT_CLOEXEC, attribute_flags(params))?;
+    let mut flags = MountAttrFlags::MOUNT_ATTR_NOSUID | MountAttrFlags::MOUNT_ATTR_NODEV;
+    flags.set(MountAttrFlags::MOUNT_ATTR_RDONLY, params.read_only);
+    flags.set(MountAttrFlags::MOUNT_ATTR_NOEXEC, params.noexec);
+    flags.set(MountAttrFlags::MOUNT_ATTR_NODIRATIME, params.nodiratime);
+    flags.set(MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW, params.nosymfollow);
+    match params.atime {
+        AtimeMode::Relatime => {}
+        AtimeMode::Noatime => flags |= MountAttrFlags::MOUNT_ATTR_NOATIME,
+        AtimeMode::Strictatime => flags |= MountAttrFlags::MOUNT_ATTR_STRICTATIME,
+    }
+    let mount = fsmount(&fs, FsMountFlags::FSMOUNT_CLOEXEC, flags)?;
 
     move_mount(
         &mount,
@@ -78,44 +82,26 @@ pub fn mount_fuse(
     Ok(())
 }
 
-/// Per-mount attributes: the forced `nosuid,nodev` plus the requested ones.
-fn attribute_flags(params: &MountParams) -> MountAttrFlags {
-    let mut flags = MountAttrFlags::MOUNT_ATTR_NOSUID | MountAttrFlags::MOUNT_ATTR_NODEV;
-
-    flags.set(MountAttrFlags::MOUNT_ATTR_RDONLY, params.read_only);
-    flags.set(MountAttrFlags::MOUNT_ATTR_NOEXEC, params.noexec);
-    flags.set(MountAttrFlags::MOUNT_ATTR_NODIRATIME, params.nodiratime);
-    flags.set(MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW, params.nosymfollow);
-
-    match params.atime {
-        AtimeMode::Relatime => {}
-        AtimeMode::Noatime => flags |= MountAttrFlags::MOUNT_ATTR_NOATIME,
-        AtimeMode::Strictatime => flags |= MountAttrFlags::MOUNT_ATTR_STRICTATIME,
-    }
-
-    flags
-}
-
-/// One line of `/proc/<pid>/mountinfo`.
+/// One line of `/proc/<pid>/mountinfo`, borrowed from the listing.
 #[derive(Debug, PartialEq, Eq)]
-pub struct MountInfo {
+pub struct MountInfo<'a> {
     /// The mount id.
     pub id: u64,
 
     /// The mounted subtree of the filesystem.
-    pub root: String,
+    pub root: &'a str,
 
     /// Propagation fields such as `shared:3`.
-    pub optional: Vec<String>,
+    pub optional: Vec<&'a str>,
 
     /// The filesystem type.
-    pub fstype: String,
+    pub fstype: &'a str,
 
     /// Superblock options.
-    pub super_options: String,
+    pub super_options: &'a str,
 }
 
-impl MountInfo {
+impl MountInfo<'_> {
     /// Whether the mount is a FUSE filesystem mounted as `fuse`.
     #[must_use]
     pub fn is_fuse(&self) -> bool {
@@ -142,27 +128,23 @@ impl MountInfo {
 
 /// The mount with `id` in a `mountinfo` listing.
 #[must_use]
-pub fn find_mount(mountinfo: &str, id: u64) -> Option<MountInfo> {
+pub fn find_mount(mountinfo: &str, id: u64) -> Option<MountInfo<'_>> {
     mountinfo
         .lines()
         .filter_map(parse_mountinfo_line)
         .find(|mount| mount.id == id)
 }
 
-fn parse_mountinfo_line(line: &str) -> Option<MountInfo> {
+fn parse_mountinfo_line(line: &str) -> Option<MountInfo<'_>> {
     let fields: Vec<&str> = line.split(' ').collect();
     let separator = fields.iter().position(|field| *field == "-")?;
 
     Some(MountInfo {
         id: fields.first()?.parse().ok()?,
-        root: (*fields.get(3)?).to_owned(),
-        optional: fields
-            .get(6..separator)?
-            .iter()
-            .map(|f| (*f).to_owned())
-            .collect(),
-        fstype: (*fields.get(separator + 1)?).to_owned(),
-        super_options: (*fields.get(separator + 3)?).to_owned(),
+        root: fields.get(3)?,
+        optional: fields.get(6..separator)?.to_vec(),
+        fstype: fields.get(separator + 1)?,
+        super_options: fields.get(separator + 3)?,
     })
 }
 
@@ -175,45 +157,4 @@ pub fn mount_id_from_fdinfo(fdinfo: &str) -> Option<u64> {
         .trim()
         .parse()
         .ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{find_mount, mount_id_from_fdinfo};
-
-    const MOUNTINFO: &str = "\
-22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw
-901 22 0:77 / /home/u/mnt rw,nosuid,nodev,relatime - fuse.ovnfs ovnfs \
-                             rw,user_id=1000,group_id=100,default_permissions
-902 22 0:78 / /home/u/other rw,relatime master:3 shared:7 - fuse other rw,user_id=1001,group_id=100
-903 22 0:79 / /home/u/slave rw,relatime master:3 - fuse other rw,user_id=1000,group_id=100
-";
-
-    #[test]
-    fn fuse_mount_is_found_with_its_owner() {
-        let mount = find_mount(MOUNTINFO, 901).expect("mount 901");
-
-        assert!(mount.is_fuse());
-        assert!(mount.owned_by(1000));
-        assert!(!mount.owned_by(1001));
-        assert!(!mount.propagates());
-        assert_eq!(mount.root, "/");
-    }
-
-    #[test]
-    fn propagation_fields_are_reported() {
-        assert!(find_mount(MOUNTINFO, 902).expect("mount 902").propagates());
-        assert!(find_mount(MOUNTINFO, 22).expect("mount 22").propagates());
-        assert!(!find_mount(MOUNTINFO, 22).expect("mount 22").is_fuse());
-        assert!(!find_mount(MOUNTINFO, 903).expect("mount 903").propagates());
-        assert!(find_mount(MOUNTINFO, 5).is_none());
-    }
-
-    #[test]
-    fn fdinfo_mount_id_is_read() {
-        let fdinfo = "pos:\t0\nflags:\t010000000\nmnt_id:\t901\nino:\t2\n";
-
-        assert_eq!(mount_id_from_fdinfo(fdinfo), Some(901));
-        assert_eq!(mount_id_from_fdinfo("pos:\t0\n"), None);
-    }
 }

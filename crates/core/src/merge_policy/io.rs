@@ -1,23 +1,27 @@
 //! Load and atomically write policy JSON on disk.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{Read as _, Write as _},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        LazyLock, Mutex, OnceLock,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use super::document::{ParsedDocument, parse_document};
 use crate::{
+    error::ProjectPolicyError,
     hosts::NetworkSortKey,
     http::HttpRule,
+    internal::FileVersion,
     policy::{
-        FilesystemRule, FilesystemRuleKey, NetworkRule, Policy, ResourceRule, ResourceRuleKey,
-        SudoRule, contract_home_path, expand_policy_path,
+        FilesystemRuleKey, Policy, ResourceRuleKey, contract_home_path, expanded_policy_path,
+        home_contraction,
     },
 };
 
@@ -27,19 +31,13 @@ pub const MAX_POLICY_JSON_BYTES: usize = 1 << 20;
 /// Maximum total allow+deny rules per policy section aggregate.
 pub const MAX_POLICY_RULES: usize = 8192;
 
-fn policy_rule_count(policy: &Policy) -> usize {
-    policy.network.direct.allow.len()
-        + policy.network.direct.deny.len()
-        + policy.network.http.allow.len()
-        + policy.network.http.deny.len()
-        + policy.sudo.allow.len()
-        + policy.sudo.deny.len()
-        + policy.filesystem.allow.len()
-        + policy.filesystem.deny.len()
-        + policy.resources.allow.len()
-        + policy.resources.deny.len()
-        + policy.secrets.allow.len()
-        + policy.secrets.deny.len()
+pub(super) fn policy_rule_count(policy: &Policy) -> usize {
+    policy.network.direct.len()
+        + policy.network.http.len()
+        + policy.sudo.len()
+        + policy.filesystem.len()
+        + policy.resources.len()
+        + policy.secrets.len()
         + policy.ssh_keys.allow.len()
         + policy.ssh_keys.deny.len()
         + policy
@@ -58,52 +56,37 @@ pub const POLICY_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Distinct `load_policy` arguments cached before the cache is cleared.
 const POLICY_CACHE_CAP: usize = 256;
 
-/// Arguments of one `load_policy` call.
+/// Arguments of one `load_policy` call, borrowed to look the cache up.
 #[derive(PartialEq, Eq, Hash)]
-struct PolicyCacheKey {
-    path: PathBuf,
-    home: Option<PathBuf>,
-    project_root: Option<PathBuf>,
+struct PolicyCacheKey<'a> {
+    path: Cow<'a, Path>,
+    home: Option<Cow<'a, Path>>,
+    project_root: Option<Cow<'a, Path>>,
 }
 
-/// Identity and version of the file a policy path resolves to.
-#[derive(PartialEq, Eq, Clone, Copy)]
-struct PolicyFileVersion {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: i64,
-    modified_nanos: i64,
-    changed: i64,
-    changed_nanos: i64,
-}
+impl PolicyCacheKey<'_> {
+    fn into_owned(self) -> PolicyCacheKey<'static> {
+        let owned = |path: Cow<'_, Path>| Cow::Owned(path.into_owned());
 
-impl PolicyFileVersion {
-    /// `None` when nothing exists at `path`, which is a version too.
-    fn of(path: &Path) -> std::io::Result<Option<Self>> {
-        match std::fs::metadata(path) {
-            Ok(meta) => Ok(Some(Self {
-                device: meta.dev(),
-                inode: meta.ino(),
-                size: meta.size(),
-                modified: meta.mtime(),
-                modified_nanos: meta.mtime_nsec(),
-                changed: meta.ctime(),
-                changed_nanos: meta.ctime_nsec(),
-            })),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+        PolicyCacheKey {
+            path: owned(self.path),
+            home: self.home.map(owned),
+            project_root: self.project_root.map(owned),
         }
     }
 }
 
+/// Identity and version of the file a policy path resolves to.
+type PolicyFileVersion = FileVersion;
+
 struct CachedPolicy {
     version: Option<PolicyFileVersion>,
     loaded: Instant,
-    policy: Policy,
+    policy: Arc<Policy>,
+    valid: bool,
 }
 
-static POLICY_CACHE: LazyLock<Mutex<HashMap<PolicyCacheKey, CachedPolicy>>> =
+static POLICY_CACHE: LazyLock<Mutex<HashMap<PolicyCacheKey<'static>, CachedPolicy>>> =
     LazyLock::new(Mutex::default);
 
 static POLICY_CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -163,11 +146,15 @@ impl PolicyStamp {
 /// A loaded policy and the stamp of its load.
 pub struct LoadedPolicy {
     /// What [`load_policy`] returns.
-    pub policy: Policy,
+    pub policy: Arc<Policy>,
 
     /// `None` when the file cannot be stat'ed: every such load reads the file
     /// again, so no copy of the policy stays current.
     pub stamp: Option<PolicyStamp>,
+
+    /// Whether the file was absent or parsed strictly without schema/I/O
+    /// errors. `false` means a corrupt or unreadable file fell back to empty.
+    pub valid: bool,
 }
 
 /// [`load_policy`] for a path, with the stamp of the load.
@@ -181,49 +168,71 @@ pub fn load_policy_stamped(
     project_root: Option<&Path>,
 ) -> LoadedPolicy {
     let Ok(version) = PolicyFileVersion::of(path) else {
-        let policy = load_policy_uncached(path, home, project_root);
+        let uncached = load_policy_uncached(path, home, project_root);
         POLICY_CHANGES.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = &uncached.error {
+            warn_unclean(path, error);
+        }
         return LoadedPolicy {
-            policy,
+            policy: uncached.policy,
             stamp: None,
+            valid: uncached.error.is_none(),
         };
     };
     let key = PolicyCacheKey {
-        path: path.to_path_buf(),
-        home: home.map(Path::to_path_buf),
-        project_root: project_root.map(Path::to_path_buf),
+        path: Cow::Borrowed(path),
+        home: home.map(Cow::Borrowed),
+        project_root: project_root.map(Cow::Borrowed),
     };
 
-    if let Ok(cache) = POLICY_CACHE.lock()
-        && let Some(cached) = cache.get(&key)
-        && cached.version == version
-        && cached.loaded.elapsed() < POLICY_CACHE_TTL
-    {
-        let stamp = PolicyStamp {
-            version,
-            loaded: cached.loaded,
-        };
-        return LoadedPolicy {
-            policy: cached.policy.clone(),
-            stamp: Some(stamp),
-        };
+    if let Ok(cache) = POLICY_CACHE.lock() {
+        // The map is covariant in its key, so a borrowed key finds owned ones.
+        let cache: &HashMap<PolicyCacheKey<'_>, CachedPolicy> = &cache;
+
+        if let Some(cached) = cache.get(&key)
+            && cached.version == version
+            && cached.loaded.elapsed() < POLICY_CACHE_TTL
+        {
+            let stamp = PolicyStamp {
+                version,
+                loaded: cached.loaded,
+            };
+            return LoadedPolicy {
+                policy: Arc::clone(&cached.policy),
+                stamp: Some(stamp),
+                valid: cached.valid,
+            };
+        }
     }
 
-    let policy = load_policy_uncached(path, home, project_root);
+    let uncached = load_policy_uncached(path, home, project_root);
+    let valid = uncached.error.is_none();
     let loaded = Instant::now();
     let changed = if let Ok(mut cache) = POLICY_CACHE.lock() {
         let cleared = cache.len() >= POLICY_CACHE_CAP;
         if cleared {
             cache.clear();
         }
-        let previous = cache.insert(key, CachedPolicy {
+        let previous = cache.insert(key.into_owned(), CachedPolicy {
             version,
             loaded,
-            policy: policy.clone(),
+            policy: Arc::clone(&uncached.policy),
+            valid,
         });
+        // Once for each version of the file, not for every reload of it.
+        if let Some(error) = &uncached.error
+            && previous
+                .as_ref()
+                .is_none_or(|previous| previous.version != version)
+        {
+            warn_unclean(path, error);
+        }
         cleared
-            || previous
-                .is_some_and(|previous| previous.version != version || previous.policy != policy)
+            || previous.is_some_and(|previous| {
+                previous.version != version
+                    || previous.policy != uncached.policy
+                    || previous.valid != valid
+            })
     } else {
         true
     };
@@ -231,8 +240,9 @@ pub fn load_policy_stamped(
         POLICY_CHANGES.fetch_add(1, Ordering::SeqCst);
     }
     LoadedPolicy {
-        policy,
+        policy: uncached.policy,
         stamp: Some(PolicyStamp { version, loaded }),
+        valid,
     }
 }
 
@@ -241,23 +251,47 @@ pub fn load_policy_stamped(
 ///
 /// Reads the default system policy and any per-user/per-project policy under
 /// `home`/`project_root`, merges them with deny-wins semantics, and expands
-/// `~` paths against `home`. Returns the default empty policy on error.
+/// `~` paths against `home`. A file that does not load cleanly gives only what
+/// loads of it.
 ///
 /// See [`load_policy_stamped`] for how long a load is reused.
 pub fn load_policy(path: &Path, home: Option<&Path>, project_root: Option<&Path>) -> Policy {
-    load_policy_stamped(path, home, project_root).policy
+    Arc::unwrap_or_clone(load_policy_stamped(path, home, project_root).policy)
 }
 
-fn load_policy_uncached(path: &Path, home: Option<&Path>, project_root: Option<&Path>) -> Policy {
-    let Ok(Some(mut policy)) = load_policy_strict(path, project_root) else {
-        return Policy::default();
+struct UncachedPolicy {
+    policy: Arc<Policy>,
+    /// Why the file did not load cleanly; `None` when it did.
+    error: Option<Arc<str>>,
+}
+
+fn load_policy_uncached(
+    path: &Path,
+    home: Option<&Path>,
+    project_root: Option<&Path>,
+) -> UncachedPolicy {
+    let (mut policy, error) = match load_document(path, project_root) {
+        Ok(Some(document)) => (Arc::unwrap_or_clone(document.policy), document.rejected),
+        Ok(None) => (Policy::default(), None),
+        Err(error) => (Policy::default(), Some(error.to_string().into())),
     };
-
     expand_policy_paths(&mut policy, home, project_root);
-    policy
+    UncachedPolicy {
+        policy: Arc::new(policy),
+        error,
+    }
 }
-/// Load a layer without path expansion or treating an invalid document as
-/// empty.
+
+fn warn_unclean(path: &Path, error: &str) {
+    tracing::warn!(
+        path = %path.display(),
+        error,
+        "policy file did not load cleanly; what does not load is not enforced"
+    );
+}
+
+/// Load a layer without path expansion or accepting a file that does not load
+/// cleanly.
 ///
 /// # Errors
 /// Returns read and validation errors so a missing deny cannot grant access.
@@ -265,6 +299,20 @@ pub fn load_policy_strict(
     path: &Path,
     project_root: Option<&Path>,
 ) -> std::io::Result<Option<Policy>> {
+    let Some(document) = load_document(path, project_root)? else {
+        return Ok(None);
+    };
+    match document.rejected {
+        Some(reason) => Err(crate::internal::invalid_data(reason.to_string())),
+        None => Ok(Some(Arc::unwrap_or_clone(document.policy))),
+    }
+}
+
+/// What loads of the policy file at `path`, or `None` when there is none.
+fn load_document(
+    path: &Path,
+    project_root: Option<&Path>,
+) -> std::io::Result<Option<ParsedDocument>> {
     if let Some(root) = project_root
         && let Ok(canonical_path) = path.canonicalize()
         && let Ok(canonical_root) = root.canonicalize()
@@ -283,8 +331,7 @@ pub fn load_policy_strict(
     };
 
     if meta.len() > MAX_POLICY_JSON_BYTES as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(crate::internal::invalid_data(
             "policy JSON exceeds the maximum size",
         ));
     }
@@ -295,9 +342,11 @@ pub fn load_policy_strict(
         .take((MAX_POLICY_JSON_BYTES + 1) as u64)
         .read_to_string(&mut data)?;
 
-    let policy = parse_policy(&data).map(Some)?;
-    maybe_migrate_policy_file(&read_path, &data);
-    Ok(policy)
+    let document = parse_document(&data)?;
+    if document.rejected.is_none() {
+        maybe_migrate_policy_file(&read_path, &data);
+    }
+    Ok(Some(document))
 }
 
 fn is_nix_store_path(path: &Path) -> bool {
@@ -340,12 +389,23 @@ fn maybe_migrate_policy_file(read_path: &Path, original_data: &str) {
         return;
     }
 
-    match write_bytes_atomically_if_unchanged(read_path, &migrated, original_data.as_bytes()) {
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(path = %read_path.display(), %error, "policy HTTP migration write failed");
-        }
+    if let Err(error) =
+        commit_bytes_atomically(read_path, &migrated, Some(original_data.as_bytes()))
+    {
+        tracing::warn!(path = %read_path.display(), %error, "policy HTTP migration write failed");
     }
+}
+
+/// Byte offset and serialized JSON text to splice into an existing policy file.
+struct PortInsertion {
+    offset: usize,
+    text: String,
+}
+
+/// File ownership captured before staging an atomic replacement.
+struct FileOwner {
+    uid: u32,
+    gid: u32,
 }
 
 /// Insert missing HTTP ports without changing any existing JSON bytes.
@@ -356,7 +416,7 @@ fn compute_migrated_policy_bytes(data: &str) -> Option<Vec<u8>> {
     let root: Object<'_> = serde_json::from_str(data).ok()?;
     let network: Object<'_> = serde_json::from_str(root.get("network")?.get()).ok()?;
     let http: Object<'_> = serde_json::from_str(network.get("http")?.get()).ok()?;
-    let mut insertions = Vec::new();
+    let mut insertions: Vec<PortInsertion> = Vec::new();
 
     for section in ["allow", "deny"] {
         let Some(rules) = http.get(section) else {
@@ -382,51 +442,44 @@ fn compute_migrated_policy_bytes(data: &str) -> Option<Vec<u8>> {
             let spacing = &rule.get()[1..first_key];
             let insertion = format!(",{spacing}\"port\"{colon}{}", parsed.port);
             let offset = url.as_ptr() as usize - data.as_ptr() as usize + url.len();
-            insertions.push((offset, insertion));
+            insertions.push(PortInsertion {
+                offset,
+                text: insertion,
+            });
         }
     }
     if insertions.is_empty() {
         return None;
     }
-    insertions.sort_unstable_by_key(|(offset, _)| *offset);
-    let added_bytes: usize = insertions.iter().map(|(_, text)| text.len()).sum();
+    insertions.sort_unstable_by_key(|entry| entry.offset);
+    let added_bytes: usize = insertions.iter().map(|entry| entry.text.len()).sum();
     let mut migrated = Vec::with_capacity(data.len() + added_bytes);
     let mut start = 0;
-    for (offset, text) in insertions {
-        migrated.extend_from_slice(&data.as_bytes()[start..offset]);
-        migrated.extend_from_slice(text.as_bytes());
-        start = offset;
+    for entry in insertions {
+        migrated.extend_from_slice(&data.as_bytes()[start..entry.offset]);
+        migrated.extend_from_slice(entry.text.as_bytes());
+        start = entry.offset;
     }
     migrated.extend_from_slice(&data.as_bytes()[start..]);
     Some(migrated)
 }
 
-/// Atomically replace `target` with `bytes` via a unique temp file.
+/// Stage `bytes` in a unique temp file and replace `target` (if `expected` is
+/// `None`, or when current bytes still equal `expected`).
 ///
 /// The temp name is unique (`O_CREAT|O_EXCL`) so a predictable
 /// `<name>.tmp` symlink planted in an untrusted directory cannot redirect a
 /// privileged write. Original mode and ownership are applied before `rename`;
 /// the parent directory must already exist.
-fn write_bytes_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = stage_bytes_atomically(target, bytes)?;
-    tmp.persist(target).map(|_| ()).map_err(|error| error.error)
-}
-
-/// Stage `bytes` in a unique temp file, then replace `target` only when its
-/// current bytes still equal `expected`.
-///
-/// The recheck happens after staging (metadata applied, bytes synced) and just
-/// before `rename`, minimizing the window in which an external edit could be
-/// clobbered. Returns `Ok(false)` without renaming on mismatch. A concurrent
-/// writer can still slip between the recheck and `rename`.
-fn write_bytes_atomically_if_unchanged(
+fn commit_bytes_atomically(
     target: &Path,
     bytes: &[u8],
-    expected: &[u8],
+    expected: Option<&[u8]>,
 ) -> std::io::Result<bool> {
     let tmp = stage_bytes_atomically(target, bytes)?;
-    let current = std::fs::read(target)?;
-    if current != expected {
+    if let Some(expected) = expected
+        && std::fs::read(target)? != expected
+    {
         return Ok(false);
     }
     tmp.persist(target)
@@ -443,16 +496,19 @@ fn stage_bytes_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<tempfi
     })?;
     let original = std::fs::metadata(target).ok();
     let original_mode = original.as_ref().map(|meta| meta.mode() & 0o7777);
-    let original_owner = original.as_ref().map(|meta| (meta.uid(), meta.gid()));
+    let original_owner = original.as_ref().map(|meta| FileOwner {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    });
 
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    if let Some((uid, gid)) = original_owner {
+    if let Some(owner) = original_owner {
         let staged = tmp.as_file().metadata()?;
-        if (staged.uid(), staged.gid()) != (uid, gid) {
+        if staged.uid() != owner.uid || staged.gid() != owner.gid {
             nix::unistd::fchown(
                 tmp.as_file(),
-                Some(nix::unistd::Uid::from_raw(uid)),
-                Some(nix::unistd::Gid::from_raw(gid)),
+                Some(nix::unistd::Uid::from_raw(owner.uid)),
+                Some(nix::unistd::Gid::from_raw(owner.gid)),
             )
             .map_err(std::io::Error::from)?;
         }
@@ -464,151 +520,6 @@ fn stage_bytes_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<tempfi
     tmp.as_file_mut().write_all(bytes)?;
     tmp.as_file().sync_all()?;
     Ok(tmp)
-}
-
-/// Parse a policy snapshot using the same size, schema, and rule limits as file
-/// loading. Path expansion is left to the caller's policy context.
-///
-/// # Errors
-/// Returns an error for oversized input, invalid fields, or excessive rule
-/// counts.
-pub fn parse_policy(data: &str) -> std::io::Result<Policy> {
-    if data.len() > MAX_POLICY_JSON_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "policy JSON exceeds the maximum size",
-        ));
-    }
-
-    // Cache syntax by complete content. Callers establish freshness; path
-    // expansion remains specific to the caller's context.
-    static PARSED: OnceLock<Mutex<HashMap<String, Policy>>> = OnceLock::new();
-
-    let parsed = PARSED.get_or_init(Mutex::default);
-
-    if let Ok(cache) = parsed.lock()
-        && let Some(policy) = cache.get(data)
-    {
-        return Ok(policy.clone());
-    }
-
-    let mut policy = serde_json::from_str::<Policy>(data).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid policy fields: {error}"),
-        )
-    })?;
-
-    for (names, host) in &policy.remote_hosts {
-        if host
-            .network
-            .http
-            .allow
-            .iter()
-            .chain(&host.network.http.deny)
-            .any(|rule| rule.target().is_err() || rule.port.get() == 53)
-            || host
-                .resources
-                .allow
-                .iter()
-                .chain(&host.resources.deny)
-                .any(|rule| {
-                    rule.kind != crate::ResourceKind::Device
-                        || rule.access.kind() != rule.kind
-                        || !rule.path.starts_with("/dev")
-                        || !crate::remote::valid_rule_path(&rule.path)
-                })
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "expected valid remote HTTP rules outside the DNS port and device paths under /dev",
-            ));
-        }
-        if !crate::remote::valid_entry(names)
-            || host.workspace.as_ref().is_some_and(|path| {
-                path.starts_with(".")
-                    || crate::contains_glob_syntax(&path.to_string_lossy())
-                    || !crate::remote::valid_rule_path(path)
-            })
-            || host.group_deny.iter().any(|path| {
-                path == std::path::Path::new("~")
-                    || path.starts_with(".")
-                    || crate::contains_glob_syntax(&path.to_string_lossy())
-                    || !crate::remote::valid_rule_path(path)
-            })
-            || host
-                .filesystem
-                .allow
-                .iter()
-                .chain(&host.filesystem.deny)
-                .any(|rule| !crate::remote::valid_rule_path(&rule.path))
-            || host
-                .network
-                .direct
-                .allow
-                .iter()
-                .chain(&host.network.direct.deny)
-                .any(|rule| rule.port == 0 || !crate::remote::valid_endpoint(&rule.host))
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "remote hosts require valid destinations, paths rooted at /, ~/ or ./, a literal \
-                 workspace or group source and valid network endpoints",
-            ));
-        }
-    }
-    if policy_rule_count(&policy) > MAX_POLICY_RULES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "policy contains too many rules",
-        ));
-    }
-
-    policy
-        .network
-        .http
-        .allow
-        .retain(|rule| rule.target().is_ok());
-
-    policy
-        .network
-        .http
-        .deny
-        .retain(|rule| rule.target().is_ok());
-
-    policy.secrets.allow.retain(|rule| {
-        if let Err(reason) = rule.target.validate_for_allow() {
-            tracing::warn!(reason, "ignoring invalid secret allow rule in policy");
-            false
-        } else {
-            true
-        }
-    });
-
-    policy.secrets.deny.retain(|rule| {
-        if let Err(reason) = rule.target.validate() {
-            tracing::warn!(reason, "ignoring invalid secret deny rule in policy");
-            false
-        } else {
-            true
-        }
-    });
-
-    if let Ok(mut cache) = parsed.lock() {
-        // ponytail: clear at 32 documents; use LRU eviction if varied policy
-        // contents cause measurable churn. The file-size limit bounds memory.
-        if cache.len() >= 32 {
-            cache.clear();
-        }
-
-        cache.insert(data.to_owned(), policy.clone());
-    }
-
-    Ok(policy)
-}
-
-fn network_rule_sort_key(rule: &NetworkRule) -> NetworkSortKey {
-    NetworkSortKey::new(&rule.host, rule.port)
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -628,65 +539,67 @@ fn http_rule_sort_key(rule: &HttpRule) -> HttpRuleSortKey {
     }
 }
 
-fn sudo_rule_sort_key(rule: &SudoRule) -> Vec<String> {
-    rule.argv.clone()
-}
-
-fn filesystem_rule_sort_key(rule: &FilesystemRule, home: Option<&Path>) -> FilesystemRuleKey {
-    FilesystemRuleKey::new(contract_home_path(&rule.path, home), rule.access)
-}
-
-fn resource_rule_sort_key(rule: &ResourceRule, home: Option<&Path>) -> ResourceRuleKey {
-    ResourceRuleKey::new(rule.kind, contract_home_path(&rule.path, home), rule.access)
-}
-
-fn sorted_policy(policy: &Policy, home: Option<&Path>) -> Policy {
-    let mut out = policy.clone();
-    out.network.direct.allow.sort_by_key(network_rule_sort_key);
-    out.network.direct.deny.sort_by_key(network_rule_sort_key);
-    out.network.http.allow.sort_by_key(http_rule_sort_key);
-    out.network.http.deny.sort_by_key(http_rule_sort_key);
-    out.sudo.allow.sort_by_key(sudo_rule_sort_key);
-    out.sudo.deny.sort_by_key(sudo_rule_sort_key);
-
-    out.filesystem
-        .allow
-        .sort_by_key(|rule| filesystem_rule_sort_key(rule, home));
-
-    out.filesystem
-        .deny
-        .sort_by_key(|rule| filesystem_rule_sort_key(rule, home));
-
-    out.resources
-        .allow
-        .sort_by_key(|rule| resource_rule_sort_key(rule, home));
-
-    out.resources
-        .deny
-        .sort_by_key(|rule| resource_rule_sort_key(rule, home));
-
+fn sorted_policy(mut out: Policy, home: Option<&Path>) -> Policy {
+    let fs_key = |rule: &crate::FilesystemRule, home: Option<&Path>| {
+        FilesystemRuleKey::new(contract_home_path(&rule.path, home), rule.access)
+    };
+    let res_key = |rule: &crate::ResourceRule, home: Option<&Path>| {
+        ResourceRuleKey::new(rule.kind, contract_home_path(&rule.path, home), rule.access)
+    };
+    out.network
+        .direct
+        .sort_by_key(|rule| NetworkSortKey::new(&rule.host, rule.port));
+    out.network.http.sort_by_key(http_rule_sort_key);
+    out.sudo.allow.sort_by(|a, b| a.argv.cmp(&b.argv));
+    out.sudo.deny.sort_by(|a, b| a.argv.cmp(&b.argv));
+    out.filesystem.sort_by_key(|rule| fs_key(rule, home));
+    out.resources.sort_by_key(|rule| res_key(rule, home));
     out.secrets.allow.sort();
     out.secrets.deny.sort();
+
+    for host in out.remote_hosts.values_mut() {
+        host.deny.sort();
+        host.deny.dedup();
+        host.group_deny.sort();
+        host.group_deny.dedup();
+        host.filesystem.sort_dedup_by_key(|rule| fs_key(rule, None));
+        host.resources.sort_dedup_by_key(|rule| res_key(rule, None));
+        host.network
+            .direct
+            .sort_dedup_by_key(|rule| NetworkSortKey::new(&rule.host, rule.port));
+        host.network.http.sort_dedup_by_key(http_rule_sort_key);
+    }
+    out.ssh_keys.allow.sort();
+    out.ssh_keys.allow.dedup();
+    out.ssh_keys.deny.sort();
+    out.ssh_keys.deny.dedup();
 
     out
 }
 
+/// Replace each filesystem and resource rule path `map` returns a new path
+/// for.
+fn transform_policy_paths(policy: &mut Policy, map: impl Fn(&Path) -> Option<PathBuf>) {
+    for rule in policy.filesystem.iter_all_mut() {
+        if let Some(path) = map(&rule.path) {
+            rule.path = path;
+        }
+    }
+
+    for rule in policy.resources.iter_all_mut() {
+        if let Some(path) = map(&rule.path) {
+            rule.path = path;
+        }
+    }
+}
+
 fn expand_policy_paths(policy: &mut Policy, home: Option<&Path>, project_root: Option<&Path>) {
-    for rule in &mut policy.filesystem.allow {
-        rule.path = expand_policy_path(&rule.path, home, project_root);
-    }
-
-    for rule in &mut policy.filesystem.deny {
-        rule.path = expand_policy_path(&rule.path, home, project_root);
-    }
-
-    for rule in &mut policy.resources.allow {
-        rule.path = expand_policy_path(&rule.path, home, project_root);
-    }
-
-    for rule in &mut policy.resources.deny {
-        rule.path = expand_policy_path(&rule.path, home, project_root);
-    }
+    transform_policy_paths(policy, |path| {
+        match expanded_policy_path(path, home, project_root) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(path) => Some(path),
+        }
+    });
 }
 
 /// Resolve the policy write path, verifying symlink containment.
@@ -703,50 +616,35 @@ pub fn resolve_policy_write_path(
         return Ok(path.to_path_buf());
     };
 
-    if !meta.file_type().is_symlink() {
-        // Not a symlink: verify containment if expected_root is given.
-        if let Some(root) = expected_root {
-            let canonical_path = path.canonicalize()?;
-            let canonical_root = root.canonicalize()?;
-
-            if !canonical_path.starts_with(&canonical_root) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "policy path escapes expected root",
-                ));
-            }
-
-            return Ok(canonical_path);
-        }
-
-        return Ok(path.to_path_buf());
-    }
-
-    let link_target = std::fs::read_link(path)?;
-
-    let resolved = if link_target.is_absolute() {
-        link_target
+    let (candidate, err_msg) = if meta.file_type().is_symlink() {
+        let link_target = std::fs::read_link(path)?;
+        let resolved = if link_target.is_absolute() {
+            link_target
+        } else {
+            path.parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(link_target)
+        };
+        (
+            resolved.canonicalize().unwrap_or(resolved),
+            "policy symlink target escapes expected root",
+        )
+    } else if expected_root.is_some() {
+        (path.canonicalize()?, "policy path escapes expected root")
     } else {
-        path.parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(link_target)
+        return Ok(path.to_path_buf());
     };
 
-    let canonical = resolved.canonicalize().unwrap_or(resolved);
-
-    // Verify symlink target containment.
-    if let Some(root) = expected_root {
-        let canonical_root = root.canonicalize()?;
-
-        if !canonical.starts_with(&canonical_root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "policy symlink target escapes expected root",
-            ));
-        }
+    if let Some(root) = expected_root
+        && !candidate.starts_with(root.canonicalize()?)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            err_msg,
+        ));
     }
 
-    Ok(canonical)
+    Ok(candidate)
 }
 
 #[must_use]
@@ -769,14 +667,11 @@ fn resolve_owner_uid(path: &Path, home: Option<&Path>, uid: Option<u32>) -> Opti
     }
 
     if let Ok(resolved) = path.canonicalize() {
-        let parts: Vec<_> = resolved
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
+        let mut components = resolved.components().skip(1);
 
-        if parts.len() >= 3
-            && parts[1] == "home"
-            && let Ok(Some(pw)) = nix::unistd::User::from_name(&parts[2])
+        if components.next().is_some_and(|c| c.as_os_str() == "home")
+            && let Some(user) = components.next()
+            && let Ok(Some(pw)) = nix::unistd::User::from_name(&user.as_os_str().to_string_lossy())
         {
             return Some(pw.uid.as_raw());
         }
@@ -832,7 +727,7 @@ pub fn chown_policy_path(path: &Path, uid: u32) {
 /// renamed into place, or filesystem metadata operations fail.
 pub fn atomic_write_policy(
     path: &Path,
-    data: &Policy,
+    mut data: Policy,
     home: Option<&Path>,
     owner_uid: Option<u32>,
     project_root: Option<&Path>,
@@ -841,8 +736,14 @@ pub fn atomic_write_policy(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = policy_json(&sorted_policy(&contracted_policy(data, home), home))? + "\n";
-    write_bytes_atomically(&target, json.as_bytes())?;
+    transform_policy_paths(&mut data, |path| home_contraction(path, home));
+    let json = policy_json(&sorted_policy(data, home))? + "\n";
+    if json.len() > MAX_POLICY_JSON_BYTES {
+        return Err(crate::internal::invalid_data(
+            "policy JSON exceeds the maximum size",
+        ));
+    }
+    commit_bytes_atomically(&target, json.as_bytes(), None)?;
 
     if let Some(uid) = resolve_owner_uid(path, home, owner_uid) {
         chown_policy_path(path, uid);
@@ -851,795 +752,139 @@ pub fn atomic_write_policy(
     Ok(())
 }
 
-/// Serialize `policy` to compact JSON.
+/// Serialize `policy` to pretty-printed JSON.
 ///
 /// # Errors
 ///
 /// Returns an error if the policy cannot be serialized.
 pub fn policy_json(policy: &Policy) -> serde_json::Result<String> {
-    let mut json = String::new();
-    json.push_str("{\n  \"network\": {\n    \"direct\": {\n");
-    push_nested_rules(&mut json, "allow", &policy.network.direct.allow)?;
-    json.push_str(",\n");
-    push_nested_rules(&mut json, "deny", &policy.network.direct.deny)?;
-    json.push_str("\n    },\n    \"http\": {\n");
-    push_nested_rules(&mut json, "allow", &policy.network.http.allow)?;
-    json.push_str(",\n");
-    push_nested_rules(&mut json, "deny", &policy.network.http.deny)?;
-    json.push_str("\n    }\n  },\n  \"sudo\": {\n");
-    push_rules(&mut json, "allow", &policy.sudo.allow)?;
-    json.push_str(",\n");
-    push_rules(&mut json, "deny", &policy.sudo.deny)?;
-    json.push_str("\n  },\n  \"filesystem\": {\n");
-    push_rules(&mut json, "allow", &policy.filesystem.allow)?;
-    json.push_str(",\n");
-    push_rules(&mut json, "deny", &policy.filesystem.deny)?;
-    json.push_str("\n  },\n  \"resources\": {\n");
-    push_rules(&mut json, "allow", &policy.resources.allow)?;
-    json.push_str(",\n");
-    push_rules(&mut json, "deny", &policy.resources.deny)?;
-
-    if !policy.dbus.allow.is_empty() || !policy.dbus.deny.is_empty() {
-        json.push_str("\n  },\n  \"dbus\": {\n");
-        push_pretty_rules(&mut json, "allow", &policy.dbus.allow)?;
-        json.push_str(",\n");
-        push_pretty_rules(&mut json, "deny", &policy.dbus.deny)?;
-    }
-
-    if !policy.secrets.allow.is_empty() || !policy.secrets.deny.is_empty() {
-        json.push_str("\n  },\n  \"secrets\": {\n");
-        push_pretty_rules(&mut json, "allow", &policy.secrets.allow)?;
-        json.push_str(",\n");
-        push_pretty_rules(&mut json, "deny", &policy.secrets.deny)?;
-    }
-
-    json.push_str("\n  }");
-    if !policy.remote_hosts.is_empty() {
-        json.push_str(",\n  \"remote_hosts\": ");
-        json.push_str(&serde_json::to_string(&policy.remote_hosts)?);
-    }
-    if !policy.ssh_keys.is_empty() {
-        json.push_str(",\n  \"ssh_keys\": ");
-        json.push_str(&serde_json::to_string(&policy.ssh_keys)?);
-    }
-    json.push_str("\n}");
-    Ok(json)
+    serde_json::to_string_pretty(policy)
 }
 
-/// Return a copy of `policy` with filesystem and resource allow/deny paths
-/// under `home` contracted to the `~/...` shorthand for on-disk serialization.
-fn contracted_policy(policy: &Policy, home: Option<&Path>) -> Policy {
-    let mut out = policy.clone();
-
-    for rule in out
-        .filesystem
-        .allow
-        .iter_mut()
-        .chain(out.filesystem.deny.iter_mut())
-    {
-        rule.path = contract_home_path(&rule.path, home);
-    }
-
-    for rule in out
-        .resources
-        .allow
-        .iter_mut()
-        .chain(out.resources.deny.iter_mut())
-    {
-        rule.path = contract_home_path(&rule.path, home);
-    }
-
-    out
+/// Cached inputs for explicit valid `project_root` handling and home inference.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectPolicyContext {
+    home: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    project_root: Option<PathBuf>,
 }
 
-fn push_rules<T: serde::Serialize>(
-    out: &mut String,
-    name: &str,
-    rules: &[T],
-) -> serde_json::Result<()> {
-    out.push_str("    \"");
-    out.push_str(name);
-    out.push_str("\": ");
-
-    if rules.is_empty() {
-        out.push_str("[]");
-        return Ok(());
+impl ProjectPolicyContext {
+    /// Build a policy context from optional home, cwd, and `project_root`
+    /// paths.
+    ///
+    /// Each provided path is canonicalized (when possible); uncanonicalizable
+    /// inputs are discarded.
+    #[must_use]
+    pub fn new(home: Option<&Path>, cwd: Option<&Path>, project_root: Option<&Path>) -> Self {
+        Self {
+            home: home.and_then(canonicalize),
+            cwd: cwd.and_then(canonicalize),
+            project_root: project_root.and_then(canonicalize),
+        }
     }
 
-    out.push_str("[\n");
-
-    for (index, rule) in rules.iter().enumerate() {
-        out.push_str("      ");
-        push_spaced_json(out, &serde_json::to_string(rule)?);
-
-        if index + 1 != rules.len() {
-            out.push(',');
-        }
-
-        out.push('\n');
+    /// The resolved home directory hint.
+    ///
+    /// Prefers the explicit `home`, falling back to inferring a home from the
+    /// project root, then the cwd.
+    #[must_use]
+    pub fn home_hint(&self) -> Option<String> {
+        self.home
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .or_else(|| infer_home([self.project_root.as_deref(), self.cwd.as_deref()]))
     }
 
-    out.push_str("    ]");
-    Ok(())
-}
-
-fn push_pretty_rules<T: serde::Serialize>(
-    out: &mut String,
-    name: &str,
-    rules: &[T],
-) -> serde_json::Result<()> {
-    out.push_str("    \"");
-    out.push_str(name);
-    out.push_str("\": ");
-
-    if rules.is_empty() {
-        out.push_str("[]");
-        return Ok(());
-    }
-
-    out.push_str("[\n");
-
-    for (index, rule) in rules.iter().enumerate() {
-        push_indented_pretty_json(out, &serde_json::to_string_pretty(rule)?, 6);
-
-        if index + 1 != rules.len() {
-            out.push(',');
-        }
-
-        out.push('\n');
-    }
-
-    out.push_str("    ]");
-    Ok(())
-}
-
-fn push_indented_pretty_json(out: &mut String, json: &str, base_indent: usize) {
-    for (index, line) in json.lines().enumerate() {
-        if index != 0 {
-            out.push('\n');
-        }
-
-        for _ in 0..base_indent {
-            out.push(' ');
-        }
-
-        let leading_spaces = line.len() - line.trim_start().len();
-
-        for _ in 0..leading_spaces {
-            out.push(' ');
-        }
-
-        out.push_str(line.trim_start());
+    /// Return the validated project root, if any (not `/`, has a file name).
+    #[must_use]
+    pub fn project_root(&self) -> Option<&Path> {
+        self.project_root
+            .as_deref()
+            .filter(|path| is_valid_project_root(path))
     }
 }
 
-fn push_nested_rules<T: serde::Serialize>(
-    out: &mut String,
-    name: &str,
-    rules: &[T],
-) -> serde_json::Result<()> {
-    out.push_str("      \"");
-    out.push_str(name);
-    out.push_str("\": ");
-
-    if rules.is_empty() {
-        out.push_str("[]");
-        return Ok(());
-    }
-
-    out.push_str("[\n");
-
-    for (index, rule) in rules.iter().enumerate() {
-        out.push_str("        ");
-        push_spaced_json(out, &serde_json::to_string(rule)?);
-
-        if index + 1 != rules.len() {
-            out.push(',');
-        }
-
-        out.push('\n');
-    }
-
-    out.push_str("      ]");
-    Ok(())
+fn canonicalize(path: &Path) -> Option<PathBuf> {
+    path.canonicalize().ok()
 }
 
-fn push_spaced_json(out: &mut String, compact: &str) {
-    let mut in_string = false;
-    let mut escaped = false;
+fn infer_home<'a>(paths: impl IntoIterator<Item = Option<&'a Path>>) -> Option<String> {
+    paths.into_iter().flatten().find_map(infer_home_from_path)
+}
 
-    for c in compact.chars() {
-        if in_string {
-            out.push(c);
+fn infer_home_from_path(path: &Path) -> Option<String> {
+    let parts: Vec<_> = path
+        .canonicalize()
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
 
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-
+    for (idx, part) in parts.iter().enumerate().take(parts.len().saturating_sub(1)) {
+        if part != "home" {
             continue;
         }
 
-        match c {
-            '"' => {
-                in_string = true;
-                out.push(c);
-            }
+        let user = parts.get(idx + 1)?;
 
-            '{' => out.push_str("{ "),
-            '}' => out.push_str(" }"),
-            ':' => out.push_str(": "),
-            ',' => out.push_str(", "),
-            _ => out.push(c),
+        if user.is_empty() {
+            continue;
+        }
+
+        let candidate = parts.iter().take(idx + 2).collect::<PathBuf>();
+
+        if candidate.is_dir() {
+            return Some(candidate.to_string_lossy().into_owned());
         }
     }
+
+    None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::policy::{
-        DbusMessageKind, DbusRule, DbusTarget, FileAccess, FilesystemRule, NetworkRule, Policy,
-    };
+fn is_valid_project_root(path: &Path) -> bool {
+    path != Path::new("/") && path.file_name().is_some()
+}
 
-    #[test]
-    fn policy_json_formats_dbus_rules_multiline() {
-        let mut policy = Policy::default();
+/// Build the path to the trusted per-project policy file inside the project:
+/// `<canonical project_root>/.agent-sandbox/policy.json`.
+///
+/// The returned path is canonicalised and verified to be a descendant of the
+/// canonical project root, defeating symlink-escape attacks.
+///
+/// # Errors
+///
+/// Returns an error if `project_root` cannot be canonicalized, is not a valid
+/// project root (`/` or lacking a file name), or the canonicalized policy path
+/// escapes `project_root`.
+pub fn trusted_project_policy_path(project_root: &Path) -> Result<PathBuf, ProjectPolicyError> {
+    let canonical_root =
+        project_root
+            .canonicalize()
+            .map_err(|_| ProjectPolicyError::InvalidProjectRoot {
+                path: project_root.to_path_buf(),
+            })?;
 
-        policy.dbus.allow = vec![DbusRule::new(
-            DbusTarget::session(
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.Introspectable",
-                "Introspect",
-                DbusMessageKind::MethodCall,
-                "",
-                Vec::new(),
-            ),
-            "global",
-        )];
-
-        let json = policy_json(&policy).expect("serialize policy");
-        serde_json::from_str::<serde_json::Value>(&json).expect("valid policy JSON");
-
-        assert!(json.contains(
-            r#"      {
-        "target": {
-          "bus": "session""#
-        ));
-
-        assert!(!json.contains(r#""target": { "bus":"#));
+    if !is_valid_project_root(&canonical_root) {
+        return Err(ProjectPolicyError::InvalidProjectRoot {
+            path: canonical_root,
+        });
     }
 
-    #[test]
-    fn project_policy_chown_includes_parent_directory() {
-        let path =
-            Path::new("/home/user/.config/agent-sandbox/projects/home-user-repo/policy.json");
+    let policy_path = canonical_root.join(".agent-sandbox").join("policy.json");
 
-        let paths = policy_chown_paths(path);
+    // If the policy file exists, canonicalize and verify containment.
+    if let Ok(canonical_policy) = policy_path.canonicalize() {
+        if !canonical_policy.starts_with(&canonical_root) {
+            return Err(ProjectPolicyError::InvalidProjectRoot {
+                path: canonical_policy,
+            });
+        }
 
-        assert_eq!(paths, vec![
-            PathBuf::from("/home/user/.config/agent-sandbox/projects/home-user-repo"),
-            PathBuf::from("/home/user/.config/agent-sandbox/projects/home-user-repo/policy.json",),
-        ]);
+        return Ok(canonical_policy);
     }
 
-    #[test]
-    fn policy_json_writes_home_paths_as_tilde() {
-        let mut policy = Policy::default();
-
-        policy.filesystem.allow = vec![FilesystemRule::new(
-            "/home/user/.local/share/foo",
-            FileAccess::All,
-            "",
-        )];
-
-        let path = std::env::temp_dir().join("agent-sandbox-write-home.json");
-        let _ = std::fs::remove_file(&path);
-
-        atomic_write_policy(&path, &policy, Some(Path::new("/home/user")), None, None)
-            .expect("write policy");
-
-        let raw = std::fs::read_to_string(&path).expect("read file");
-
-        assert!(
-            raw.contains("\"~/.local/share/foo\""),
-            "home path must serialize as ~/...: {raw}"
-        );
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn policy_json_leaves_non_home_paths_absolute() {
-        let mut policy = Policy::default();
-        policy.filesystem.allow = vec![FilesystemRule::new("/nix/store", FileAccess::All, "")];
-        let path = std::env::temp_dir().join("agent-sandbox-write-nonhome.json");
-        let _ = std::fs::remove_file(&path);
-
-        atomic_write_policy(&path, &policy, Some(Path::new("/home/user")), None, None)
-            .expect("write policy");
-
-        let raw = std::fs::read_to_string(&path).expect("read file");
-
-        assert!(
-            raw.contains("\"/nix/store\""),
-            "non-home path must stay absolute: {raw}"
-        );
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn policy_json_sorts_network_by_domain_hierarchy() {
-        let mut policy = Policy::default();
-
-        policy.network.direct.allow = vec![
-            NetworkRule::new("docs.developer.apple.com", 443, "global"),
-            NetworkRule::new("api.z.ai", 443, "global"),
-            NetworkRule::new("developer.apple.com", 443, "global"),
-            NetworkRule::new("example.com", 443, "global"),
-            NetworkRule::new("r.jina.ai", 443, "global"),
-            NetworkRule::new("api.example.com", 443, "global"),
-        ];
-
-        let path = std::env::temp_dir().join("agent-sandbox-write-network-order.json");
-        let _ = std::fs::remove_file(&path);
-
-        atomic_write_policy(&path, &policy, Some(Path::new("/home/user")), None, None)
-            .expect("write policy");
-
-        let loaded = load_policy(&path, Some(Path::new("/home/user")), None);
-
-        let hosts: Vec<&str> = loaded
-            .network
-            .direct
-            .allow
-            .iter()
-            .map(|rule| rule.host.as_str())
-            .collect();
-
-        assert_eq!(hosts, vec![
-            "developer.apple.com",
-            "docs.developer.apple.com",
-            "example.com",
-            "api.example.com",
-            "r.jina.ai",
-            "api.z.ai",
-        ]);
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn load_policy_expands_tilde_to_home() {
-        let home = Path::new("/home/user");
-
-        let raw = r#"{
-            "network": { "direct": { "allow": [], "deny": [] } },
-            "sudo": { "allow": [], "deny": [] },
-            "filesystem": {
-                "allow": [ { "path": "~/.local/share/foo", "access": "all" } ],
-                "deny": [ { "path": "~/.cache/secret", "access": "read" } ]
-            }
-        }"#;
-
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        std::fs::write(&path, raw).expect("write file");
-        let loaded = load_policy(&path, Some(home), None);
-
-        assert_eq!(
-            loaded.filesystem.allow[0].path,
-            Path::new("/home/user/.local/share/foo")
-        );
-
-        assert_eq!(
-            loaded.filesystem.deny[0].path,
-            Path::new("/home/user/.cache/secret")
-        );
-
-        let other = load_policy(&path, Some(Path::new("/home/other")), None);
-
-        assert_eq!(
-            other.filesystem.allow[0].path,
-            Path::new("/home/other/.local/share/foo")
-        );
-
-        assert_eq!(
-            other.filesystem.deny[0].path,
-            Path::new("/home/other/.cache/secret")
-        );
-    }
-
-    #[test]
-    fn load_policy_leaves_other_user_paths_absolute() {
-        let home = Path::new("/home/user");
-
-        let raw = r#"{
-            "network": { "direct": { "allow": [], "deny": [] } },
-            "sudo": { "allow": [], "deny": [] },
-            "filesystem": {
-                "allow": [ { "path": "/home/user2/.cache", "access": "all" } ],
-                "deny": []
-            }
-        }"#;
-
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        std::fs::write(&path, raw).expect("write file");
-        let loaded = load_policy(&path, Some(home), None);
-
-        assert_eq!(
-            loaded.filesystem.allow[0].path,
-            Path::new("/home/user2/.cache")
-        );
-    }
-
-    #[test]
-    fn load_policy_round_trip_through_disk() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        let mut policy = Policy::default();
-
-        policy.filesystem.allow = vec![
-            FilesystemRule::new("/home/user/.local/share/foo", FileAccess::All, ""),
-            FilesystemRule::new("/nix/store", FileAccess::Read, ""),
-        ];
-
-        atomic_write_policy(&path, &policy, Some(Path::new("/home/user")), None, None)
-            .expect("write policy");
-
-        let raw = std::fs::read_to_string(&path).expect("read file");
-        assert!(raw.contains("\"~/.local/share/foo\""), "raw: {raw}");
-        assert!(raw.contains("\"/nix/store\""), "raw: {raw}");
-        let loaded = load_policy(&path, Some(Path::new("/home/user")), None);
-        assert_eq!(loaded.filesystem.allow[0].path, Path::new("/nix/store"));
-
-        assert_eq!(
-            loaded.filesystem.allow[1].path,
-            Path::new("/home/user/.local/share/foo")
-        );
-    }
-
-    #[test]
-    fn a_rewritten_policy_file_moves_the_change_count() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        let _ = load_policy(&path, None, None);
-
-        let before = policy_changes();
-        let mut policy = Policy::default();
-        policy.filesystem.allow = vec![FilesystemRule::new("/srv/data", FileAccess::Read, "")];
-        atomic_write_policy(&path, &policy, None, None, None).expect("write policy");
-        let _ = load_policy(&path, None, None);
-
-        assert!(policy_changes() > before, "a rewritten file is a change");
-    }
-
-    #[test]
-    fn observing_counts_a_rewritten_policy_file_nobody_loaded_again() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        let _ = load_policy(&path, None, None);
-
-        observe_policy_files();
-        let before = policy_changes();
-        let mut policy = Policy::default();
-        policy.filesystem.allow = vec![FilesystemRule::new("/srv/data", FileAccess::Read, "")];
-        atomic_write_policy(&path, &policy, None, None, None).expect("write policy");
-        observe_policy_files();
-
-        assert!(
-            policy_changes() > before,
-            "the rewrite is seen without a load"
-        );
-        assert_eq!(
-            load_policy(&path, None, None).filesystem.allow,
-            policy.filesystem.allow
-        );
-    }
-
-    #[test]
-    fn http_migration_preserves_inline_json_bytes() {
-        let tmp = tempfile::tempdir().expect("create policy directory");
-        let path = tmp.path().join("policy.json");
-        let raw = r#" {"extra":{"z":1e+02,"a":"λ"},"network":{"http":{"deny":[{"url":"http://example.com:8080/*","methods":[]}],"allow":[{ "comment":"keep \"quoted\"", "methods":["GET"], "url" : "https:\/\/example.com\/api" }]}}} "#;
-        let expected = r#" {"extra":{"z":1e+02,"a":"λ"},"network":{"http":{"deny":[{"url":"http://example.com:8080/*","port":8080,"methods":[]}],"allow":[{ "comment":"keep \"quoted\"", "methods":["GET"], "url" : "https:\/\/example.com\/api", "port" : 443 }]}}} "#;
-        std::fs::write(&path, raw).expect("write legacy policy");
-        let loaded = load_policy(&path, None, None);
-        assert_eq!(loaded.network.http.deny[0].port.get(), 8080);
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read migrated policy"),
-            expected
-        );
-        let reloaded = load_policy(&path, None, None);
-        assert_eq!(reloaded.network.http.allow[0].port.get(), 443);
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read unchanged policy"),
-            expected
-        );
-    }
-
-    #[test]
-    fn http_migration_preserves_crlf_tabs_and_escaped_keys() {
-        let tmp = tempfile::tempdir().expect("create policy directory");
-        let path = tmp.path().join("policy.json");
-        let raw = "{\r\n\t\"network\": {\"http\": {\"allow\": [{\r\n\t\t\"u\\u0072l\": \"https://[::1]:8443/*\",\r\n\t\t\"methods\": []\r\n\t}]}}\r\n}\r\n";
-        let expected = "{\r\n\t\"network\": {\"http\": {\"allow\": [{\r\n\t\t\"u\\u0072l\": \"https://[::1]:8443/*\",\r\n\t\t\"port\": 8443,\r\n\t\t\"methods\": []\r\n\t}]}}\r\n}\r\n";
-        std::fs::write(&path, raw).expect("write legacy policy");
-        let loaded = load_policy(&path, None, None);
-        assert_eq!(loaded.network.http.allow[0].port.get(), 8443);
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read migrated policy"),
-            expected
-        );
-    }
-
-    #[test]
-    fn http_migration_adds_default_and_custom_ports() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [ { "methods": [], "url": "https://example.com/api" } ],
-            "deny": [ { "methods": ["GET"], "url": "https://example.com:8443/api" } ]
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] },
-          "resources": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&path, raw).expect("write file");
-
-        let loaded = load_policy(&path, None, None);
-        assert_eq!(loaded.network.http.allow.len(), 1);
-        assert_eq!(loaded.network.http.allow[0].url, "https://example.com/api");
-        assert_eq!(loaded.network.http.allow[0].port.get(), 443);
-        assert_eq!(loaded.network.http.deny.len(), 1);
-        assert_eq!(loaded.network.http.deny[0].url, "https://example.com/api");
-        assert_eq!(loaded.network.http.deny[0].port.get(), 8443);
-
-        let migrated: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read file"))
-                .expect("valid JSON");
-        let allow = &migrated["network"]["http"]["allow"][0];
-        assert_eq!(allow["url"], "https://example.com/api");
-        assert_eq!(allow["port"], 443);
-        let deny = &migrated["network"]["http"]["deny"][0];
-        assert_eq!(deny["url"], "https://example.com:8443/api");
-        assert_eq!(deny["port"], 8443);
-    }
-
-    #[test]
-    fn http_migration_handles_ipv6_and_globs() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [
-              { "methods": [], "url": "https://[::1]/file?.txt" },
-              { "methods": [], "url": "http://[::1]:8080/path" },
-              { "methods": [], "url": "https://*.github.com/repos/*/*" },
-              { "methods": [], "url": "https://example.com:443/api" }
-            ],
-            "deny": []
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] },
-          "resources": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&path, raw).expect("write file");
-
-        let loaded = load_policy(&path, None, None);
-        assert_eq!(loaded.network.http.allow.len(), 4);
-        assert_eq!(loaded.network.http.allow[0].port.get(), 443);
-        assert_eq!(loaded.network.http.allow[1].port.get(), 8080);
-        assert_eq!(loaded.network.http.allow[1].url, "http://[::1]/path");
-        assert_eq!(loaded.network.http.allow[2].port.get(), 443);
-        assert_eq!(loaded.network.http.allow[3].port.get(), 443);
-        assert_eq!(loaded.network.http.allow[3].url, "https://example.com/api");
-
-        let migrated: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read file"))
-                .expect("valid JSON");
-        assert_eq!(migrated["network"]["http"]["allow"][1]["port"], 8080);
-        assert_eq!(
-            migrated["network"]["http"]["allow"][1]["url"],
-            "http://[::1]:8080/path"
-        );
-    }
-
-    #[test]
-    fn http_migration_is_idempotent() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [ { "methods": [], "url": "https://example.com/api" } ],
-            "deny": []
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] },
-          "resources": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&path, raw).expect("write file");
-
-        let _ = load_policy(&path, None, None);
-        let after_first = std::fs::read(&path).expect("read file");
-        assert!(compute_migrated_policy_bytes(&String::from_utf8_lossy(&after_first)).is_none());
-
-        let _ = load_policy(&path, None, None);
-        let after_second = std::fs::read(&path).expect("read file");
-        assert_eq!(after_first, after_second);
-    }
-
-    #[test]
-    fn http_migration_preserves_non_http_fields() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let path = tmp.path().join("policy.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [ { "methods": [], "url": "https://example.com:8443/api", "comment": "keep me" } ],
-            "deny": []
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [ { "path": "/srv/data", "access": "read" } ], "deny": [] },
-          "resources": { "allow": [], "deny": [] },
-          "extra_top": { "note": "preserve" }
-        }"#;
-        std::fs::write(&path, raw).expect("write file");
-
-        let loaded = load_policy(&path, None, None);
-        assert_eq!(loaded.network.http.allow.len(), 1);
-        assert_eq!(loaded.filesystem.allow.len(), 1);
-
-        let migrated: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read file"))
-                .expect("valid JSON");
-        let rule = &migrated["network"]["http"]["allow"][0];
-        assert_eq!(rule["url"], "https://example.com:8443/api");
-        assert_eq!(rule["port"], 8443);
-        assert_eq!(rule["comment"], "keep me");
-        assert_eq!(migrated["extra_top"]["note"], "preserve");
-        assert_eq!(migrated["filesystem"]["allow"][0]["path"], "/srv/data");
-    }
-
-    #[test]
-    fn http_migration_preserves_symlink_and_permissions() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let real = tmp.path().join("real.json");
-        let link = tmp.path().join("link.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [ { "methods": [], "url": "https://example.com:8443/api" } ],
-            "deny": []
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] },
-          "resources": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&real, raw).expect("write file");
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        symlink(&real, &link).expect("symlink");
-
-        let loaded = load_policy(&link, None, None);
-        assert_eq!(loaded.network.http.allow.len(), 1);
-        assert_eq!(loaded.network.http.allow[0].port.get(), 8443);
-
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .expect("metadata")
-                .file_type()
-                .is_symlink()
-        );
-        let mode = std::fs::metadata(&real)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-        let migrated: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&real).expect("read file"))
-                .expect("valid JSON");
-        assert_eq!(migrated["network"]["http"]["allow"][0]["port"], 8443);
-    }
-
-    #[test]
-    fn http_migration_leaves_invalid_policy_untouched() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let bad_url = tmp.path().join("bad-url.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [ { "methods": [], "url": "not-a-url" } ],
-            "deny": [ { "methods": [], "url": "https://example.com/api" } ]
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] },
-          "resources": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&bad_url, raw).expect("write file");
-        let _ = load_policy(&bad_url, None, None);
-        assert_eq!(std::fs::read_to_string(&bad_url).expect("read"), raw);
-
-        let conflict = tmp.path().join("conflict.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [ { "methods": [], "url": "https://example.com:8443/api", "port": 9443 } ],
-            "deny": []
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] },
-          "resources": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&conflict, raw).expect("write file");
-        let _ = load_policy(&conflict, None, None);
-        assert_eq!(std::fs::read_to_string(&conflict).expect("read"), raw);
-
-        let unknown = tmp.path().join("unknown-field.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] }, "http": {
-            "allow": [ { "methods": [], "url": "https://example.com/api", "priority": 5 } ],
-            "deny": []
-          } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] },
-          "resources": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&unknown, raw).expect("write file");
-        let _ = load_policy(&unknown, None, None);
-        assert_eq!(std::fs::read_to_string(&unknown).expect("read"), raw);
-
-        let no_http = tmp.path().join("no-http.json");
-        let raw = r#"{
-          "network": { "direct": { "allow": [], "deny": [] } },
-          "sudo": { "allow": [], "deny": [] },
-          "filesystem": { "allow": [], "deny": [] }
-        }"#;
-        std::fs::write(&no_http, raw).expect("write file");
-        let _ = load_policy(&no_http, None, None);
-        assert_eq!(std::fs::read_to_string(&no_http).expect("read"), raw);
-    }
-
-    fn write_policy_text(path: &Path, text: &str) {
-        std::fs::create_dir_all(path.parent().expect("policy parent")).expect("create directory");
-        std::fs::write(path, text).expect("write policy");
-    }
-
-    #[test]
-    fn a_project_policy_never_supplies_another_projects_workspace() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let root_a = tmp.path().join("a");
-        let root_b = tmp.path().join("b");
-        let file_a = root_a.join(".agent-sandbox/policy.json");
-        let file_b = root_b.join(".agent-sandbox/policy.json");
-        write_policy_text(
-            &file_a,
-            r#"{"remote_hosts":{"worker":{"workspace":"/srv/a"}}}"#,
-        );
-        write_policy_text(
-            &file_b,
-            r#"{"remote_hosts":{"worker":{"workspace":"/srv/b"}}}"#,
-        );
-        let workspace = |file: &Path, root: &Path| {
-            load_policy_stamped(file, None, Some(root))
-                .policy
-                .remote_hosts
-                .get("worker")
-                .and_then(|host| host.workspace.clone())
-        };
-
-        assert_eq!(workspace(&file_a, &root_a), Some("/srv/a".into()));
-        assert_eq!(workspace(&file_b, &root_b), Some("/srv/b".into()));
-        assert_eq!(workspace(&file_a, &root_b), None);
-        assert_eq!(workspace(&file_b, &root_a), None);
-
-        let link = root_b.join(".agent-sandbox/packages/pkg.json");
-        std::fs::create_dir_all(link.parent().expect("link parent")).expect("create directory");
-        std::os::unix::fs::symlink(&file_a, &link).expect("link the other project's policy");
-        assert_eq!(workspace(&link, &root_b), None);
-    }
+    // File does not exist yet — the constructed path cannot be a symlink
+    // escape.
+    Ok(policy_path)
 }

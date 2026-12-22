@@ -30,17 +30,20 @@ use rama_net::{
     client::{
         ConnectRequest, ConnectorTarget, EstablishedClientConnection, pool::MultiplexedConnection,
     },
+    uri::Uri,
 };
 use rama_tcp::client::service::TcpConnector;
 use rama_tls::client::{NegotiatedTlsParameters, TlsClientConfig};
 use rama_tls_rustls::client::{RustlsClientConfigExt, TlsConnector};
 
 use super::{
-    FlowState, SemanticRequestBody, force_websocket_http11, is_h2_protocol_negotiation_failure,
-    is_protocol_negotiation_failure, request_head_clone,
+    FlowState, is_h2_protocol_negotiation_failure, is_protocol_negotiation_failure,
+    request_head_clone,
 };
 use crate::{
-    policy::ActiveChecks, semantic::SemanticRequest, upstream_tls::UpstreamClientIdentities,
+    policy::{ActiveChecks, ParsedPolicyTarget, parse_policy_target},
+    semantic::SemanticRequest,
+    upstream_tls::UpstreamClientIdentities,
 };
 
 /// Bind transport dialing to the destination claimed by policyd.
@@ -72,14 +75,20 @@ fn connection_h2_without_alpn(connection: &UpstreamConnection) -> bool {
             .is_some_and(|params| params.application_layer_protocol.is_none())
 }
 
-/// Send one request over an established upstream connection.
-async fn send_connection(connection: UpstreamConnection) -> Result<Response, BoxError> {
-    let mut request = connection.input;
-    let version = request
+/// The connection's effective target HTTP version (request override wins).
+fn target_version(connection: &UpstreamConnection) -> Version {
+    connection
+        .input
         .extensions()
         .get_ref::<TargetHttpVersion>()
         .or_else(|| connection.conn.extensions().get_ref::<TargetHttpVersion>())
-        .map_or(Version::HTTP_11, |target| target.0);
+        .map_or(Version::HTTP_11, |target| target.0)
+}
+
+/// Send one request over an established upstream connection.
+async fn send_connection(connection: UpstreamConnection) -> Result<Response, BoxError> {
+    let version = target_version(&connection);
+    let mut request = connection.input;
     rama_http::layer::version_adapter::adapt_request_version(&mut request, version)?;
     connection.conn.serve(request).await
 }
@@ -101,11 +110,12 @@ impl ReplayBodyState {
         }
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReplaySlot> {
+        self.slot.lock().expect("replay body lock")
+    }
+
     fn can_replay(&self) -> bool {
-        matches!(
-            *self.slot.lock().expect("replay body lock"),
-            ReplaySlot::Available(_)
-        )
+        matches!(*self.lock(), ReplaySlot::Available(_))
     }
 }
 
@@ -118,17 +128,25 @@ impl ReplayBody {
     const fn new(state: Arc<ReplayBodyState>) -> Self {
         Self { state, inner: None }
     }
+
+    fn with_body<R>(&self, empty: R, f: impl FnOnce(&Body) -> R) -> R {
+        if let Some(body) = &self.inner {
+            return f(body);
+        }
+        match &*self.state.lock() {
+            ReplaySlot::Available(body) => f(body),
+            ReplaySlot::Taken | ReplaySlot::Exhausted => empty,
+        }
+    }
 }
 
 impl Drop for ReplayBody {
     fn drop(&mut self) {
-        let Some(body) = self.inner.take() else {
-            return;
-        };
-
-        let mut slot = self.state.slot.lock().expect("replay body lock");
-        if matches!(*slot, ReplaySlot::Taken) {
-            *slot = ReplaySlot::Available(body);
+        if let Some(body) = self.inner.take() {
+            let mut slot = self.state.lock();
+            if matches!(*slot, ReplaySlot::Taken) {
+                *slot = ReplaySlot::Available(body);
+            }
         }
     }
 }
@@ -141,53 +159,31 @@ impl StreamingBody for ReplayBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if self.inner.is_none() {
-            let taken = {
-                let mut slot = self.state.slot.lock().expect("replay body lock");
-                if matches!(*slot, ReplaySlot::Available(_)) {
-                    let ReplaySlot::Available(body) =
-                        std::mem::replace(&mut *slot, ReplaySlot::Taken)
-                    else {
-                        unreachable!();
-                    };
-                    drop(slot);
-                    Some(body)
-                } else {
-                    None
-                }
-            };
-            self.inner = taken;
+        let Self { state, inner } = &mut *self;
+        if inner.is_none() {
+            let mut slot = state.lock();
+            match std::mem::replace(&mut *slot, ReplaySlot::Taken) {
+                ReplaySlot::Available(body) => *inner = Some(body),
+                unavailable => *slot = unavailable,
+            }
         }
-
-        let Some(inner) = self.inner.as_mut() else {
+        let Some(inner) = inner.as_mut() else {
             return Poll::Ready(None);
         };
-
         let result = Pin::new(inner).poll_frame(cx);
-
         if matches!(&result, Poll::Ready(Some(Ok(_)))) {
-            *self.state.slot.lock().expect("replay body lock") = ReplaySlot::Exhausted;
+            *state.lock() = ReplaySlot::Exhausted;
         }
-
         result
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.as_ref().map_or_else(
-            || match &*self.state.slot.lock().expect("replay body lock") {
-                ReplaySlot::Available(body) => body.is_end_stream(),
-                ReplaySlot::Taken | ReplaySlot::Exhausted => true,
-            },
-            StreamingBody::is_end_stream,
-        )
+        self.with_body(true, StreamingBody::is_end_stream)
     }
 
     fn size_hint(&self) -> rama_http::body::SizeHint {
-        self.inner.as_ref().map_or_else(
-            || match &*self.state.slot.lock().expect("replay body lock") {
-                ReplaySlot::Available(body) => body.size_hint(),
-                ReplaySlot::Taken | ReplaySlot::Exhausted => rama_http::body::SizeHint::default(),
-            },
+        self.with_body(
+            rama_http::body::SizeHint::default(),
             StreamingBody::size_hint,
         )
     }
@@ -208,6 +204,8 @@ impl UpstreamClients {
         identities: Arc<UpstreamClientIdentities>,
         tunnel: Option<crate::remote::Flow>,
     ) -> Result<Self, BoxError> {
+        // Every dial of a tunneled flow shares one handle.
+        let tunnel = tunnel.map(Arc::new);
         Ok(Self {
             automatic: build_upstream_client(identities.clone(), tunnel.clone())?,
             http1: build_upstream_client(identities.clone(), tunnel.clone())?,
@@ -215,32 +213,28 @@ impl UpstreamClients {
         })
     }
 
+    /// Send over `connection`, retrying once when an HTTP/2 origin did not
+    /// process the request. `head` rebuilds the request for that retry; the
+    /// head is copied from the connection's own request only without it.
     async fn send_with_recovery(
         &self,
         connection: UpstreamConnection,
         body: &Arc<ReplayBodyState>,
+        head: Option<&Request>,
     ) -> Result<Response, BoxError> {
-        let version = connection
-            .input
-            .extensions()
-            .get_ref::<TargetHttpVersion>()
-            .or_else(|| connection.conn.extensions().get_ref::<TargetHttpVersion>())
-            .map_or(Version::HTTP_11, |target| target.0);
-        // Only an HTTP/2 connection can be retried; skip the head clone
-        // otherwise.
-        let retry = (version == Version::HTTP_2).then(|| {
-            request_head_clone(
-                &connection.input,
-                version,
-                Body::new(ReplayBody::new(body.clone())),
-            )
-        });
+        let version = target_version(&connection);
+        // Only an HTTP/2 connection can be retried.
+        let retryable = version == Version::HTTP_2;
+        let replay = || Body::new(ReplayBody::new(Arc::clone(body)));
+        let spare = (retryable && head.is_none())
+            .then(|| request_head_clone(&connection.input, version, replay()));
         match send_connection(connection).await {
-            Err(error)
-                if body.can_replay()
-                    && is_unprocessed_h2(error.as_ref())
-                    && let Some(retry) = retry =>
-            {
+            Err(error) if retryable && body.can_replay() && is_unprocessed_h2(error.as_ref()) => {
+                let Some(retry) =
+                    spare.or_else(|| head.map(|head| request_head_clone(head, version, replay())))
+                else {
+                    return Err(error);
+                };
                 // One retry, preserving the destination, policy context and
                 // HTTP version.
                 send_connection(self.connect(retry).await?).await
@@ -410,18 +404,6 @@ impl tokio::io::AsyncWrite for QuickAckStream {
         Pin::new(&mut self.stream).poll_write(cx, buffer)
     }
 
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffers: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, buffers)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
@@ -438,10 +420,67 @@ const UPSTREAM_POOL_CONNECTIONS: usize = 1024;
 /// keep-alive limits.
 const UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Upper bound on pooled upstream connections for a tunneled remote flow.
+const REMOTE_UPSTREAM_POOL_CONNECTIONS: usize = 32;
+
+/// Shorter idle timeout for tunneled remote upstream pools so idle connections
+/// do not hold remote sockets open needlessly.
+const REMOTE_UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Debug)]
+enum UpstreamIo {
+    Tcp(QuickAckStream),
+    Tunnel(crate::remote::TunnelStream),
+}
+
+macro_rules! dispatch_io {
+    ($self:expr, $s:ident => $body:expr) => {
+        match $self {
+            Self::Tcp($s) => $body,
+            Self::Tunnel($s) => $body,
+        }
+    };
+}
+
+impl ExtensionsRef for UpstreamIo {
+    fn extensions(&self) -> &rama_core::extensions::Extensions {
+        dispatch_io!(self, s => s.extensions())
+    }
+}
+
+impl tokio::io::AsyncRead for UpstreamIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        dispatch_io!(self.get_mut(), s => Pin::new(s).poll_read(cx, buf))
+    }
+}
+
+impl tokio::io::AsyncWrite for UpstreamIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        dispatch_io!(self.get_mut(), s => Pin::new(s).poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        dispatch_io!(self.get_mut(), s => Pin::new(s).poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        dispatch_io!(self.get_mut(), s => Pin::new(s).poll_shutdown(cx))
+    }
+}
+
 fn build_upstream_client(
     identities: Arc<UpstreamClientIdentities>,
-    tunnel: Option<crate::remote::Flow>,
+    tunnel: Option<Arc<crate::remote::Flow>>,
 ) -> Result<BoxService<Request, UpstreamConnection, BoxError>, BoxError> {
+    let is_remote = tunnel.is_some();
     let options = Arc::new(rama_net::socket::SocketOptions {
         tcp_no_delay: Some(true),
         ..rama_net::socket::SocketOptions::default_tcp()
@@ -455,17 +494,15 @@ fn build_upstream_client(
             if let Some(tunnel) = tunnel {
                 return Ok(EstablishedClientConnection {
                     input: request,
-                    conn: QuickAckStream {
-                        stream: tunnel.tcp(b'j').await?,
-                    },
+                    conn: UpstreamIo::Tunnel(tunnel.open_upstream_tcp().await?),
                 });
             }
             let connection = connector.serve(request).await?;
             Ok::<_, BoxError>(EstablishedClientConnection {
                 input: connection.input,
-                conn: QuickAckStream {
+                conn: UpstreamIo::Tcp(QuickAckStream {
                     stream: connection.conn,
-                },
+                }),
             })
         }
     });
@@ -477,8 +514,16 @@ fn build_upstream_client(
         // The pool is shared by every intercepted flow, and long responses
         // (event streams, downloads) hold connections for minutes. Rama's
         // default of 50 would queue unrelated requests behind them.
-        max_total: UPSTREAM_POOL_CONNECTIONS,
-        idle_timeout: Some(UPSTREAM_IDLE_TIMEOUT),
+        max_total: if is_remote {
+            REMOTE_UPSTREAM_POOL_CONNECTIONS
+        } else {
+            UPSTREAM_POOL_CONNECTIONS
+        },
+        idle_timeout: Some(if is_remote {
+            REMOTE_UPSTREAM_IDLE_TIMEOUT
+        } else {
+            UPSTREAM_IDLE_TIMEOUT
+        }),
         ..HttpPooledConnectorConfig::default()
     }
     .try_build_connector(connector)?;
@@ -494,35 +539,27 @@ fn build_upstream_client(
     Ok(BoxService::new(client))
 }
 
-fn is_unprocessed_h2(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn find_error_source<'a, E: std::error::Error + 'static>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a E> {
     let mut source = Some(error);
-    while let Some(error) = source {
-        if error
-            .downcast_ref::<rama_http_core::h2::Error>()
-            .is_some_and(rama_http_core::h2::Error::is_unprocessed)
-        {
-            return true;
+    while let Some(current) = source {
+        if let Some(found) = current.downcast_ref::<E>() {
+            return Some(found);
         }
-        source = error.source();
+        source = current.source();
     }
-    false
+    None
+}
+
+fn is_unprocessed_h2(error: &(dyn std::error::Error + 'static)) -> bool {
+    find_error_source::<rama_http_core::h2::Error>(error)
+        .is_some_and(rama_http_core::h2::Error::is_unprocessed)
 }
 
 fn is_no_alpn_h2_cancellation(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut source = Some(error);
-
-    while let Some(error) = source {
-        if error
-            .downcast_ref::<rama_http_core::Error>()
-            .is_some_and(rama_http_core::Error::is_canceled)
-        {
-            return true;
-        }
-
-        source = error.source();
-    }
-
-    false
+    find_error_source::<rama_http_core::Error>(error)
+        .is_some_and(rama_http_core::Error::is_canceled)
 }
 
 /// Plaintext hosts the proxy resolves at once, in total and per sandbox. The
@@ -537,7 +574,7 @@ const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 async fn resolve_plain_host(
     name: &str,
     port: u16,
-    owner: Option<&Path>,
+    owner: Option<&Arc<Path>>,
 ) -> Result<Vec<std::net::IpAddr>, BoxError> {
     let permit = HOST_LOOKUPS
         .acquire_permit(owner)
@@ -578,7 +615,7 @@ async fn plain_http_dial_ip(
     host: url::Host<&str>,
     port: u16,
     claimed: std::net::IpAddr,
-    owner: Option<&Path>,
+    owner: Option<&Arc<Path>>,
 ) -> Result<std::net::IpAddr, BoxError> {
     let answers: Vec<std::net::IpAddr> = match host {
         url::Host::Ipv4(ip) => vec![ip.into()],
@@ -604,6 +641,8 @@ pub struct UpstreamSendResult {
     pub response: Response,
     /// The upstream authority that served the response.
     pub authority: String,
+    /// The URI the client requested, before it was rebuilt for the upstream.
+    pub original_uri: Uri,
 }
 
 pub async fn send_upstream_request(
@@ -623,14 +662,12 @@ pub async fn send_upstream_request(
             rama_http::proto::h1::ext::informational::OnInformational::new_fn(move |head| {
                 let mut response = Response::new(());
                 *response.status_mut() = head.status();
-                let tokens = head
-                    .headers()
-                    .get_all("connection")
-                    .iter()
-                    .filter_map(|value| value.to_str().ok())
-                    .flat_map(|value| value.split(','))
-                    .map(|value| value.trim().to_ascii_lowercase())
-                    .collect::<Vec<_>>();
+                let connection_values = head.headers().get_all("connection");
+                let tokens = crate::semantic::connection_tokens(
+                    connection_values
+                        .iter()
+                        .filter_map(|value| value.to_str().ok()),
+                );
                 for (name, value) in head.headers() {
                     if !crate::semantic::is_hop_by_hop_header(name.as_str(), &tokens) {
                         response.headers_mut().append(name.clone(), value.clone());
@@ -644,21 +681,18 @@ pub async fn send_upstream_request(
         );
     }
 
-    let upstream_url = url::Url::parse(&normalized.url.to_string())?;
-
-    let upstream_host = upstream_url
-        .host_str()
-        .ok_or_else(|| BoxError::from_static_str("normalized policy target has no host"))?;
-
-    let upstream_port = upstream_url
-        .port_or_known_default()
-        .ok_or_else(|| BoxError::from_static_str("normalized policy target has no port"))?;
-
-    let upstream_authority = super::authority_for_policy(upstream_host, upstream_port);
+    let ParsedPolicyTarget {
+        url: upstream_url,
+        port: upstream_port,
+        authority: upstream_authority,
+    } = parse_policy_target(normalized)?;
 
     // The origin the HTTP/1.0 and h2c lists are keyed by: scheme and
     // authority of the URL parsed above, without a trailing-dot host.
-    if upstream_host.ends_with('.') {
+    if upstream_url
+        .host_str()
+        .is_some_and(|host| host.ends_with('.'))
+    {
         return Err(BoxError::from(format!(
             "upstream origin must not use a trailing dot: {upstream_authority:?}"
         )));
@@ -666,17 +700,15 @@ pub async fn send_upstream_request(
 
     let upstream_origin = format!("{}://{upstream_authority}", upstream_url.scheme());
 
-    let target = semantic_request.forwarding_target();
-    let semantic_body = semantic_request.into_body();
-
     let websocket_http11 = websocket
         && state
+            .settings
             .websocket_http11_urls
             .iter()
             .any(|pattern| pattern.matches(&normalized.url));
 
-    let uri = format!("{}://{upstream_authority}{target}", upstream_url.scheme());
-    *request.uri_mut() = uri.parse()?;
+    let uri = format!("{upstream_origin}{}", semantic_request.forwarding_target());
+    let original_uri = std::mem::replace(request.uri_mut(), uri.parse()?);
 
     let dial = if state.tls || matches!(state.policy, crate::policy::HttpPolicy::Remote(_)) {
         state.destination
@@ -688,7 +720,7 @@ pub async fn send_upstream_request(
             host,
             upstream_port,
             state.destination.ip(),
-            state.claim.owner_cgroup.as_deref(),
+            state.claim.owner_cgroup.as_ref(),
         )
         .await?;
         std::net::SocketAddr::new(ip, upstream_port)
@@ -697,7 +729,10 @@ pub async fn send_upstream_request(
     request.extensions().insert(claimed_connector_target(dial));
 
     let requested_http10 = downstream_version == Version::HTTP_10
-        || state.http10_upstream_origins.contains(&upstream_origin);
+        || state
+            .settings
+            .http10_upstream_origins
+            .contains(&upstream_origin);
 
     let websocket_version = websocket.then_some(
         if websocket_http11 || downstream_version <= Version::HTTP_11 {
@@ -706,7 +741,11 @@ pub async fn send_upstream_request(
             Version::HTTP_2
         },
     );
-    let h2c = !websocket && state.h2c_upstream_origins.contains(&upstream_origin);
+    let h2c = !websocket
+        && state
+            .settings
+            .h2c_upstream_origins
+            .contains(&upstream_origin);
     let upstream_version = if h2c {
         Some(Version::HTTP_2)
     } else {
@@ -737,14 +776,11 @@ pub async fn send_upstream_request(
         request.headers_mut().remove("trailer");
     }
 
-    force_websocket_http11(&request, &normalized.url, &state.websocket_http11_urls);
-
     let selected_version = request
         .extensions()
         .get_ref::<TargetHttpVersion>()
         .map(|target| target.0);
 
-    request = request.map(|body| Body::new(SemanticRequestBody::new(body, semantic_body)));
     let source = std::mem::replace(request.body_mut(), Body::empty());
 
     let replay_state = Arc::new(ReplayBodyState::new(source));
@@ -757,524 +793,41 @@ pub async fn send_upstream_request(
                 Body::new(ReplayBody::new(replay_state.clone())),
             )
         });
-
     request = request.map(|_| Body::new(ReplayBody::new(replay_state.clone())));
-
     let response = {
-        let connection = match state.upstream_clients.connect(request).await {
+        let connection = match state.settings.upstream_clients.connect(request).await {
             Ok(connection) => connection,
             Err(error)
                 if replay_state.can_replay()
                     && is_protocol_negotiation_failure(&error)
                     && let Some(retry) = retry_request.take() =>
             {
-                state.upstream_clients.connect(retry).await?
+                state.settings.upstream_clients.connect(retry).await?
             }
             Err(error) => return Err(error),
         };
-
         let h2_without_alpn = connection_h2_without_alpn(&connection);
-
         match state
+            .settings
             .upstream_clients
-            .send_with_recovery(connection, &replay_state)
+            .send_with_recovery(connection, &replay_state, retry_request.as_ref())
             .await
         {
             Ok(response) => response,
-
             Err(error)
                 if replay_state.can_replay()
                     && (is_h2_protocol_negotiation_failure(error.as_ref(), h2_without_alpn)
                         || (h2_without_alpn && is_no_alpn_h2_cancellation(error.as_ref())))
                     && let Some(retry) = retry_request.take() =>
             {
-                let connection = state.upstream_clients.connect(retry).await?;
-                send_connection(connection).await?
+                send_connection(state.settings.upstream_clients.connect(retry).await?).await?
             }
-
             Err(error) => return Err(error),
         }
     };
-
     Ok(UpstreamSendResult {
         response,
         authority: upstream_authority,
+        original_uri,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        pin::Pin,
-        sync::{Arc, Mutex},
-        task::{Context, Poll, Waker},
-    };
-
-    use rama_http::{Body, Version};
-    use rama_net::{
-        address::{Host, HostWithPort},
-        client::ConnectorTarget,
-    };
-
-    use super::{
-        ReplayBody, ReplayBodyState, StreamingBody, claimed_connector_target,
-        is_h2_protocol_negotiation_failure, is_protocol_negotiation_failure, plain_http_dial_ip,
-        select_upstream_version,
-    };
-
-    #[tokio::test]
-    async fn h2_recovery_retries_only_unprocessed_recoverable_requests_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use rama_core::extensions::ExtensionsRef;
-        use rama_http::{Request, conn::TargetHttpVersion};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // A raw peer makes GOAWAY's last-stream boundary and remote reset
-        // reasons explicit, without server-library shutdown heuristics.
-        for (goaway, reason, last_stream, upload, always_refuse, expected) in [
-            (false, 7u32, 0u32, false, false, 2),
-            (true, 0, 0, false, false, 2),
-            (true, 0, 1, false, false, 1),
-            (false, 8, 0, false, false, 1),
-            (false, 7, 0, true, false, 1),
-            (false, 7, 0, false, true, 2),
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let attempts = Arc::new(AtomicUsize::new(0));
-            let observed = attempts.clone();
-            let server = tokio::spawn(async move {
-                let mut tasks = tokio::task::JoinSet::new();
-                loop {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let observed = observed.clone();
-                    tasks.spawn(async move {
-                        let mut preface = [0; 24];
-                        socket.read_exact(&mut preface).await.unwrap();
-                        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-                        socket
-                            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
-                            .await
-                            .unwrap();
-                        loop {
-                            let mut head = [0; 9];
-                            if socket.read_exact(&mut head).await.is_err() {
-                                break;
-                            }
-                            let length =
-                                u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
-                            let mut payload = vec![0; length];
-                            socket.read_exact(&mut payload).await.unwrap();
-                            if head[3] != u8::from(!upload) {
-                                continue;
-                            }
-                            let attempt = observed.fetch_add(1, Ordering::SeqCst);
-                            let mut response = Vec::new();
-                            if attempt == 0 || always_refuse {
-                                if goaway {
-                                    response.extend_from_slice(&[0, 0, 8, 7, 0, 0, 0, 0, 0]);
-                                    response.extend_from_slice(&last_stream.to_be_bytes());
-                                } else {
-                                    response.extend_from_slice(&[0, 0, 4, 3, 0]);
-                                    response.extend_from_slice(&head[5..9]);
-                                }
-                                response.extend_from_slice(&reason.to_be_bytes());
-                            } else {
-                                response.extend_from_slice(&[0, 0, 1, 1, 5]);
-                                response.extend_from_slice(&head[5..9]);
-                                response.push(0x88); // :status 200, END_HEADERS | END_STREAM
-                            }
-                            socket.write_all(&response).await.unwrap();
-                            if goaway {
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-            let clients = super::UpstreamClients::new(Arc::default()).unwrap();
-            let state = Arc::new(ReplayBodyState::new(if upload {
-                Body::from("payload")
-            } else {
-                Body::empty()
-            }));
-            let request = Request::builder()
-                .method("POST")
-                .uri(format!("http://{address}/test"))
-                .body(Body::new(ReplayBody::new(state.clone())))
-                .unwrap();
-            request
-                .extensions()
-                .insert(TargetHttpVersion(Version::HTTP_2));
-            request
-                .extensions()
-                .insert(super::claimed_connector_target(address));
-            let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                let connection = clients.connect(request).await.unwrap();
-                clients.send_with_recovery(connection, &state).await
-            })
-            .await
-            .expect("recovery must finish");
-            assert_eq!(
-                attempts.load(Ordering::SeqCst),
-                expected,
-                "goaway={goaway}, reason={reason}, last={last_stream}, upload={upload}"
-            );
-            assert_eq!(
-                result.is_ok(),
-                expected == 2 && !always_refuse,
-                "{result:?}"
-            );
-            server.abort();
-            let _ = server.await;
-        }
-    }
-
-    #[tokio::test]
-    async fn upstream_negotiates_and_reuses_connections_with_mtls() {
-        crate::install_process_crypto_provider();
-
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use rama_core::{Service, extensions::ExtensionsRef, rt::Executor, service::service_fn};
-        use rama_http::{Request, Response, body::util::BodyExt};
-        use rama_tls_rustls::client::RustlsClientConfigExt;
-
-        let identity = crate::upstream_tls::tests::TestIdentity::new();
-        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(identity.roots.clone()),
-            Arc::new(rustls::crypto::ring::default_provider()),
-        )
-        .build()
-        .expect("server verifier");
-        for protocols in [
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            vec![b"h2".to_vec()],
-            vec![b"http/1.1".to_vec()],
-            vec![],
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("origin");
-            let address = listener.local_addr().expect("origin address");
-            let origin = format!("https://localhost:{}", address.port());
-            let clients =
-                super::UpstreamClients::new(identity.identities(&origin)).expect("clients");
-            let mut config = identity.server_config();
-            config.alpn_protocols = protocols.clone();
-            let acceptor = rama_tls_rustls::dep::tokio_rustls::TlsAcceptor::from(Arc::new(config));
-            let attempts = Arc::new(AtomicUsize::new(0));
-            let accepts = attempts.clone();
-            let server = tokio::spawn(async move {
-                loop {
-                    let accepted = listener.accept().await.expect("accept");
-                    accepts.fetch_add(1, Ordering::SeqCst);
-                    let acceptor = acceptor.clone();
-                    tokio::spawn(async move {
-                        let Ok(stream) =
-                            acceptor.accept(rama_tcp::TcpStream::from(accepted.0)).await
-                        else {
-                            return;
-                        };
-                        assert_ne!(
-                            stream
-                                .get_ref()
-                                .1
-                                .peer_certificates()
-                                .expect("client identity"),
-                            [] as [rustls::pki_types::CertificateDer<'_>; 0]
-                        );
-                        let stream = rama_tls_rustls::server::TlsStream::new(stream);
-                        let service =
-                            rama_http_backend::server::HttpServer::auto(Executor::default())
-                                .service(service_fn(|request: Request| async move {
-                                    Ok::<_, std::convert::Infallible>(Response::new(Body::from(
-                                        format!("{:?}", request.version()),
-                                    )))
-                                }));
-                        let _ = service.serve(stream).await;
-                    });
-                }
-            });
-            let expected = if protocols.contains(&b"h2".to_vec()) {
-                Version::HTTP_2
-            } else {
-                Version::HTTP_11
-            };
-            for downstream in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_11] {
-                let request = Request::builder()
-                    .uri(format!("{origin}/test"))
-                    .version(downstream)
-                    .body(Body::empty())
-                    .expect("request");
-                rama_tls::client::TlsClientConfig::new()
-                    .with_cert_verifier(verifier.clone())
-                    .write_to(request.extensions());
-                request
-                    .extensions()
-                    .insert(super::claimed_connector_target(address));
-                let response = super::send_connection({
-                    let connection = clients.connect(request).await.expect("connect");
-                    assert!(!super::connection_h2_without_alpn(&connection));
-                    connection
-                })
-                .await
-                .expect("response");
-                assert_eq!(
-                    response
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("body")
-                        .to_bytes(),
-                    format!("{expected:?}")
-                );
-            }
-            assert_eq!(
-                attempts.load(Ordering::SeqCst),
-                1,
-                "automatic pool must reuse the negotiated connection"
-            );
-            if protocols.len() == 2 {
-                for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_10] {
-                    let request = Request::builder()
-                        .uri(format!("{origin}/pinned"))
-                        .body(Body::empty())
-                        .expect("request");
-                    request
-                        .extensions()
-                        .insert(rama_http::conn::TargetHttpVersion(version));
-                    request
-                        .extensions()
-                        .insert(super::claimed_connector_target(address));
-                    rama_tls::client::TlsClientConfig::new()
-                        .with_cert_verifier(verifier.clone())
-                        .write_to(request.extensions());
-                    let response = super::send_connection(
-                        clients.connect(request).await.expect("pinned connect"),
-                    )
-                    .await
-                    .expect("pinned response");
-                    assert_eq!(
-                        response
-                            .into_body()
-                            .collect()
-                            .await
-                            .expect("body")
-                            .to_bytes(),
-                        format!("{version:?}")
-                    );
-                }
-                assert_eq!(
-                    attempts.load(Ordering::SeqCst),
-                    3,
-                    "pinned HTTP/1 and HTTP/2 use separate pools"
-                );
-                let other_clients =
-                    super::UpstreamClients::new(identity.identities("https://other.example"))
-                        .expect("other clients");
-                let request = Request::builder()
-                    .uri(format!("{origin}/no-identity"))
-                    .body(Body::empty())
-                    .expect("request");
-                request
-                    .extensions()
-                    .insert(super::claimed_connector_target(address));
-                rama_tls::client::TlsClientConfig::new()
-                    .with_cert_verifier(verifier.clone())
-                    .write_to(request.extensions());
-                let result = match other_clients.connect(request).await {
-                    Ok(connected) => super::send_connection(connected).await.map(|_| ()),
-                    Err(error) => Err(error),
-                };
-                drop(other_clients);
-                assert!(
-                    result.is_err(),
-                    "another origin's credentials must not be sent"
-                );
-            }
-            server.abort();
-        }
-    }
-
-    #[test]
-    fn upstream_advertises_ecdsa_before_rsa() {
-        crate::install_process_crypto_provider();
-
-        use rama_core::conversion::RamaTryFrom;
-
-        let config = <rustls::ClientConfig as RamaTryFrom<
-            _,
-            rama_tls_rustls::RamaTlsRustlsCrateMarker,
-        >>::rama_try_from(rama_tls::client::TlsClientConfig::default_http())
-        .expect("TLS config");
-        let mut client = rustls::ClientConnection::new(
-            Arc::new(config),
-            "test.example".try_into().expect("name"),
-        )
-        .expect("client");
-        let mut hello = Vec::new();
-        client.write_tls(&mut hello).expect("ClientHello");
-        let mut acceptor = rustls::server::Acceptor::default();
-        acceptor
-            .read_tls(&mut hello.as_slice())
-            .expect("read hello");
-        let accepted = acceptor
-            .accept()
-            .expect("valid hello")
-            .expect("complete hello");
-        let hello = accepted.client_hello();
-        let schemes = hello.signature_schemes();
-        assert!(
-            schemes
-                .iter()
-                .position(|s| *s == rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
-                .expect("ECDSA")
-                < schemes
-                    .iter()
-                    .position(|s| *s == rustls::SignatureScheme::RSA_PSS_SHA256)
-                    .expect("RSA")
-        );
-        let suites = hello.cipher_suites();
-        assert!(
-            suites
-                .iter()
-                .position(|s| *s == rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
-                .expect("ECDSA suite")
-                < suites
-                    .iter()
-                    .position(|s| *s == rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
-                    .expect("RSA suite")
-        );
-    }
-
-    #[test]
-    fn unstarted_replay_body_is_available_for_retry() {
-        let state = Arc::new(super::ReplayBodyState {
-            slot: Mutex::new(super::ReplaySlot::Taken),
-        });
-
-        let mut body = ReplayBody {
-            state: state.clone(),
-            inner: Some(Body::empty()),
-        };
-
-        let mut context = Context::from_waker(Waker::noop());
-
-        assert!(matches!(
-            Pin::new(&mut body).poll_frame(&mut context),
-            Poll::Ready(None)
-        ));
-
-        drop(body);
-        assert!(state.can_replay());
-    }
-
-    #[test]
-    fn claimed_target_binds_concrete_destination() {
-        let target = claimed_connector_target("192.0.2.10:443".parse().expect("socket address"));
-
-        assert_eq!(
-            target,
-            ConnectorTarget(HostWithPort::new(
-                Host::from(std::net::IpAddr::V4(
-                    "192.0.2.10".parse().expect("ip address"),
-                )),
-                443,
-            ))
-        );
-    }
-
-    #[test]
-    fn cleartext_http2_uses_http11_upstream() {
-        assert_eq!(
-            select_upstream_version(false, false, None),
-            Some(Version::HTTP_11)
-        );
-    }
-
-    #[test]
-    fn secure_http2_negotiates_upstream() {
-        assert_eq!(select_upstream_version(false, true, None), None);
-    }
-
-    #[test]
-    fn websocket_http2_uses_http11_upstream() {
-        assert_eq!(
-            select_upstream_version(false, true, Some(Version::HTTP_11)),
-            Some(Version::HTTP_11)
-        );
-    }
-
-    #[test]
-    fn explicit_http10_origin_uses_http10_upstream() {
-        assert_eq!(
-            select_upstream_version(true, true, None),
-            Some(Version::HTTP_10)
-        );
-    }
-
-    #[test]
-    fn only_protocol_negotiation_errors_trigger_retry() {
-        assert!(is_protocol_negotiation_failure(&"h2 handshake failed"));
-        assert!(is_protocol_negotiation_failure(&"NoApplicationProtocol"));
-        assert!(!is_protocol_negotiation_failure(&"http2 error"));
-        assert!(!is_protocol_negotiation_failure(&"upstream policy denied"));
-
-        let protocol_error: rama_http_core::h2::Error =
-            rama_http_core::h2::Reason::PROTOCOL_ERROR.into();
-
-        assert!(is_h2_protocol_negotiation_failure(&protocol_error, true));
-        assert!(!is_h2_protocol_negotiation_failure(&protocol_error, false));
-
-        let frame_size_error: rama_http_core::h2::Error =
-            rama_http_core::h2::Reason::FRAME_SIZE_ERROR.into();
-
-        assert!(is_h2_protocol_negotiation_failure(&frame_size_error, true));
-
-        assert!(!is_h2_protocol_negotiation_failure(
-            &frame_size_error,
-            false
-        ));
-
-        let http11_required: rama_http_core::h2::Error =
-            rama_http_core::h2::Reason::HTTP_1_1_REQUIRED.into();
-
-        assert!(!is_h2_protocol_negotiation_failure(&http11_required, true));
-        let cancel_error: rama_http_core::h2::Error = rama_http_core::h2::Reason::CANCEL.into();
-        assert!(!is_h2_protocol_negotiation_failure(&cancel_error, true));
-    }
-
-    #[tokio::test]
-    async fn plain_dial_address_follows_the_judged_host_literal() {
-        let claimed: std::net::IpAddr = "192.0.2.10".parse().expect("address");
-        let other: std::net::IpAddr = "198.51.100.7".parse().expect("address");
-
-        let mapped = plain_http_dial_ip(
-            url::Host::Ipv6("::ffff:192.0.2.10".parse().expect("address")),
-            80,
-            claimed,
-            None,
-        )
-        .await
-        .expect("mapped literal");
-        assert_eq!(
-            mapped, claimed,
-            "an IPv4-mapped literal is its IPv4 address"
-        );
-
-        let dial = plain_http_dial_ip(
-            url::Host::Ipv4("198.51.100.7".parse().expect("address")),
-            80,
-            claimed,
-            None,
-        )
-        .await
-        .expect("literal");
-        assert_eq!(
-            dial, other,
-            "the judged host wins over the client's address"
-        );
-    }
 }

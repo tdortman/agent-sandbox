@@ -186,17 +186,17 @@ impl ScopeTarget {
     }
 }
 
-fn global_policy_path(home: &Path) -> PathBuf {
+fn global_config_dir(home: &Path) -> PathBuf {
     let canonical_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-    canonical_home.join(".config/agent-sandbox/policy.json")
+    canonical_home.join(".config").join("agent-sandbox")
+}
+
+fn global_policy_path(home: &Path) -> PathBuf {
+    global_config_dir(home).join("policy.json")
 }
 
 fn global_package_policy_path(home: &Path, package: &str) -> PathBuf {
-    let canonical_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-
-    canonical_home
-        .join(".config")
-        .join("agent-sandbox")
+    global_config_dir(home)
         .join("packages")
         .join(format!("{package}.json"))
 }

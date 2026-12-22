@@ -16,74 +16,58 @@ use tracing::warn;
 
 use crate::{
     http3::{
-        BoxError, Http3State,
+        BoxError, ConnectionIdBindings, DatagramRelay, DatagramRouter, DatagramRouterState,
+        RequestDatagrams, RoutedDatagram,
         association::{
-            H3RequestContext, Http3RequestContext, MAX_WEBTRANSPORT_SESSIONS, ResolvedRequest,
-            finish_h3_request, rebind_migrated_path, reject_0rtt_stream, stop_h3_tasks,
-            upstream_destination_for,
+            Http3RequestContext, MAX_WEBTRANSPORT_SESSIONS, ResolvedRequest, rebind_migrated_path,
+            reject_0rtt_stream, spawn_h3_request, stop_h3_tasks, stop_task,
         },
         boxed,
-        connection_id::ConnectionIdBindings,
-        datagram::{DatagramRelay, DatagramRouter, DatagramRouterState, RoutedDatagram},
         relay::{
-            SessionOpen, SessionOpenContext, UpstreamRequestStream, authorize_request,
-            build_upstream_request, map_stream_error, open_session_request, relay_request_body,
-            semantic_request, serve_request, wait_for_downstream_settings,
+            ApprovedRequest, SessionOpen, UpstreamRequestStream, build_upstream_request,
+            prepare_and_authorize_request, relay_request_body, relay_upstream_body,
+            reserve_and_open_session,
         },
-        session::{self, SessionProtocol},
-        session_registry::{SessionBinding, SessionRegistry, session_key},
-        upstream::{IncomingWebTransportReceiver, IncomingWebTransportStream},
+        session::{self, SessionKey, SessionProtocol},
+        session_registry::{SessionBinding, session_key},
+        upstream::{IncomingWebTransportReceiver, IncomingWebTransportStream, UpstreamConnection},
     },
-    policy::FlowClaim,
-    semantic::SemanticRequest,
+    policy::{ParsedPolicyTarget, parse_policy_target},
 };
 
-/// A downstream bidirectional stream classified by its first frame.
 type AcceptedBiResult = Result<
     h3_webtransport::server::AcceptedBi<h3_quinn::Connection, Bytes>,
     h3::error::StreamError,
 >;
 
-/// One failed WebTransport route with its human-readable reason.
-struct RouteFailure {
-    session_id: h3::webtransport::SessionId,
-    message: String,
+enum RouteEvent {
+    Incoming {
+        binding_id: StreamId,
+        stream: IncomingWebTransportStream,
+    },
+    Failed {
+        session_id: h3::webtransport::SessionId,
+        message: String,
+    },
 }
 
-/// One upstream WebTransport stream delivered to its downstream binding.
-struct IncomingStreamDelivery {
-    binding_id: StreamId,
-    stream: IncomingWebTransportStream,
-}
-
-/// One accepted downstream WebTransport session with its stream identities.
-struct AcceptedWebTransportSetup {
-    setup: WebTransportSetup,
-    session_id: h3::webtransport::SessionId,
-    downstream_stream_id: StreamId,
-}
-
-pub(super) struct WebTransportRoute {
-    upstream: Arc<crate::http3::upstream::UpstreamConnection>,
+struct WebTransportRoute {
+    upstream: Arc<UpstreamConnection>,
     upstream_session_id: h3::webtransport::SessionId,
     downstream_stream_id: StreamId,
-    upstream_stream_id: StreamId,
-    binding_id: StreamId,
-    cancel: Option<watch::Sender<bool>>,
-    incoming_task: Option<tokio::task::JoinHandle<()>>,
+    cancel: watch::Sender<bool>,
+    incoming_task: tokio::task::JoinHandle<()>,
 }
 
+/// An approved WebTransport session with its upstream half open, ready to be
+/// accepted downstream.
 pub(super) struct WebTransportSetup {
-    semantic: SemanticRequest,
-    normalized: agent_sandbox_core::HttpRequest,
+    key: Arc<SessionKey>,
+    normalized: Arc<agent_sandbox_core::HttpRequest>,
     downstream_stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     informational_responses: Vec<http::Response<()>>,
     response: http::Response<()>,
-    pub(super) upstream: Arc<crate::http3::upstream::UpstreamConnection>,
-    pub(super) upstream_session_id: h3::webtransport::SessionId,
-    upstream_incoming: IncomingWebTransportReceiver,
-    upstream_stream_id: StreamId,
-    upstream_stream: UpstreamRequestStream,
+    pub(super) route: RouteUpstream,
 }
 
 pub(super) struct WebTransportPrep {
@@ -91,47 +75,47 @@ pub(super) struct WebTransportPrep {
     pub(super) setup: Result<WebTransportSetup, BoxError>,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct PendingWebTransportSessions {
-    sessions: Arc<std::sync::Mutex<Vec<PendingWebTransportSession>>>,
-}
-
 struct PendingWebTransportSession {
-    upstream: Arc<crate::http3::upstream::UpstreamConnection>,
+    upstream: Arc<UpstreamConnection>,
     session_id: h3::webtransport::SessionId,
 }
 
+#[derive(Default)]
+pub(super) struct PendingWebTransportSessions {
+    sessions: std::sync::Mutex<Vec<PendingWebTransportSession>>,
+}
+
 impl PendingWebTransportSessions {
-    pub(super) fn insert(
-        &self,
-        upstream: Arc<crate::http3::upstream::UpstreamConnection>,
-        session_id: h3::webtransport::SessionId,
-    ) {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PendingWebTransportSession>> {
         self.sessions
             .lock()
             .expect("pending WebTransport sessions lock")
-            .push(PendingWebTransportSession {
-                upstream,
-                session_id,
-            });
+    }
+
+    pub(super) fn insert(
+        &self,
+        upstream: Arc<UpstreamConnection>,
+        session_id: h3::webtransport::SessionId,
+    ) {
+        self.lock().push(PendingWebTransportSession {
+            upstream,
+            session_id,
+        });
     }
 
     pub(super) fn remove(
         &self,
-        upstream: &Arc<crate::http3::upstream::UpstreamConnection>,
+        upstream: &Arc<UpstreamConnection>,
         session_id: h3::webtransport::SessionId,
     ) {
-        self.sessions
-            .lock()
-            .expect("pending WebTransport sessions lock")
-            .retain(|pending| {
-                pending.session_id != session_id || !Arc::ptr_eq(&pending.upstream, upstream)
-            });
+        self.lock().retain(|pending| {
+            pending.session_id != session_id || !Arc::ptr_eq(&pending.upstream, upstream)
+        });
     }
 
     pub(super) async fn remove_and_unregister(
         &self,
-        upstream: &Arc<crate::http3::upstream::UpstreamConnection>,
+        upstream: &Arc<UpstreamConnection>,
         session_id: h3::webtransport::SessionId,
     ) {
         self.remove(upstream, session_id);
@@ -139,14 +123,7 @@ impl PendingWebTransportSessions {
     }
 
     pub(super) async fn cleanup(&self) {
-        let pending = {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .expect("pending WebTransport sessions lock");
-            std::mem::take(&mut *sessions)
-        };
-
+        let pending = std::mem::take(&mut *self.lock());
         for pending in pending {
             pending
                 .upstream
@@ -166,7 +143,6 @@ pub(super) async fn reject_webtransport_request(
                 .body(())?,
         )
         .await?;
-
     stream.finish().await?;
     Ok(())
 }
@@ -178,15 +154,7 @@ async fn send_informational_responses(
     for response in responses {
         stream.send_response(response).await?;
     }
-
     Ok(())
-}
-
-pub(super) fn is_webtransport_request(request: &http::Request<()>) -> bool {
-    request
-        .extensions()
-        .get::<h3::ext::Protocol>()
-        .is_some_and(|protocol| protocol.as_str() == "webtransport")
 }
 
 pub(super) struct WebTransportServeInput {
@@ -195,7 +163,8 @@ pub(super) struct WebTransportServeInput {
     pub(super) connection: quinn::Connection,
     pub(super) destination: SocketAddr,
     pub(super) bound_source: SocketAddr,
-    pub(super) context: H3RequestContext,
+    pub(super) req: Arc<Http3RequestContext>,
+    pub(super) tasks: Vec<tokio::task::JoinHandle<()>>,
     pub(super) datagram_router: DatagramRouterState,
     pub(super) resolved_rx: mpsc::UnboundedReceiver<ResolvedRequest>,
     pub(super) setup: WebTransportSetup,
@@ -209,214 +178,139 @@ pub(super) async fn serve_webtransport(input: WebTransportServeInput) -> Result<
         connection,
         destination,
         bound_source,
-        context,
-        datagram_router,
+        req,
+        tasks,
+        datagram_router:
+            DatagramRouterState {
+                router: datagram_router,
+                task: datagram_task,
+            },
         resolved_rx,
         setup,
         connection_ids,
     } = input;
-
-    let H3RequestContext {
-        state,
-        claim,
-        origin_port,
-        origin_authority,
-        sessions,
-        pending_webtransport,
-        tasks,
-        ..
-    } = context;
-
-    let DatagramRouterState {
-        router: datagram_router,
-        task: datagram_task,
-    } = datagram_router;
-
     let WebTransportSetup {
-        semantic,
+        key,
         normalized,
         mut downstream_stream,
         informational_responses,
         response,
-        upstream,
-        upstream_session_id,
-        upstream_incoming,
-        upstream_stream_id,
-        upstream_stream,
+        route,
     } = setup;
 
     let downstream_stream_id = downstream_stream.id();
-
+    let cleanup_upstream = route.upstream.clone();
+    let cleanup_session_id = route.upstream_session_id;
     let binding = SessionBinding {
-        key: session_key(
-            &semantic,
-            &normalized,
-            SessionProtocol::WebTransport,
-            claim.attribution_token.clone(),
-        ),
+        key,
+        normalized,
         downstream_stream_id,
-        upstream_stream_id,
+        upstream_stream_id: route.upstream_stream_id,
     };
 
-    if let Err(error) = sessions.set(&binding, &normalized).await {
-        sessions.remove(downstream_stream_id).await;
-
-        upstream
-            .unregister_webtransport_session(upstream_session_id)
-            .await;
-
-        stop_datagram_task(datagram_task).await;
-        stop_h3_tasks(tasks).await;
-        return Err(error);
+    let accepted = async {
+        req.sessions.set(binding).await?;
+        send_informational_responses(&mut downstream_stream, informational_responses).await?;
+        let mut session = h3_webtransport::server::WebTransportSession::accept_with_response(
+            request,
+            downstream_stream,
+            h3,
+            response,
+        )
+        .await?;
+        let connect = session
+            .take_connect_stream()
+            .ok_or_else(|| boxed("WebTransport CONNECT stream already consumed"))?;
+        Ok::<_, BoxError>((session, connect))
     }
+    .await;
 
-    for informational in informational_responses {
-        if let Err(error) = downstream_stream.send_response(informational).await {
-            upstream
-                .unregister_webtransport_session(upstream_session_id)
-                .await;
-
-            stop_datagram_task(datagram_task).await;
-            stop_h3_tasks(tasks).await;
-            sessions.remove(downstream_stream_id).await;
-            return Err(error.into());
-        }
-    }
-
-    let mut session = match h3_webtransport::server::WebTransportSession::accept_with_response(
-        request,
-        downstream_stream,
-        h3,
-        response,
-    )
-    .await
-    {
-        Ok(session) => session,
+    let (session, downstream_connect) = match accepted {
+        Ok(accepted) => accepted,
         Err(error) => {
-            upstream
-                .unregister_webtransport_session(upstream_session_id)
+            cleanup_upstream
+                .unregister_webtransport_session(cleanup_session_id)
                 .await;
-            stop_datagram_task(datagram_task).await;
+            stop_task(datagram_task).await;
             stop_h3_tasks(tasks).await;
-            sessions.remove(downstream_stream_id).await;
-            return Err(error.into());
-        }
-    };
-
-    let Some(downstream_connect) = session.take_connect_stream() else {
-        upstream
-            .unregister_webtransport_session(upstream_session_id)
-            .await;
-
-        stop_datagram_task(datagram_task).await;
-        stop_h3_tasks(tasks).await;
-        sessions.remove(downstream_stream_id).await;
-        return Err(boxed("WebTransport CONNECT stream already consumed"));
-    };
-
-    let binding_id = downstream_stream_id;
-    let cleanup_sessions = sessions.clone();
-
-    let association = match Box::pin(WebTransportAssociation::new(
-        session,
-        WebTransportRoute {
-            upstream: upstream.clone(),
-            upstream_session_id,
-            downstream_stream_id,
-            upstream_stream_id,
-            binding_id,
-            cancel: None,
-            incoming_task: None,
-        },
-        upstream_incoming,
-        WebTransportAssociationConfig {
-            state,
-            origin_authority,
-            claim,
-            origin_port,
-            sessions,
-            pending_webtransport,
-            datagram_router,
-            downstream_connect,
-            upstream_connect: upstream_stream,
-            tasks,
-            resolved_rx,
-            connection,
-            destination,
-            bound_source,
-            connection_ids,
-        },
-    ))
-    .await
-    {
-        Ok(association) => association,
-        Err(error) => {
-            upstream
-                .unregister_webtransport_session(upstream_session_id)
-                .await;
-            cleanup_sessions.remove(binding_id).await;
-            stop_datagram_task(datagram_task).await;
+            req.sessions.remove(downstream_stream_id).await;
             return Err(error);
         }
     };
 
+    let (route_event_tx, route_event_rx) = mpsc::unbounded_channel();
+    let (accepted_bi_tx, accepted_bi_rx) = mpsc::unbounded_channel();
+    let session_id = session.session_id();
+
+    let mut association = WebTransportAssociation {
+        session,
+        connection,
+        destination,
+        bound_source,
+        req,
+        datagram_router,
+        resolved_rx,
+        route_event_rx,
+        route_event_tx,
+        accepted_bi_rx,
+        accepted_bi_tx,
+        routes: HashMap::new(),
+        tasks,
+        connection_ids,
+    };
+
+    if let Err(error) = association
+        .attach_route(session_id, downstream_stream_id, downstream_connect, route)
+        .await
+    {
+        stop_h3_tasks(association.tasks).await;
+        cleanup_upstream
+            .unregister_webtransport_session(cleanup_session_id)
+            .await;
+        association.req.sessions.remove(downstream_stream_id).await;
+        stop_task(datagram_task).await;
+        return Err(error);
+    }
+
     let result = Box::pin(association.run()).await;
-    stop_datagram_task(datagram_task).await;
+    stop_task(datagram_task).await;
     result
 }
 
 pub(super) async fn prepare_webtransport(
     request: &http::Request<()>,
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    context: Http3RequestContext,
+    mut downstream_stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    context: &Http3RequestContext,
 ) -> Result<WebTransportSetup, BoxError> {
-    let Http3RequestContext {
-        state,
-        claim,
-        origin_port,
-        origin_authority,
-        upstream_destination,
-        sessions,
-        pending_webtransport,
-        ..
-    } = context;
-
-    let ApprovedWebTransportRequest {
+    let ApprovedRequest {
         semantic,
         normalized,
-        stream: downstream_stream,
-    } = approve_webtransport_request(
+    } = prepare_and_authorize_request(
         request,
-        stream,
-        &state,
-        &claim,
-        origin_port,
-        origin_authority.as_deref(),
-        &sessions,
+        &mut downstream_stream,
+        context,
+        Some(SessionProtocol::WebTransport),
     )
     .await?;
 
-    let upstream_url = url::Url::parse(&normalized.url.to_string())?;
+    let Some(normalized) = normalized else {
+        downstream_stream.stop_sending(Code::H3_REQUEST_REJECTED);
+        downstream_stream.stop_stream(Code::H3_REQUEST_REJECTED);
+        return Err(boxed("WebTransport request denied by policy"));
+    };
 
-    let upstream_host = upstream_url
-        .host_str()
-        .ok_or_else(|| boxed("normalized policy target has no host"))?;
-
-    let upstream_port = upstream_url
-        .port_or_known_default()
-        .ok_or_else(|| boxed("normalized policy target has no port"))?;
-
-    let upstream_authority = crate::policy::authority_for_policy(upstream_host, upstream_port);
-
+    let ParsedPolicyTarget {
+        url: upstream_url,
+        authority: upstream_authority,
+        ..
+    } = parse_policy_target(&normalized)?;
     let key = session_key(
         &semantic,
         &normalized,
         SessionProtocol::WebTransport,
-        claim.attribution_token.clone(),
+        context.claim.attribution_token,
     );
-
     let downstream_stream_id = downstream_stream.id();
-
     let upstream_request = build_upstream_request(
         &semantic,
         &upstream_url,
@@ -424,152 +318,46 @@ pub(super) async fn prepare_webtransport(
         Some(key.protocol),
     )?;
 
-    sessions.reserve(downstream_stream_id, &key).await?;
-
-    let session_open = open_session_request(
-        SessionOpenContext {
-            state: &state,
-            scheme: upstream_url.scheme(),
-            authority: &upstream_authority,
-            destination: upstream_destination,
-            sessions: &sessions,
-            pending_webtransport: &pending_webtransport,
-        },
+    let SessionOpen {
+        upstream,
+        stream: upstream_connect,
+        mut informational_responses,
+        mut response,
+        route: upstream_incoming,
+    } = reserve_and_open_session::<IncomingWebTransportReceiver>(
+        context,
+        upstream_url.scheme(),
+        &upstream_authority,
         &key,
         upstream_request,
         downstream_stream_id,
     )
-    .await;
+    .await?;
 
-    let SessionOpen {
-        upstream,
-        stream: upstream_stream,
-        mut informational_responses,
-        mut response,
-        upstream_incoming,
-    } = match session_open {
-        Ok(session_open) => session_open,
-        Err(error) => {
-            sessions.remove(downstream_stream_id).await;
-            return Err(error);
-        }
-    };
-
-    for informational_response in &mut informational_responses {
+    for header_resp in informational_responses.iter_mut().chain([&mut response]) {
         crate::alt_svc::preserve_response_alt_svc(
-            informational_response,
-            &state.alt_svc,
+            header_resp,
+            &context.state.alt_svc,
             semantic.authority(),
         )
         .await;
     }
 
-    crate::alt_svc::preserve_response_alt_svc(&mut response, &state.alt_svc, semantic.authority())
-        .await;
-
-    let Some(upstream_incoming) = upstream_incoming else {
-        sessions.remove(downstream_stream_id).await;
-        return Err(boxed("WebTransport session has no incoming stream route"));
-    };
-
-    let upstream_stream_id = upstream_stream.id();
-    let upstream_session_id = h3::webtransport::SessionId::from(upstream_stream_id);
-
+    let upstream_stream_id = upstream_connect.id();
     Ok(WebTransportSetup {
-        semantic,
+        key,
         normalized,
         downstream_stream,
         informational_responses,
         response,
-        upstream,
-        upstream_session_id,
-        upstream_incoming,
-        upstream_stream_id,
-        upstream_stream,
+        route: RouteUpstream {
+            upstream,
+            upstream_session_id: h3::webtransport::SessionId::from(upstream_stream_id),
+            upstream_stream_id,
+            upstream_incoming,
+            upstream_connect,
+        },
     })
-}
-
-/// One approved WebTransport CONNECT request with its policy target.
-struct ApprovedWebTransportRequest {
-    semantic: SemanticRequest,
-    normalized: agent_sandbox_core::HttpRequest,
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-}
-
-async fn approve_webtransport_request(
-    request: &http::Request<()>,
-    mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    state: &Http3State,
-    claim: &FlowClaim,
-    origin_port: Option<u16>,
-    origin_authority: Option<&str>,
-    sessions: &SessionRegistry,
-) -> Result<ApprovedWebTransportRequest, BoxError> {
-    // An alternative endpoint changes only the transport. The fallback
-    // port for a port-less authority stays the origin's port.
-    let fallback_port = origin_port.unwrap_or(state.destination_port);
-
-    let semantic = match semantic_request(request, origin_authority, fallback_port) {
-        Ok(semantic) => semantic,
-        Err(error) => {
-            stream.stop_sending(Code::H3_MESSAGE_ERROR);
-            stream.stop_stream(Code::H3_MESSAGE_ERROR);
-            return Err(error);
-        }
-    };
-
-    if let Err(error) = wait_for_downstream_settings(
-        &stream,
-        SessionProtocol::WebTransport,
-        claim.owner_cgroup.as_deref(),
-    )
-    .await
-    {
-        stream.stop_sending(Code::H3_SETTINGS_ERROR);
-        stream.stop_stream(Code::H3_SETTINGS_ERROR);
-        return Err(error);
-    }
-
-    // Same authorisation tail as plain HTTP/3 requests: session reuse first,
-    // then a cancellable policy check. Only the denial shaping differs.
-    let Some(normalized) = authorize_request(
-        request,
-        &semantic,
-        state,
-        claim,
-        sessions,
-        Some(SessionProtocol::WebTransport),
-    )
-    .await?
-    else {
-        stream.stop_sending(Code::H3_REQUEST_REJECTED);
-        stream.stop_stream(Code::H3_REQUEST_REJECTED);
-        return Err(boxed("WebTransport request denied by policy"));
-    };
-
-    Ok(ApprovedWebTransportRequest {
-        semantic,
-        normalized,
-        stream,
-    })
-}
-
-struct WebTransportAssociationConfig {
-    state: Arc<Http3State>,
-    claim: FlowClaim,
-    origin_port: Option<u16>,
-    origin_authority: Option<String>,
-    sessions: Arc<SessionRegistry>,
-    pending_webtransport: PendingWebTransportSessions,
-    datagram_router: DatagramRouter,
-    downstream_connect: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    upstream_connect: UpstreamRequestStream,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-    resolved_rx: mpsc::UnboundedReceiver<ResolvedRequest>,
-    connection: quinn::Connection,
-    destination: SocketAddr,
-    bound_source: SocketAddr,
-    connection_ids: ConnectionIdBindings,
 }
 
 struct WebTransportAssociation {
@@ -577,110 +365,26 @@ struct WebTransportAssociation {
     connection: quinn::Connection,
     destination: SocketAddr,
     bound_source: SocketAddr,
-    state: Arc<Http3State>,
-    claim: FlowClaim,
-    origin_port: Option<u16>,
-    origin_authority: Option<String>,
-    sessions: Arc<SessionRegistry>,
-    pending_webtransport: PendingWebTransportSessions,
+    req: Arc<Http3RequestContext>,
     datagram_router: DatagramRouter,
     resolved_rx: mpsc::UnboundedReceiver<ResolvedRequest>,
-    route_error_rx: mpsc::UnboundedReceiver<RouteFailure>,
-    route_error_tx: mpsc::UnboundedSender<RouteFailure>,
-    incoming_rx: mpsc::Receiver<IncomingStreamDelivery>,
-    incoming_tx: mpsc::Sender<IncomingStreamDelivery>,
+    route_event_rx: mpsc::UnboundedReceiver<RouteEvent>,
+    route_event_tx: mpsc::UnboundedSender<RouteEvent>,
     accepted_bi_rx: mpsc::UnboundedReceiver<AcceptedBiResult>,
     accepted_bi_tx: mpsc::UnboundedSender<AcceptedBiResult>,
     routes: HashMap<h3::webtransport::SessionId, WebTransportRoute>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    datagram_tasks: Vec<tokio::task::JoinHandle<Result<(), BoxError>>>,
     connection_ids: ConnectionIdBindings,
 }
 
 impl WebTransportAssociation {
-    async fn new(
-        session: h3_webtransport::server::WebTransportSession<h3_quinn::Connection, Bytes>,
-        first_route: WebTransportRoute,
-        first_incoming: IncomingWebTransportReceiver,
-        config: WebTransportAssociationConfig,
-    ) -> Result<Self, BoxError> {
-        let WebTransportAssociationConfig {
-            state,
-            claim,
-            origin_port,
-            origin_authority,
-            sessions,
-            pending_webtransport,
-            datagram_router,
-            downstream_connect,
-            upstream_connect,
-            mut tasks,
-            resolved_rx,
-            connection,
-            destination,
-            bound_source,
-            connection_ids,
-        } = config;
-
-        let (route_error_tx, route_error_rx) = mpsc::unbounded_channel();
-        let (incoming_tx, incoming_rx) = mpsc::channel(64);
-        let (accepted_bi_tx, accepted_bi_rx) = mpsc::unbounded_channel();
-        let session_id = session.session_id();
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let mut first_route = first_route;
-        first_route.cancel = Some(cancel_tx);
-
-        tasks.push(spawn_webtransport_connect_relay(
-            downstream_connect,
-            upstream_connect,
-            cancel_rx,
-            route_error_tx.clone(),
-            session_id,
-        ));
-
-        let mut association = Self {
-            session,
-            connection,
-            destination,
-            bound_source,
-            state,
-            claim,
-            origin_authority,
-            origin_port,
-            sessions,
-            pending_webtransport,
-            datagram_router,
-            resolved_rx,
-            route_error_rx,
-            route_error_tx,
-            incoming_rx,
-            incoming_tx,
-            accepted_bi_rx,
-            accepted_bi_tx,
-            routes: HashMap::new(),
-            tasks,
-            datagram_tasks: Vec::new(),
-            connection_ids,
-        };
-
-        if let Err(error) = association
-            .register_route(session_id, first_route, first_incoming)
-            .await
-        {
-            stop_h3_tasks(association.tasks).await;
-            return Err(error);
-        }
-
-        Ok(association)
-    }
-
     async fn run(mut self) -> Result<(), BoxError> {
         let result = loop {
             if let Err(error) = rebind_migrated_path(
                 &self.connection,
                 &mut self.connection_ids,
-                &self.state.policy,
-                &self.claim,
+                &self.req.state.policy,
+                &self.req.claim,
                 self.destination,
                 &mut self.bound_source,
             )
@@ -691,26 +395,14 @@ impl WebTransportAssociation {
 
             tokio::select! {
                 () = self.connection.routing_changed() => {}
-
-                incoming = self.incoming_rx.recv() => {
-                    let Some(delivery) = incoming else {
-                        break Err(boxed("upstream WebTransport session closed"));
-                    };
-                    if let Err(error) = self.handle_incoming_stream(delivery.binding_id, delivery.stream).await {
-                        warn!(%error, "upstream WebTransport stream rejected");
-                    }
-                }
-                () = self.state.shutdown.notified() => break Ok(()),
+                () = self.req.state.shutdown.notified() => break Ok(()),
                 accepted = self.session.accept_bi() => {
-                    let accepted = match accepted {
-                        Ok(accepted) => accepted,
+                    let resolver = match accepted {
+                        Ok(Some(resolver)) => resolver,
+                        Ok(None) => break Ok(()),
                         Err(error) => break Err(BoxError::from(format!(
                             "WebTransport bidirectional stream failed: {error}"
                         ))),
-                    };
-
-                    let Some(resolver) = accepted else {
-                        break Ok(());
                     };
                     // A stream's first frame may never arrive; classify it
                     // without stalling the association loop.
@@ -727,19 +419,28 @@ impl WebTransportAssociation {
                     }
                     Err(error) => warn!(%error, "WebTransport bidirectional stream resolution failed"),
                 },
-                Some(failure) = self.route_error_rx.recv() => {
-                    self.fail_route(failure.session_id, failure.message).await;
-                }
+                event = self.route_event_rx.recv() => match event {
+                    Some(RouteEvent::Incoming { binding_id, stream }) => {
+                        if let Err(error) = self.handle_incoming_stream(binding_id, stream).await {
+                            warn!(%error, "upstream WebTransport stream rejected");
+                        }
+                    }
+                    Some(RouteEvent::Failed { session_id, message }) => {
+                        if let Some(route) = self.routes.remove(&session_id) {
+                            warn!(error = %message, session_id = ?session_id, "WebTransport session failed");
+                            let _ = route.cancel.send(true);
+                            Self::teardown_route(&self.datagram_router, &self.req.sessions, route).await;
+                        }
+                    }
+                    None => break Err(boxed("upstream WebTransport session closed")),
+                },
                 accepted = self.session.accept_uni() => {
-                    let accepted = match accepted {
-                        Ok(accepted) => accepted,
+                    let (session_id, stream) = match accepted {
+                        Ok(Some(stream)) => stream,
+                        Ok(None) => break Ok(()),
                         Err(error) => break Err(BoxError::from(format!(
                             "WebTransport unidirectional stream failed: {error}"
                         ))),
-                    };
-
-                    let Some((session_id, stream)) = accepted else {
-                        break Ok(());
                     };
                     if let Err(error) = self.handle_uni(session_id, stream).await {
                         warn!(%error, "WebTransport unidirectional stream rejected");
@@ -758,7 +459,11 @@ impl WebTransportAssociation {
             }
         };
 
-        self.finish().await;
+        stop_h3_tasks(self.tasks).await;
+        for (_, route) in self.routes.drain() {
+            Self::teardown_route(&self.datagram_router, &self.req.sessions, route).await;
+        }
+        self.req.pending_webtransport.cleanup().await;
         result
     }
 
@@ -767,57 +472,35 @@ impl WebTransportAssociation {
         binding_id: StreamId,
         stream: IncomingWebTransportStream,
     ) -> Result<(), BoxError> {
-        let session_id = self.routes.iter().find_map(|(session_id, route)| {
-            (route.binding_id == binding_id).then_some(*session_id)
-        });
-
-        let Some(session_id) = session_id else {
+        let Some((&session_id, route)) = self
+            .routes
+            .iter()
+            .find(|(_, route)| route.downstream_stream_id == binding_id)
+        else {
             reject_webtransport_stream(stream);
             return Ok(());
         };
 
         match stream {
             IncomingWebTransportStream::Bidi(upstream) => {
-                let mut cancel = self
-                    .routes
-                    .get(&session_id)
-                    .and_then(|route| route.cancel.as_ref())
-                    .expect("WebTransport route cancellation")
-                    .subscribe();
                 let downstream = self.session.open_bi(session_id).await?;
-                self.tasks.push(tokio::spawn(async move {
-                    tokio::select! {
-                        result = relay_webtransport_bidi(downstream, *upstream) => {
-                            if let Err(error) = result {
-                                warn!(%error, "upstream WebTransport bidirectional stream relay failed");
-                            }
-                        }
-                        _ = cancel.changed() => {}
-                    }
-                }));
+                spawn_cancellable_relay(
+                    &mut self.tasks,
+                    &route.cancel,
+                    "upstream WebTransport bidirectional stream relay",
+                    relay_webtransport_bidi(downstream, *upstream),
+                );
             }
-
             IncomingWebTransportStream::Uni(mut upstream) => {
-                let mut cancel = self
-                    .routes
-                    .get(&session_id)
-                    .and_then(|route| route.cancel.as_ref())
-                    .expect("WebTransport route cancellation")
-                    .subscribe();
                 let mut downstream = self.session.open_uni(session_id).await?;
-                self.tasks.push(tokio::spawn(async move {
-                    tokio::select! {
-                        result = relay_quic_direction(&mut upstream, &mut downstream) => {
-                            if let Err(error) = result {
-                                warn!(%error, "upstream WebTransport unidirectional stream relay failed");
-                            }
-                        }
-                        _ = cancel.changed() => {}
-                    }
-                }));
+                spawn_cancellable_relay(
+                    &mut self.tasks,
+                    &route.cancel,
+                    "upstream WebTransport unidirectional stream relay",
+                    async move { relay_quic_direction(&mut upstream, &mut downstream).await },
+                );
             }
         }
-
         Ok(())
     }
 
@@ -832,36 +515,23 @@ impl WebTransportAssociation {
                     stream.reset(Code::H3_REQUEST_REJECTED.value());
                     return Ok(());
                 };
-                let mut cancel = route
-                    .cancel
-                    .as_ref()
-                    .expect("WebTransport route cancellation")
-                    .subscribe();
-                let upstream = route.upstream.clone();
-                let upstream_session_id = route.upstream_session_id;
-                let upstream_stream = upstream
-                    .open_webtransport_stream(upstream_session_id)
+                let upstream_stream = route
+                    .upstream
+                    .open_webtransport_stream(route.upstream_session_id)
                     .await?;
-                let task = tokio::spawn(async move {
-                    tokio::select! {
-                        result = relay_webtransport_bidi(stream, upstream_stream) => {
-                            if let Err(error) = result {
-                                warn!(%error, "WebTransport stream relay failed");
-                            }
-                        }
-                        _ = cancel.changed() => {}
-                    }
-                });
-                self.tasks.push(task);
+                spawn_cancellable_relay(
+                    &mut self.tasks,
+                    &route.cancel,
+                    "WebTransport stream relay",
+                    relay_webtransport_bidi(stream, upstream_stream),
+                );
             }
-
             h3_webtransport::server::AcceptedBi::Request(request, stream) => {
                 if let Err(error) = Box::pin(self.handle_request(request, stream)).await {
                     warn!(%error, "WebTransport request rejected");
                 }
             }
         }
-
         Ok(())
     }
 
@@ -872,36 +542,20 @@ impl WebTransportAssociation {
     ) -> Result<(), BoxError> {
         let Some(route) = self.routes.get(&session_id) else {
             stream.stop_sending(Code::H3_REQUEST_REJECTED.value());
-
             return Err(boxed(
                 "WebTransport uni stream has an invalid session identifier",
             ));
         };
-
-        let mut cancel = route
-            .cancel
-            .as_ref()
-            .expect("WebTransport route cancellation")
-            .subscribe();
-
-        let upstream = route.upstream.clone();
-
-        let upstream_stream = upstream
+        let mut upstream_stream = route
+            .upstream
             .open_webtransport_uni_stream(route.upstream_session_id)
             .await?;
-
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                result = relay_webtransport_uni(stream, upstream_stream) => {
-                    if let Err(error) = result {
-                        warn!(%error, "WebTransport uni stream relay failed");
-                    }
-                }
-                _ = cancel.changed() => {}
-            }
-        });
-
-        self.tasks.push(task);
+        spawn_cancellable_relay(
+            &mut self.tasks,
+            &route.cancel,
+            "WebTransport uni stream relay",
+            async move { relay_quic_direction(&mut stream, &mut upstream_stream).await },
+        );
         Ok(())
     }
 
@@ -913,315 +567,188 @@ impl WebTransportAssociation {
         if reject_0rtt_stream(&mut stream) {
             return Ok(());
         }
-
-        if is_webtransport_request(&request) {
+        if SessionProtocol::is_request(&request, SessionProtocol::WebTransport) {
             return Box::pin(self.handle_webtransport_request(request, stream)).await;
         }
-
         let downstream_stream_id = stream.id();
-
-        let downstream_datagrams = if request
-            .extensions()
-            .get::<h3::ext::Protocol>()
-            .is_some_and(|protocol| protocol.as_str() == "connect-udp")
-        {
-            Some(DatagramRelay {
-                reader: self.datagram_router.register(downstream_stream_id).await,
-                sender: self.session.datagram_sender_for(downstream_stream_id),
+        let datagrams = if SessionProtocol::is_request(&request, SessionProtocol::ConnectUdp) {
+            Some(RequestDatagrams {
+                relay: DatagramRelay {
+                    reader: self.datagram_router.register(downstream_stream_id).await,
+                    sender: self.session.datagram_sender_for(downstream_stream_id),
+                },
+                router: self.datagram_router.clone(),
             })
         } else {
             None
         };
-
-        let has_datagrams = downstream_datagrams.is_some();
-        let datagram_router = has_datagrams.then(|| self.datagram_router.clone());
-
-        let request_context = Http3RequestContext {
-            state: self.state.clone(),
-            claim: self.claim.clone(),
-            destination: self.destination,
-            upstream_destination: upstream_destination_for(
-                self.origin_authority.as_deref(),
-                self.origin_port,
-                self.destination,
-            ),
-            origin_port: self.origin_port,
-            origin_authority: self.origin_authority.clone(),
-            sessions: self.sessions.clone(),
-            pending_webtransport: self.pending_webtransport.clone(),
-        };
-
-        let task = tokio::spawn(async move {
-            let result =
-                serve_request(request, stream, request_context, downstream_datagrams).await;
-            finish_h3_request(result, has_datagrams, datagram_router, downstream_stream_id).await;
-        });
-
-        self.tasks.push(task);
+        spawn_h3_request(
+            &mut self.tasks,
+            request,
+            stream,
+            Arc::clone(&self.req),
+            datagrams,
+        );
         Ok(())
     }
 
-    async fn cleanup_webtransport_setup(
+    async fn cleanup_setup(
         &self,
         downstream_stream_id: StreamId,
-        upstream: &Arc<crate::http3::upstream::UpstreamConnection>,
+        upstream: &Arc<UpstreamConnection>,
         upstream_session_id: h3::webtransport::SessionId,
     ) {
-        self.sessions.remove(downstream_stream_id).await;
-
-        self.pending_webtransport
+        self.req.sessions.remove(downstream_stream_id).await;
+        self.req
+            .pending_webtransport
             .remove_and_unregister(upstream, upstream_session_id)
             .await;
-    }
-
-    async fn accept_prepared_webtransport_request(
-        &self,
-        request: http::Request<()>,
-        stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    ) -> Result<AcceptedWebTransportSetup, BoxError> {
-        let WebTransportSetup {
-            semantic,
-            normalized,
-            downstream_stream,
-            informational_responses,
-            response,
-            upstream,
-            upstream_session_id,
-            upstream_incoming,
-            upstream_stream_id,
-            upstream_stream,
-        } = prepare_webtransport(&request, stream, Http3RequestContext {
-            state: self.state.clone(),
-            claim: self.claim.clone(),
-            destination: self.destination,
-            upstream_destination: upstream_destination_for(
-                self.origin_authority.as_deref(),
-                self.origin_port,
-                self.destination,
-            ),
-            origin_port: self.origin_port,
-            origin_authority: self.origin_authority.clone(),
-            sessions: self.sessions.clone(),
-            pending_webtransport: self.pending_webtransport.clone(),
-        })
-        .await?;
-
-        let downstream_stream_id = downstream_stream.id();
-        let cleanup_upstream = upstream.clone();
-        let mut downstream_stream = downstream_stream;
-
-        if let Err(error) =
-            send_informational_responses(&mut downstream_stream, informational_responses).await
-        {
-            self.cleanup_webtransport_setup(
-                downstream_stream_id,
-                &cleanup_upstream,
-                upstream_session_id,
-            )
-            .await;
-
-            return Err(error);
-        }
-
-        let (session_id, downstream_stream) = match self
-            .session
-            .accept_request_with_response(request, downstream_stream, response)
-            .await
-        {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                self.cleanup_webtransport_setup(
-                    downstream_stream_id,
-                    &cleanup_upstream,
-                    upstream_session_id,
-                )
-                .await;
-                return Err(error.into());
-            }
-        };
-
-        Ok(AcceptedWebTransportSetup {
-            setup: WebTransportSetup {
-                semantic,
-                normalized,
-                downstream_stream,
-                informational_responses: Vec::new(),
-                response: http::Response::new(()),
-                upstream,
-                upstream_session_id,
-                upstream_incoming,
-                upstream_stream_id,
-                upstream_stream,
-            },
-            session_id,
-            downstream_stream_id,
-        })
     }
 
     async fn handle_webtransport_request(
         &mut self,
         request: http::Request<()>,
-        stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+        mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     ) -> Result<(), BoxError> {
         if request.method() != http::Method::CONNECT {
             reject_webtransport_request(stream).await?;
             return Ok(());
         }
-
         if self.routes.len() >= MAX_WEBTRANSPORT_SESSIONS {
-            let mut stream = stream;
             stream.stop_sending(Code::H3_REQUEST_REJECTED);
             stream.stop_stream(Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
 
-        let AcceptedWebTransportSetup {
-            setup,
-            session_id,
-            downstream_stream_id,
-        } = self
-            .accept_prepared_webtransport_request(request, stream)
-            .await?;
-
         let WebTransportSetup {
-            semantic,
+            key,
             normalized,
-            downstream_stream,
-            upstream,
-            upstream_session_id,
-            upstream_incoming,
-            upstream_stream_id,
-            upstream_stream,
-            ..
-        } = setup;
+            mut downstream_stream,
+            informational_responses,
+            response,
+            route,
+        } = prepare_webtransport(&request, stream, &self.req).await?;
+        let downstream_stream_id = downstream_stream.id();
+        let cleanup_upstream = route.upstream.clone();
+        let upstream_session_id = route.upstream_session_id;
 
-        let cleanup_upstream = upstream.clone();
-
-        let binding = SessionBinding {
-            key: session_key(
-                &semantic,
-                &normalized,
-                SessionProtocol::WebTransport,
-                self.claim.attribution_token.clone(),
-            ),
-            downstream_stream_id,
-            upstream_stream_id,
+        let accepted = async {
+            send_informational_responses(&mut downstream_stream, informational_responses).await?;
+            self.session
+                .accept_request_with_response(request, downstream_stream, response)
+                .await
+                .map_err(BoxError::from)
+        }
+        .await;
+        let (session_id, downstream_stream) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                self.cleanup_setup(downstream_stream_id, &cleanup_upstream, upstream_session_id)
+                    .await;
+                return Err(error);
+            }
         };
 
-        if let Err(error) = self.sessions.set(&binding, &normalized).await {
-            self.cleanup_webtransport_setup(
-                downstream_stream_id,
-                &cleanup_upstream,
-                upstream_session_id,
-            )
-            .await;
+        let binding = SessionBinding {
+            key,
+            normalized,
+            downstream_stream_id,
+            upstream_stream_id: route.upstream_stream_id,
+        };
 
+        let registered: Result<(), BoxError> = async {
+            self.req.sessions.set(binding).await?;
+            self.attach_route(session_id, downstream_stream_id, downstream_stream, route)
+                .await
+        }
+        .await;
+
+        if let Err(error) = registered {
+            self.cleanup_setup(downstream_stream_id, &cleanup_upstream, upstream_session_id)
+                .await;
             return Err(error);
         }
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-
-        if let Err(error) = self
-            .register_route(
-                session_id,
-                WebTransportRoute {
-                    upstream,
-                    upstream_session_id,
-                    downstream_stream_id,
-                    upstream_stream_id,
-                    binding_id: downstream_stream_id,
-                    cancel: Some(cancel_tx),
-                    incoming_task: None,
-                },
-                upstream_incoming,
-            )
-            .await
-        {
-            self.cleanup_webtransport_setup(
-                downstream_stream_id,
-                &cleanup_upstream,
-                upstream_session_id,
-            )
-            .await;
-
-            return Err(error);
-        }
-
-        self.pending_webtransport
+        self.req
+            .pending_webtransport
             .remove(&cleanup_upstream, upstream_session_id);
-
-        self.tasks.push(spawn_webtransport_connect_relay(
-            downstream_stream,
-            upstream_stream,
-            cancel_rx,
-            self.route_error_tx.clone(),
-            session_id,
-        ));
-
         Ok(())
     }
 
-    async fn register_route(
+    async fn attach_route(
         &mut self,
         session_id: h3::webtransport::SessionId,
-        route: WebTransportRoute,
-        mut upstream_incoming: IncomingWebTransportReceiver,
+        downstream_stream_id: StreamId,
+        downstream_connect: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+        route: RouteUpstream,
     ) -> Result<(), BoxError> {
+        let RouteUpstream {
+            upstream,
+            upstream_session_id,
+            upstream_stream_id,
+            mut upstream_incoming,
+            upstream_connect,
+        } = route;
         if self.routes.contains_key(&session_id) {
             return Err(boxed(
                 "WebTransport session identifier is already registered",
             ));
         }
 
-        let WebTransportRoute {
-            upstream,
-            upstream_session_id,
-            downstream_stream_id,
-            upstream_stream_id,
-            binding_id,
-            cancel,
-            incoming_task: _,
-        } = route;
+        let (cancel, mut connect_cancel) = watch::channel(false);
+        let connect_event_tx = self.route_event_tx.clone();
+        self.tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                result = relay_webtransport_connect(downstream_connect, upstream_connect) => {
+                    let message = result.err().map_or_else(
+                        || "WebTransport CONNECT relay closed".to_owned(),
+                        |error| format!("WebTransport CONNECT relay failed: {error}"),
+                    );
+                    let _ = connect_event_tx.send(RouteEvent::Failed { session_id, message });
+                }
+                _ = connect_cancel.changed() => {}
+            }
+        }));
 
-        let cancel = cancel.ok_or_else(|| boxed("WebTransport route has no cancellation"))?;
         let downstream_reader = self.datagram_router.register(downstream_stream_id).await;
         let downstream_sender = self.session.datagram_sender_for(downstream_stream_id);
         let mut datagram_cancel = cancel.subscribe();
-        let error_tx = self.route_error_tx.clone();
+        let dg_event_tx = self.route_event_tx.clone();
         let datagram_upstream = upstream.clone();
-
-        let datagram_task = tokio::spawn(async move {
-            let result = tokio::select! {
+        self.tasks.push(tokio::spawn(async move {
+            tokio::select! {
                 result = relay_webtransport_datagrams(
                     downstream_reader,
                     downstream_sender,
                     datagram_upstream,
                     upstream_stream_id,
                     false,
-                ) => result,
-                _ = datagram_cancel.changed() => Ok(()),
-            };
-            if let Err(error) = &result {
-                let _ = error_tx.send(RouteFailure {
-                    session_id,
-                    message: error.to_string(),
-                });
+                ) => {
+                    if let Err(error) = result {
+                        let _ = dg_event_tx.send(RouteEvent::Failed {
+                            session_id,
+                            message: error.to_string(),
+                        });
+                    }
+                }
+                _ = datagram_cancel.changed() => {}
             }
-            result
-        });
+        }));
 
-        self.datagram_tasks.push(datagram_task);
-        let incoming_tx = self.incoming_tx.clone();
-        let incoming_error_tx = self.route_error_tx.clone();
-
+        let incoming_event_tx = self.route_event_tx.clone();
         let incoming_task = tokio::spawn(async move {
             while let Some(stream) = upstream_incoming.recv().await {
-                let delivery = IncomingStreamDelivery { binding_id, stream };
-                if incoming_tx.send(delivery).await.is_err() {
+                if incoming_event_tx
+                    .send(RouteEvent::Incoming {
+                        binding_id: downstream_stream_id,
+                        stream,
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
-            let _ = incoming_error_tx.send(RouteFailure {
+            let _ = incoming_event_tx.send(RouteEvent::Failed {
                 session_id,
                 message: "upstream WebTransport session closed".to_owned(),
             });
@@ -1231,104 +758,51 @@ impl WebTransportAssociation {
             upstream,
             upstream_session_id,
             downstream_stream_id,
-            upstream_stream_id,
-            binding_id,
-            cancel: Some(cancel),
-            incoming_task: Some(incoming_task),
+            cancel,
+            incoming_task,
         });
-
         Ok(())
     }
 
-    async fn fail_route(&mut self, session_id: h3::webtransport::SessionId, error: String) {
-        let Some(mut route) = self.routes.remove(&session_id) else {
-            return;
-        };
-
-        warn!(%error, ?session_id, "WebTransport session failed");
-        let _ = route.cancel.as_ref().map(|cancel| cancel.send(true));
-
-        if let Some(task) = route.incoming_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
-
-        self.datagram_router
-            .unregister(route.downstream_stream_id)
-            .await;
-
+    async fn teardown_route(
+        datagram_router: &DatagramRouter,
+        sessions: &crate::http3::session_registry::SessionRegistry,
+        route: WebTransportRoute,
+    ) {
+        stop_task(route.incoming_task).await;
+        datagram_router.unregister(route.downstream_stream_id).await;
         route
             .upstream
             .unregister_webtransport_session(route.upstream_session_id)
             .await;
-
-        self.sessions.remove(route.binding_id).await;
+        sessions.remove(route.downstream_stream_id).await;
     }
+}
 
-    async fn finish(mut self) {
-        stop_h3_tasks(self.tasks).await;
-
-        for task in self.datagram_tasks {
-            task.abort();
-            let _ = task.await;
-        }
-
-        for (_, mut route) in self.routes.drain() {
-            if let Some(task) = route.incoming_task.take() {
-                task.abort();
-                let _ = task.await;
+/// Spawn one stream relay that stops when its session's route is cancelled.
+fn spawn_cancellable_relay(
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    cancel: &watch::Sender<bool>,
+    label: &'static str,
+    relay: impl Future<Output = Result<(), BoxError>> + Send + 'static,
+) {
+    let mut cancel = cancel.subscribe();
+    tasks.push(tokio::spawn(async move {
+        tokio::select! {
+            result = relay => {
+                if let Err(error) = result {
+                    warn!(%error, "{label} failed");
+                }
             }
-
-            self.datagram_router
-                .unregister(route.downstream_stream_id)
-                .await;
-
-            route
-                .upstream
-                .unregister_webtransport_session(route.upstream_session_id)
-                .await;
-
-            self.sessions.remove(route.binding_id).await;
+            _ = cancel.changed() => {}
         }
-
-        self.pending_webtransport.cleanup().await;
-    }
+    }));
 }
 
-fn spawn_webtransport_connect_relay(
-    downstream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    upstream: UpstreamRequestStream,
-    mut cancel: watch::Receiver<bool>,
-    error_tx: mpsc::UnboundedSender<RouteFailure>,
-    session_id: h3::webtransport::SessionId,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let result = tokio::select! {
-            result = relay_webtransport_connect(downstream, upstream) => Some(result),
-            _ = cancel.changed() => None,
-        };
-        if let Some(result) = result {
-            let message = result.err().map_or_else(
-                || "WebTransport CONNECT relay closed".to_owned(),
-                |error| format!("WebTransport CONNECT relay failed: {error}"),
-            );
-            let _ = error_tx.send(RouteFailure {
-                session_id,
-                message,
-            });
-        }
-    })
-}
-
-async fn stop_datagram_task(task: tokio::task::JoinHandle<()>) {
-    task.abort();
-    let _ = task.await;
-}
-
-async fn relay_webtransport_datagrams(
+pub(super) async fn relay_webtransport_datagrams(
     mut downstream_reader: mpsc::Receiver<RoutedDatagram>,
     mut downstream_sender: DatagramSender<SendDatagramHandler, Bytes>,
-    upstream: Arc<crate::http3::upstream::UpstreamConnection>,
+    upstream: Arc<UpstreamConnection>,
     upstream_stream_id: StreamId,
     validate_connect_udp: bool,
 ) -> Result<(), BoxError> {
@@ -1341,12 +815,12 @@ async fn relay_webtransport_datagrams(
                 if validate_connect_udp {
                     session::decode_connect_udp_datagram(&payload)?;
                 }
-                let encoded = session::encode_http_datagram(upstream_stream_id, &payload)?;
-                upstream.send_datagram(encoded)?;
+                upstream.send_datagram(session::encode_http_datagram(upstream_stream_id, &payload)?)?;
             }
             datagram = upstream.recv_datagram() => {
                 let datagram = datagram?;
-                let payload = session::decode_http_datagram(&datagram, upstream_stream_id)?;
+                let payload = datagram
+                    .slice_ref(session::decode_http_datagram(&datagram, upstream_stream_id)?);
                 if validate_connect_udp {
                     session::decode_connect_udp_datagram(&payload)?;
                 }
@@ -1367,11 +841,12 @@ where
     U::SendStream: h3::quic::SendStreamUnframed<Bytes>,
     U::RecvStream: h3::quic::RecvStream<Buf = Bytes>,
 {
-    let (mut downstream_send, mut downstream_recv) = downstream.split();
-    let (mut upstream_send, mut upstream_recv) = upstream.split();
-    let downstream_to_upstream = relay_quic_direction(&mut downstream_recv, &mut upstream_send);
-    let upstream_to_downstream = relay_quic_direction(&mut upstream_recv, &mut downstream_send);
-    tokio::try_join!(downstream_to_upstream, upstream_to_downstream)?;
+    let (mut ds, mut dr) = downstream.split();
+    let (mut us, mut ur) = upstream.split();
+    tokio::try_join!(
+        relay_quic_direction(&mut dr, &mut us),
+        relay_quic_direction(&mut ur, &mut ds),
+    )?;
     Ok(())
 }
 
@@ -1381,18 +856,10 @@ pub(super) fn reject_webtransport_stream(stream: IncomingWebTransportStream) {
             stream.stop_sending(Code::H3_REQUEST_REJECTED.value());
             stream.reset(Code::H3_REQUEST_REJECTED.value());
         }
-
         IncomingWebTransportStream::Uni(mut stream) => {
             stream.stop_sending(Code::H3_REQUEST_REJECTED.value());
         }
     }
-}
-
-async fn relay_webtransport_uni(
-    mut downstream: h3_webtransport::stream::RecvStream<h3_quinn::RecvStream, Bytes>,
-    mut upstream: h3_quinn::SendStream<Bytes>,
-) -> Result<(), BoxError> {
-    relay_quic_direction(&mut downstream, &mut upstream).await
 }
 
 async fn relay_quic_direction<R, S>(recv: &mut R, output: &mut S) -> Result<(), BoxError>
@@ -1401,17 +868,13 @@ where
     S: h3::quic::SendStream<Bytes> + h3::quic::SendStreamUnframed<Bytes>,
 {
     loop {
-        let data = std::future::poll_fn(|context| recv.poll_data(context)).await?;
-
-        let Some(mut data) = data else {
+        let Some(mut data) = std::future::poll_fn(|context| recv.poll_data(context)).await? else {
             std::future::poll_fn(|context| output.poll_finish(context)).await?;
             return Ok(());
         };
-
         while data.has_remaining() {
             let written =
                 std::future::poll_fn(|context| output.poll_send(context, &mut data)).await?;
-
             if written == 0 {
                 return Err(boxed("WebTransport stream made no send progress"));
             }
@@ -1423,127 +886,26 @@ async fn relay_webtransport_connect(
     downstream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     upstream: UpstreamRequestStream,
 ) -> Result<(), BoxError> {
-    let (mut downstream_send, mut downstream_recv) = downstream.split();
-    let (mut upstream_send, mut upstream_recv) = upstream.split();
-
+    let (mut ds, mut dr) = downstream.split();
+    let (mut us, mut ur) = upstream.split();
     tokio::try_join!(
         relay_request_body(
-            &mut downstream_recv,
-            &mut upstream_send,
+            &mut dr,
+            &mut us,
             Some(SessionProtocol::WebTransport),
             false,
             None,
         ),
-        relay_webtransport_response_body(&mut upstream_recv, &mut downstream_send),
+        relay_upstream_body(&mut ur, &mut ds),
     )?;
-
     Ok(())
 }
 
-fn encode_relay_capsules(
-    decoder: &mut session::CapsuleDecoder,
-    chunk: &Bytes,
-    validate_connect_udp: bool,
-) -> Result<Vec<Bytes>, BoxError> {
-    let mut encoded = Vec::new();
-
-    for capsule in decoder.push(chunk)? {
-        let payload = if validate_connect_udp && capsule.kind == session::DATAGRAM_CAPSULE_TYPE {
-            let payload = session::decode_connect_udp_datagram(&capsule.payload)?;
-            session::encode_connect_udp_datagram_payload(&payload)
-        } else {
-            capsule.payload
-        };
-
-        encoded.push(session::encode_capsule(capsule.kind, &payload));
-    }
-
-    Ok(encoded)
-}
-
-pub(super) async fn relay_webtransport_capsules(
-    decoder: &mut session::CapsuleDecoder,
-    chunk: &Bytes,
-    send_stream: &mut h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-) -> Result<(), BoxError> {
-    for encoded in encode_relay_capsules(decoder, chunk, false)? {
-        send_stream.send_data(encoded).await?;
-    }
-
-    Ok(())
-}
-
-async fn relay_webtransport_response_body(
-    recv_response: &mut h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
-    stream: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-) -> Result<(), BoxError> {
-    let mut capsules = session::CapsuleDecoder::default();
-
-    loop {
-        match recv_response.recv_data().await {
-            Ok(Some(chunk)) => {
-                let mut chunk = chunk;
-                let chunk = chunk.copy_to_bytes(chunk.remaining());
-                relay_webtransport_response_capsules(&mut capsules, &chunk, stream).await?;
-            }
-
-            Ok(None) => break,
-
-            Err(error) => {
-                stream.stop_stream(map_stream_error(&error));
-                return Err(BoxError::from(format!(
-                    "upstream WebTransport body failed: {error}"
-                )));
-            }
-        }
-    }
-
-    capsules.finish()?;
-
-    if let Some(trailers) = recv_response.recv_trailers().await? {
-        stream.send_trailers(trailers).await?;
-    }
-
-    stream.finish().await?;
-    Ok(())
-}
-
-pub(super) async fn relay_webtransport_response_capsules(
-    decoder: &mut session::CapsuleDecoder,
-    chunk: &Bytes,
-    stream: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-) -> Result<(), BoxError> {
-    for encoded in encode_relay_capsules(decoder, chunk, false)? {
-        stream.send_data(encoded).await?;
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_webtransport_request;
-
-    #[test]
-    fn is_webtransport_request_detects_the_protocol_extension() {
-        let request = http::Request::builder()
-            .uri("https://example.test/path")
-            .body(())
-            .expect("valid request");
-
-        assert!(!is_webtransport_request(&request));
-        let mut request = request;
-
-        request
-            .extensions_mut()
-            .insert(h3::ext::Protocol::WEB_TRANSPORT);
-
-        assert!(is_webtransport_request(&request));
-
-        request
-            .extensions_mut()
-            .insert(h3::ext::Protocol::CONNECT_UDP);
-
-        assert!(!is_webtransport_request(&request));
-    }
+/// The upstream half of one WebTransport session.
+pub(super) struct RouteUpstream {
+    pub(super) upstream: Arc<UpstreamConnection>,
+    pub(super) upstream_session_id: h3::webtransport::SessionId,
+    upstream_stream_id: StreamId,
+    upstream_incoming: IncomingWebTransportReceiver,
+    upstream_connect: UpstreamRequestStream,
 }

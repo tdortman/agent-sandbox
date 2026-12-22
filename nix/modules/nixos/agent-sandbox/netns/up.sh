@@ -50,37 +50,23 @@ EOF
 
 "@hostNatBin@"
 
-nft add rule ip agent_sandbox_host postrouting \
-  ip saddr "$NETNS_IP" masquerade 2>/dev/null || true
+nft add rule ip agent_sandbox_host postrouting ip saddr "$NETNS_IP" masquerade 2>/dev/null || true
+# IPv6 NAT66 masquerade
+nft add rule ip6 agent_sandbox_host postrouting ip6 saddr "$NETNS_IP6_CIDR" masquerade 2>/dev/null || true
 
 # Route selected destinations through extra host interfaces (e.g. a VPN).
 ip rule del from "$NETNS_IP" lookup @egressRouteTable@ 2>/dev/null || true
 ip -6 rule del from @netnsIp6@ lookup @egressRouteTable@ 2>/dev/null || true
-ip route flush table @egressRouteTable@ 2>/dev/null || true
-ip -6 route flush table @egressRouteTable@ 2>/dev/null || true
+for fam in "" -6; do
+  ip ${fam:+"$fam"} route flush table @egressRouteTable@ 2>/dev/null || true
+done
 @egressRoutes@
 
-nft list table ip agent_sandbox_fwd >/dev/null 2>&1 \
-  || nft add table ip agent_sandbox_fwd
-
-nft list chain ip agent_sandbox_fwd forward >/dev/null 2>&1 \
-  || nft add chain ip agent_sandbox_fwd forward \
-    '{ type filter hook forward priority -20; policy accept; }'
-
-nft add rule ip agent_sandbox_fwd forward iifname "$HOST_IF" accept 2>/dev/null || true
-nft add rule ip agent_sandbox_fwd forward oifname "$HOST_IF" accept 2>/dev/null || true
-
-# IPv6 NAT66 masquerade
-nft add rule ip6 agent_sandbox_host postrouting \
-  ip6 saddr "$NETNS_IP6_CIDR" masquerade 2>/dev/null || true
-
-# IPv6 forward table
-nft list table ip6 agent_sandbox_fwd >/dev/null 2>&1 \
-  || nft add table ip6 agent_sandbox_fwd
-
-nft list chain ip6 agent_sandbox_fwd forward >/dev/null 2>&1 \
-  || nft add chain ip6 agent_sandbox_fwd forward \
-    '{ type filter hook forward priority -20; policy accept; }'
-
-nft add rule ip6 agent_sandbox_fwd forward iifname "$HOST_IF" accept 2>/dev/null || true
-nft add rule ip6 agent_sandbox_fwd forward oifname "$HOST_IF" accept 2>/dev/null || true
+# IPv4 and IPv6 forward tables
+for fam in ip ip6; do
+  nft list table "$fam" agent_sandbox_fwd >/dev/null 2>&1 || nft add table "$fam" agent_sandbox_fwd
+  nft list chain "$fam" agent_sandbox_fwd forward >/dev/null 2>&1 \
+    || nft add chain "$fam" agent_sandbox_fwd forward '{ type filter hook forward priority -20; policy accept; }'
+  nft add rule "$fam" agent_sandbox_fwd forward iifname "$HOST_IF" accept 2>/dev/null || true
+  nft add rule "$fam" agent_sandbox_fwd forward oifname "$HOST_IF" accept 2>/dev/null || true
+done

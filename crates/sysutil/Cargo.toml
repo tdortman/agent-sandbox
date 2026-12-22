@@ -10,6 +10,7 @@ nix = {
   workspace = true,
   features = ["fs", "process", "sched", "signal", "socket", "uio"]
 }
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

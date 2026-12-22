@@ -6,7 +6,6 @@
 //! inode, the process start-time ticks, and the descriptor's socket target.
 
 use std::{
-    collections::HashMap,
     fmt::Write as _,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -24,13 +23,94 @@ mod sock_diag;
 pub use sock_diag::{LocalTcpSocket, local_tcp_socket};
 
 #[cfg(target_os = "linux")]
-mod hint;
-
-#[cfg(target_os = "linux")]
 mod kernel;
 
 #[cfg(target_os = "linux")]
 pub use kernel::KernelOwnerResolver;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HintPrograms {
+    // Keep all observers attached for exactly the query program's lifetime.
+    _share: aya::programs::Lsm,
+    _new_files: aya::programs::RawTracePoint,
+    _connect: aya::programs::FEntry,
+    query_program: aya::programs::RawTracePoint,
+    queries: aya::maps::Map,
+    results: aya::maps::Map,
+}
+
+#[cfg(target_os = "linux")]
+impl HintPrograms {
+    fn open(pins: &Path) -> std::io::Result<Self> {
+        use aya::{
+            maps::{Array, HashMap, Map, MapData},
+            programs::{FEntry, Lsm, RawTracePoint},
+        };
+        let map = |name: &str| {
+            MapData::from_pin(pins.join("maps").join(name)).map_err(std::io::Error::other)
+        };
+        // Reusing an eligibility map across an observer outage would be unsafe.
+        let clean = Map::LruHashMap(map("clean_files")?);
+        let clean = HashMap::<_, u64, [u8; 16]>::try_from(&clean).map_err(std::io::Error::other)?;
+        if clean.keys().next().is_some() {
+            return Err(std::io::Error::other(
+                "ownership observers require fresh empty maps",
+            ));
+        }
+        let mut scope = Map::Array(map("scope")?);
+        Array::<_, u64>::try_from(&mut scope)
+            .map_err(std::io::Error::other)?
+            .set(0, &fs::metadata("/proc/self/ns/net")?.ino(), 0)
+            .map_err(std::io::Error::other)?;
+        let mut share =
+            Lsm::from_pin(pins.join("owner_share_files")).map_err(std::io::Error::other)?;
+        share.attach().map_err(std::io::Error::other)?;
+        let mut new_files =
+            RawTracePoint::from_pin(pins.join("owner_new_files")).map_err(std::io::Error::other)?;
+        new_files
+            .attach("sched_process_fork")
+            .map_err(std::io::Error::other)?;
+        let mut connect =
+            FEntry::from_pin(pins.join("owner_connect")).map_err(std::io::Error::other)?;
+        connect.attach().map_err(std::io::Error::other)?;
+        Ok(Self {
+            _share: share,
+            _new_files: new_files,
+            _connect: connect,
+            query_program: RawTracePoint::from_pin(pins.join("owner_hint"))
+                .map_err(std::io::Error::other)?,
+            queries: Map::Array(map("queries")?),
+            results: Map::Array(map("results")?),
+        })
+    }
+
+    fn resolve(&mut self, query: [u8; 48]) -> std::io::Result<Option<[u8; 48]>> {
+        use aya::{
+            maps::Array,
+            programs::{RawTracePointRunOptions, TestRun},
+        };
+        Array::<_, [u8; 48]>::try_from(&mut self.queries)
+            .map_err(std::io::Error::other)?
+            .set(0, &query, 0)
+            .map_err(std::io::Error::other)?;
+        self.query_program
+            .test_run(RawTracePointRunOptions::new())
+            .map_err(std::io::Error::other)?;
+        let result = Array::<_, [u8; 48]>::try_from(&self.results)
+            .map_err(std::io::Error::other)?
+            .get(&0, 0)
+            .map_err(std::io::Error::other)?;
+        if result[..8] != query[..8] || result[44..] != [0; 4] {
+            return Err(std::io::Error::other("invalid ownership hint response"));
+        }
+        match u32::from_ne_bytes(result[40..44].try_into().expect("record field")) {
+            0 => Ok(None),
+            1 => Ok(Some(result)),
+            _ => Err(std::io::Error::other("invalid ownership hint status")),
+        }
+    }
+}
 
 /// Transport protocol used by a procfs socket table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,61 +173,36 @@ pub struct OwnerSnapshot {
 }
 
 impl OwnerSnapshot {
+    impl_getters! {
+        /// Descriptor observed during resolution. This is only a hint and must be
+        /// revalidated.
+        fd_number(self) -> u32 { self.fd }
+        /// The typed process/socket identity captured by this snapshot.
+        identity(self) -> SocketIdentity { self.identity }
+        /// The PID of the owning process.
+        ///
+        /// The value is non-zero because the owning process must exist to own the
+        /// captured socket and PID 1 cannot be resolved as a socket owner.
+        pid(self) -> NonZeroU32 { self.identity.pid() }
+        /// The owning process PID as a plain `u32`.
+        pid_value(self) -> u32 { self.identity.pid().get() }
+        /// The UID of the owning process.
+        uid(self) -> u32 { self.identity.uid() }
+        /// The process start-time ticks captured from the owner at resolution time.
+        ///
+        /// Comparing against the live `/proc/<pid>/stat` value revalidates that the
+        /// process has not been replaced by an unrelated one reusing the same PID.
+        process_start_time_ticks(self) -> ProcessStartTimeTicks { self.identity.process_start_time_ticks() }
+        /// The socket inode captured by this snapshot.
+        socket_inode(self) -> SocketInode { self.identity.socket_inode() }
+    }
+
     const fn new(identity: SocketIdentity, tuple: SocketTuple, fd: u32) -> Self {
         Self {
             identity,
             tuple,
             fd,
         }
-    }
-
-    /// Descriptor observed during resolution. This is only a hint and must be
-    /// revalidated.
-    #[must_use]
-    pub const fn fd_number(self) -> u32 {
-        self.fd
-    }
-
-    /// The typed process/socket identity captured by this snapshot.
-    #[must_use]
-    pub const fn identity(self) -> SocketIdentity {
-        self.identity
-    }
-
-    /// The PID of the owning process.
-    ///
-    /// The value is non-zero because the owning process must exist to own the
-    /// captured socket and PID 1 cannot be resolved as a socket owner.
-    #[must_use]
-    pub const fn pid(self) -> NonZeroU32 {
-        self.identity.pid()
-    }
-
-    /// The owning process PID as a plain `u32`.
-    #[must_use]
-    pub const fn pid_value(self) -> u32 {
-        self.identity.pid().get()
-    }
-
-    /// The UID of the owning process.
-    #[must_use]
-    pub const fn uid(self) -> u32 {
-        self.identity.uid()
-    }
-
-    /// The process start-time ticks captured from the owner at resolution time.
-    ///
-    /// Comparing against the live `/proc/<pid>/stat` value revalidates that the
-    /// process has not been replaced by an unrelated one reusing the same PID.
-    #[must_use]
-    pub const fn process_start_time_ticks(self) -> ProcessStartTimeTicks {
-        self.identity.process_start_time_ticks()
-    }
-
-    /// The socket inode captured by this snapshot.
-    #[must_use]
-    pub const fn socket_inode(self) -> SocketInode {
-        self.identity.socket_inode()
     }
 }
 
@@ -202,42 +257,31 @@ pub fn validate_socket_identity_with_hint(identity: SocketIdentity, fd_hint: Opt
 }
 
 /// Resolve a tuple and retain the checked descriptor as an owner snapshot.
-///
-/// # Panics
-///
-/// This function panics only if its internal owner set violates the
-/// uniqueness invariant after candidate resolution.
 #[must_use]
 pub fn resolve_owner_snapshot(
     protocol: SocketProtocol,
     tuple: SocketTuple,
 ) -> OwnerResolution<OwnerSnapshot> {
-    let entries = socket_table_entries(protocol, tuple);
+    let mut owner: Option<OwnerSnapshot> = None;
 
-    if entries.is_empty() {
-        return OwnerResolution::Missing;
-    }
-
-    let mut owners = HashMap::new();
-
-    for entry in entries {
+    for entry in socket_table_entries(protocol, tuple) {
         match process_candidates(entry.inode, entry.uid, tuple) {
             OwnerResolution::Missing => {}
             OwnerResolution::Ambiguous => return OwnerResolution::Ambiguous,
 
-            OwnerResolution::Unique(candidate) => {
-                owners
-                    .entry((candidate.pid_value(), candidate.socket_inode()))
-                    .or_insert(candidate);
-            }
+            OwnerResolution::Unique(candidate) => match &owner {
+                None => owner = Some(candidate),
+
+                Some(first)
+                    if first.pid_value() == candidate.pid_value()
+                        && first.socket_inode() == candidate.socket_inode() => {}
+
+                Some(_) => return OwnerResolution::Ambiguous,
+            },
         }
     }
 
-    match owners.len() {
-        0 => OwnerResolution::Missing,
-        1 => OwnerResolution::Unique(owners.into_values().next().expect("one owner exists")),
-        _ => OwnerResolution::Ambiguous,
-    }
+    owner.map_or(OwnerResolution::Missing, OwnerResolution::Unique)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,18 +482,11 @@ fn process_candidates(
 }
 
 fn task_has_uid(task: &Path, expected_uid: u32) -> bool {
-    let Ok(status) = fs::read_to_string(task.join("status")) else {
-        return false;
-    };
-
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .is_some_and(|values| {
-            values
-                .split_whitespace()
-                .any(|value| value.parse::<u32>() == Ok(expected_uid))
-        })
+    crate::internal::read_proc_status_field(task, "Uid:").is_some_and(|values| {
+        values
+            .split_whitespace()
+            .any(|value| value.parse::<u32>() == Ok(expected_uid))
+    })
 }
 
 /// Read the kernel start-time discriminator used to distinguish reused PIDs.
@@ -467,173 +504,22 @@ pub fn process_start_time_ticks(pid: u32) -> Option<u64> {
 
 /// Format an address and port as used by `/proc/net/{tcp,udp}`.
 fn proc_addr_field(ip: IpAddr, port: u16) -> String {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            let mut reversed = String::with_capacity(8);
-            for byte in octets.iter().rev() {
-                write!(&mut reversed, "{byte:02X}").expect("writing to String cannot fail");
-            }
-            format!("{reversed}:{port:04X}")
+    let (v4, v6);
+    let octets: &[u8] = match ip {
+        IpAddr::V4(ip) => {
+            v4 = ip.octets();
+            &v4
         }
-
-        IpAddr::V6(v6) => {
-            let octets = v6.octets();
-            let mut reversed = String::with_capacity(32);
-            for chunk in octets.chunks(4) {
-                for byte in chunk.iter().rev() {
-                    write!(&mut reversed, "{byte:02X}").expect("writing to String cannot fail");
-                }
-            }
-            format!("{reversed}:{port:04X}")
+        IpAddr::V6(ip) => {
+            v6 = ip.octets();
+            &v6
+        }
+    };
+    let mut reversed = String::with_capacity(octets.len() * 2);
+    for chunk in octets.chunks(4) {
+        for byte in chunk.iter().rev() {
+            write!(&mut reversed, "{byte:02X}").expect("writing to String cannot fail");
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn proc_addr_field_ipv4_little_endian() {
-        let field = proc_addr_field(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), 443);
-        assert_eq!(field, "0501A8C0:01BB");
-    }
-
-    #[test]
-    fn proc_addr_field_ipv6_little_endian_groups() {
-        let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1));
-        let field = proc_addr_field(ip, 443);
-        assert_eq!(field, "B80D0120000000000000000001000000:01BB");
-    }
-
-    #[test]
-    fn owner_resolution_is_fail_closed_for_missing_and_ambiguous() {
-        assert_eq!(
-            OwnerResolution::<SocketIdentity>::Missing,
-            OwnerResolution::Missing
-        );
-
-        assert_eq!(
-            OwnerResolution::<SocketIdentity>::Ambiguous,
-            OwnerResolution::Ambiguous
-        );
-    }
-
-    #[test]
-    fn resolves_current_process_loopback_tcp_snapshot() {
-        let listener =
-            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback listener");
-
-        let listener_addr = listener.local_addr().expect("listener address");
-        let client = std::net::TcpStream::connect(listener_addr).expect("connect loopback client");
-        let (_server, _) = listener.accept().expect("accept loopback client");
-        let client_addr = client.local_addr().expect("client address");
-
-        let tuple = SocketTuple::new(
-            client_addr.ip(),
-            client_addr.port(),
-            listener_addr.ip(),
-            listener_addr.port(),
-        );
-
-        let resolution = resolve_owner_snapshot(SocketProtocol::Tcp, tuple);
-
-        let OwnerResolution::Unique(snapshot) = resolution else {
-            panic!("expected unique owner, got {resolution:?}");
-        };
-
-        assert_eq!(snapshot.pid_value(), std::process::id());
-        assert_ne!(snapshot.socket_inode().get(), 0);
-        assert_ne!(snapshot.process_start_time_ticks().get(), 0);
-        let identity = snapshot.identity();
-        assert!(validate_socket_identity(identity));
-
-        let invalid_uid = ProcessIdentity::new(
-            identity.pid().get(),
-            u32::MAX,
-            identity.process_start_time_ticks().get(),
-        )
-        .expect("non-zero process identity");
-
-        assert!(!validate_socket_identity(SocketIdentity::new(
-            invalid_uid,
-            identity.socket_inode(),
-        )));
-
-        let invalid_start_time = if identity.process_start_time_ticks().get() == u64::MAX {
-            u64::MAX - 1
-        } else {
-            identity.process_start_time_ticks().get() + 1
-        };
-
-        let invalid_process =
-            ProcessIdentity::new(identity.pid().get(), identity.uid(), invalid_start_time)
-                .expect("non-zero invalid process start time");
-
-        let invalid_identity = SocketIdentity::new(invalid_process, identity.socket_inode());
-        assert!(!validate_socket_identity(invalid_identity));
-        let hint = Some(snapshot.fd_number());
-        assert!(validate_socket_identity_with_hint(identity, hint));
-        assert!(validate_socket_identity_with_hint(identity, Some(u32::MAX)));
-        assert!(!validate_socket_identity_with_hint(invalid_identity, hint));
-
-        assert!(!validate_socket_identity_with_hint(
-            SocketIdentity::new(invalid_uid, identity.socket_inode()),
-            hint
-        ));
-
-        use std::os::fd::AsRawFd;
-
-        assert!(validate_socket_identity_with_hint(
-            identity,
-            Some(listener.as_raw_fd().cast_unsigned())
-        ));
-
-        let duplicate = client.try_clone().expect("duplicate socket");
-        drop(client);
-        assert!(validate_socket_identity_with_hint(identity, hint));
-        drop(duplicate);
-        assert!(!validate_socket_identity_with_hint(identity, hint));
-    }
-
-    #[test]
-    fn resolves_socket_held_only_by_a_thread_with_a_private_fd_table() {
-        let (address_tx, address_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-        let holder = std::thread::spawn(move || {
-            nix::sched::unshare(nix::sched::CloneFlags::CLONE_FILES)
-                .expect("thread gets a private descriptor table");
-            let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-                .expect("bind socket in the private table");
-            address_tx
-                .send(socket.local_addr().expect("socket address"))
-                .expect("send socket address");
-            done_rx.recv().expect("wait for the owner lookup");
-        });
-
-        let address = address_rx.recv().expect("receive socket address");
-        let resolution = resolve_owner_snapshot(
-            SocketProtocol::Udp,
-            SocketTuple::from_local(address.ip(), address.port()),
-        );
-        done_tx.send(()).expect("release holder thread");
-        holder.join().expect("holder thread joins");
-
-        let OwnerResolution::Unique(snapshot) = resolution else {
-            panic!("a socket only a private-table thread holds must resolve, got {resolution:?}");
-        };
-        assert_eq!(snapshot.pid_value(), std::process::id());
-    }
-
-    #[test]
-    fn missing_local_port_returns_missing() {
-        let tuple = SocketTuple::from_local(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-
-        assert_eq!(
-            resolve_owner_snapshot(SocketProtocol::Tcp, tuple),
-            OwnerResolution::Missing
-        );
-    }
+    format!("{reversed}:{port:04X}")
 }

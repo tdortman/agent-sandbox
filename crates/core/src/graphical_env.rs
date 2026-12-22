@@ -96,11 +96,11 @@ pub fn inherit_plasma_env(uid: u32) -> HashMap<String, String> {
             continue;
         }
 
-        let proc_env = read_proc_environ(pid);
+        let mut proc_env = read_proc_environ(pid);
 
         return ENV_INHERIT
             .iter()
-            .filter_map(|key| proc_env.get(*key).map(|v| ((*key).to_string(), v.clone())))
+            .filter_map(|key| proc_env.remove_entry(*key))
             .collect();
     }
 
@@ -159,10 +159,6 @@ pub fn x11_display_for_uid(uid: u32) -> Option<String> {
 
         if display.is_empty() {
             continue;
-        }
-
-        if display.chars().all(|c| c.is_ascii_digit()) {
-            return Some(format!(":{display}"));
         }
 
         if display.starts_with(':') || display.contains('.') {

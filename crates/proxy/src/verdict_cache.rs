@@ -17,14 +17,16 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use agent_sandbox_core::{
-    AttributionToken, HttpCheckReply, HttpRequest, VerdictSource,
+    AttributionToken, HttpRequest, VerdictSource,
     log_pace::{LogPace, STATS_LOG_INTERVAL},
 };
+
+use crate::policy::HttpCheck;
 
 /// How long a stored reply may be served.
 // shortcut: bounds a change the decision generation misses (a policy file
@@ -45,7 +47,8 @@ pub struct Generation {
 }
 
 struct Entry {
-    reply: HttpCheckReply,
+    /// The normalized request of the allow.
+    request: Arc<HttpRequest>,
     generation: Generation,
     stored: Instant,
 }
@@ -76,7 +79,7 @@ impl Default for VerdictCache {
     }
 }
 
-/// Whether a reply may be stored: an allow that does not depend on policyd
+/// Whether an allow from `source` may be stored: it must not depend on policyd
 /// state a generation change would not announce.
 ///
 /// `Scope` replies are left out: policyd also answers from its own 30 s
@@ -84,14 +87,11 @@ impl Default for VerdictCache {
 /// cache survives the revocation of the rule behind it, so a `Scope` reply
 /// does not prove a live rule. `Once` allows are consumed by the check that
 /// returns them.
-const fn storable(reply: &HttpCheckReply) -> bool {
-    reply.ok
-        && reply.verdict.allowed
-        && reply.request.is_some()
-        && matches!(
-            reply.verdict.source,
-            VerdictSource::Policy { .. } | VerdictSource::Static | VerdictSource::Infrastructure
-        )
+const fn storable(source: &VerdictSource) -> bool {
+    matches!(
+        source,
+        VerdictSource::Policy { .. } | VerdictSource::Static | VerdictSource::Infrastructure
+    )
 }
 
 impl VerdictCache {
@@ -104,13 +104,14 @@ impl VerdictCache {
         self.lock().known
     }
 
-    /// The stored reply for `request` on the flow of `token`, while it is
-    /// young and stored under the generation known now.
+    /// The normalized request `request` was allowed as on the flow of
+    /// `token`, while the entry is young and stored under the generation
+    /// known now.
     pub fn lookup(
         &self,
         token: &AttributionToken,
         request: &HttpRequest,
-    ) -> Option<HttpCheckReply> {
+    ) -> Option<Arc<HttpRequest>> {
         let mut state = self.lock();
         let reply = state.known.and_then(|known| {
             state
@@ -118,9 +119,8 @@ impl VerdictCache {
                 .get(token)?
                 .get(request)
                 .filter(|entry| entry.generation == known && entry.stored.elapsed() < MAX_AGE)
-                .map(|entry| entry.reply.clone())
+                .map(|entry| Arc::clone(&entry.request))
         });
-
         if reply.is_some() {
             state.hits += 1;
         } else {
@@ -143,13 +143,15 @@ impl VerdictCache {
         reply
     }
 
-    /// Keep `reply` when it may be stored and the generation known before
-    /// the check was sent (`before`) is still the known one.
+    /// Keep the allow `check` gave for `request` when it may be stored and the
+    /// generation known before the check was sent (`before`) is still the
+    /// known one.
     pub fn store(
         &self,
-        token: &AttributionToken,
+        token: AttributionToken,
         request: HttpRequest,
-        reply: &HttpCheckReply,
+        source: &VerdictSource,
+        check: &HttpCheck,
         before: Option<Generation>,
     ) {
         let mut state = self.lock();
@@ -158,15 +160,19 @@ impl VerdictCache {
             return;
         };
 
-        if !storable(reply) {
+        let Some(normalized) = check
+            .request
+            .as_ref()
+            .filter(|_| check.allowed && storable(source))
+        else {
             return;
-        }
+        };
 
         if state.entries >= MAX_ENTRIES {
             state.sweep();
         }
 
-        let flow_entries = state.flows.get(token).map_or(0, HashMap::len);
+        let flow_entries = state.flows.get(&token).map_or(0, HashMap::len);
 
         if state.entries >= MAX_ENTRIES || flow_entries >= MAX_PER_FLOW {
             return;
@@ -174,10 +180,10 @@ impl VerdictCache {
 
         let replaced = state
             .flows
-            .entry(token.clone())
+            .entry(token)
             .or_default()
             .insert(request, Entry {
-                reply: reply.clone(),
+                request: Arc::clone(normalized),
                 generation: known,
                 stored: Instant::now(),
             });

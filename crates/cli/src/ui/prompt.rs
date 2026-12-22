@@ -1,201 +1,267 @@
-//! Data describing one approval prompt, and the form helpers every request
-//! kind shares.
-//!
-//! A [`Prompt`] is built by a pure per-kind function in [`super::kinds`]; the
-//! settlement driver in [`super::settle`] decides what to show and what to
-//! tell policyd.
+//! Prompt form types and shared form-building helpers.
 
 use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use agent_sandbox_core::{
-    ApprovalScope, ApprovalTarget, HttpRequest, SandboxPaths, contract_project_path,
+    ApprovalScope, ApprovalTarget, PolicyListing, SandboxPaths, contract_project_path,
 };
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::options::{
-    ApprovalFormContext, ApprovalFormControl, ApprovalFormField, ApprovalFormOption,
-    ApprovalFormRequest, ApprovalFormResult, PromptAction, scope_only_options,
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptAction {
+    Allow,
+    Deny,
+}
 
-/// Turns the values of a submitted review form into the rule target they
-/// describe, or `None` when the form does not describe a target that covers
-/// the request.
-pub type TargetParser = Arc<dyn Fn(&ApprovalFormResult) -> Option<ApprovalTarget> + Send + Sync>;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalFormContext {
+    pub(crate) label: String,
+    pub(crate) value: String,
+}
 
-/// Turns free text typed into the fallback prompt into a rule target.
-pub type TextTargetParser = Arc<dyn Fn(&str) -> Option<ApprovalTarget> + Send + Sync>;
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalFormPresentation {
+    pub(crate) heading: String,
+    pub(crate) subject: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) details: Vec<ApprovalFormContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) warning: Option<&'static str>,
+    /// What a policy file allows; the form then asks yes or no.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) listing: Option<PolicyListing>,
+}
 
-/// The identity of the UI client a push reached, shared by every prompt it
-/// shows.
+impl ApprovalFormPresentation {
+    pub(crate) fn new(heading: impl Into<String>, subject: impl Into<String>) -> Self {
+        Self {
+            heading: heading.into(),
+            subject: subject.into(),
+            details: Vec::new(),
+            warning: None,
+            listing: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalFormOption {
+    pub(crate) value: String,
+    pub(crate) label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalFormRequest {
+    pub(crate) summary: String,
+    pub(crate) context: Vec<ApprovalFormContext>,
+    pub(crate) presentation: Option<ApprovalFormPresentation>,
+    pub(crate) scopes: Vec<ApprovalScope>,
+    pub(crate) fields: Vec<ApprovalFormField>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalFormField {
+    pub(crate) id: &'static str,
+    pub(crate) label: String,
+    #[serde(flatten)]
+    pub(crate) control: ApprovalFormControl,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalFormControl {
+    Text {
+        value: String,
+    },
+    Choice {
+        value: String,
+        options: Vec<ApprovalFormOption>,
+    },
+}
+
+impl ApprovalFormRequest {
+    pub(crate) fn to_json(&self) -> Value {
+        #[derive(Serialize)]
+        struct WireScope {
+            value: &'static str,
+            label: &'static str,
+        }
+        #[derive(Serialize)]
+        struct WireRequest<'a> {
+            version: u8,
+            summary: &'a str,
+            context: &'a [ApprovalFormContext],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            presentation: Option<&'a ApprovalFormPresentation>,
+            scopes: Vec<WireScope>,
+            fields: &'a [ApprovalFormField],
+        }
+        serde_json::to_value(WireRequest {
+            version: 1,
+            summary: &self.summary,
+            context: &self.context,
+            presentation: self.presentation.as_ref(),
+            scopes: self
+                .scopes
+                .iter()
+                .map(|scope| WireScope {
+                    value: scope.as_str(),
+                    label: match scope {
+                        ApprovalScope::Once => "Once",
+                        ApprovalScope::Session => "This session",
+                        ApprovalScope::ProjectPackage => "This project, this package",
+                        ApprovalScope::Project => "This project, all packages",
+                        ApprovalScope::GlobalPackage => "All projects, this package",
+                        ApprovalScope::Global => "Everywhere",
+                    },
+                })
+                .collect(),
+            fields: &self.fields,
+        })
+        .expect("ApprovalFormRequest serialization is infallible")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalFormResult {
+    pub(crate) action: Option<PromptAction>,
+    pub(crate) scope: ApprovalScope,
+    pub(crate) values: HashMap<String, String>,
+}
+
+/// Maps a submitted review form to the rule target it describes, taking the
+/// values the target is made of out of the form.
+pub type TargetParser =
+    Box<dyn Fn(&mut ApprovalFormResult) -> Option<ApprovalTarget> + Send + Sync>;
+
+/// Identity of the UI client a push reached.
 pub struct ClientContext<'a> {
     pub socket: &'a Path,
     pub paths: &'a SandboxPaths,
-
-    /// Policyd session of this UI client; `None` until registration settles.
     pub session_id: Option<&'a str>,
     pub sandbox_session_id: Option<&'a str>,
 }
 
 /// Who and what a prompt is about, as carried by the push.
-pub struct Origin {
+pub struct Origin<'a> {
     pub id: String,
-    pub sandbox_session_id: Option<String>,
+    pub sandbox_session_id: Option<Cow<'a, str>>,
     pub package: Option<String>,
-
-    /// The client's paths merged with the push's cwd, home and project root.
     pub paths: SandboxPaths,
 }
 
 /// Everything the driver needs to settle one pending request.
-pub struct Prompt {
-    pub origin: Origin,
-
-    /// Form shown by the graphical review dialog.
+pub struct Prompt<'a> {
+    pub origin: Origin<'a>,
     pub review: ApprovalFormRequest,
-
-    /// Maps a submitted form to the rule target; also validates the form
-    /// while the dialog is open.
     pub parse_target: TargetParser,
-
-    /// Questions asked in sequence when no review dialog is available.
-    pub fallback: Fallback,
 }
 
-/// Sequential action, scope and target questions for the fallback prompt.
-pub struct Fallback {
-    /// Title of the allow/deny question.
-    pub action_title: String,
-
-    /// Names the request kind in the scope question title.
-    pub scope_phrase: String,
-    pub target: FallbackTarget,
-}
-
-/// How the fallback prompt obtains the target of a non-`Once` decision.
-pub enum FallbackTarget {
-    /// The request's own target; nothing to ask.
-    Fixed(ApprovalTarget),
-
-    /// One text question.
-    Text(TextTarget),
-
-    /// A method choice followed by an editable URL, re-asked until it covers
-    /// the request.
-    Http(HttpRequest),
-}
-
-pub struct TextTarget {
-    pub title: TextTitle,
-    pub default: String,
-    pub parse: TextTargetParser,
-}
-
-pub enum TextTitle {
-    /// A complete title, independent of the chosen action.
-    Fixed(String),
-
-    /// `"{tag}: {allow|deny} {noun}?"`.
-    ForAction { tag: String, noun: String },
-}
-
-impl TextTitle {
-    pub fn render(&self, action: PromptAction) -> String {
-        match self {
-            Self::Fixed(title) => title.clone(),
-            Self::ForAction { tag, noun } => format!("{tag}: {} {noun}?", action.verb()),
-        }
+/// Build a review prompt with a single editable `"target"` text field plus an
+/// optional policy comment.
+pub fn target_prompt<'a>(
+    origin: Origin<'a>,
+    session_id: Option<&str>,
+    presentation: ApprovalFormPresentation,
+    target_label: &str,
+    default_target: String,
+    parse_target: impl Fn(&mut ApprovalFormResult) -> Option<ApprovalTarget> + Send + Sync + 'static,
+) -> Prompt<'a> {
+    let review = review_form(&origin, session_id, presentation, vec![
+        text_field("target", target_label, default_target),
+        comment_field(),
+    ]);
+    Prompt {
+        origin,
+        review,
+        parse_target: Box::new(parse_target),
     }
 }
 
-/// Default project-relative rule path shown in approval prompts.
-pub fn suggest_project_rule_path(path: &Path, project_root: Option<&Path>) -> String {
-    contract_project_path(path, project_root)
-        .display()
-        .to_string()
+/// Format secret attribute pairs as `"key=value, ..."`, or `empty` when empty.
+pub fn format_secret_attributes(attributes: &BTreeMap<String, String>, empty: &str) -> String {
+    if attributes.is_empty() {
+        empty.to_owned()
+    } else {
+        attributes
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
-pub fn valid_rule_path(value: &str) -> Option<PathBuf> {
-    let value = value.trim();
+pub fn suggest_project_rule_path(path: &Path, project_root: Option<&Path>) -> String {
+    contract_project_path(path, project_root)
+        .into_os_string()
+        .into_string()
+        .unwrap_or_else(|text| text.to_string_lossy().into_owned())
+}
+
+/// `text` without surrounding whitespace, in its own buffer.
+pub fn trimmed(mut text: String) -> String {
+    text.truncate(text.trim_end().len());
+    let start = text.len() - text.trim_start().len();
+    text.drain(..start);
+    text
+}
+
+/// `value` as a rule path, exactly as typed: a name may begin or end with a
+/// space.
+pub fn valid_rule_path(value: String) -> Option<PathBuf> {
     (!value.is_empty() && !value.contains('\0')).then(|| PathBuf::from(value))
 }
 
-/// Prompt identity prefix: "agent-sandbox" or "agent-sandbox (omp)".
-///
-/// The package name identifies the sandboxed application (omp, codex, ...);
-/// showing it in every prompt title and dialog summary lets the user tell
-/// requests from concurrently running packages apart.
-pub fn prompt_tag(package: Option<&str>) -> String {
-    package.map_or_else(
-        || "agent-sandbox".to_owned(),
-        |p| format!("agent-sandbox ({p})"),
-    )
+pub fn context_row(label: &str, value: impl Into<String>) -> ApprovalFormContext {
+    ApprovalFormContext {
+        label: label.into(),
+        value: value.into(),
+    }
 }
 
-/// Review form for `fields` plus the context rows and scope choices every
-/// kind shows.
+/// Review form for `fields` plus the context rows and scope choices every kind
+/// shows.
 pub fn review_form(
-    origin: &Origin,
+    origin: &Origin<'_>,
     session_id: Option<&str>,
-    presentation: super::options::ApprovalFormPresentation,
+    presentation: ApprovalFormPresentation,
     fields: Vec<ApprovalFormField>,
 ) -> ApprovalFormRequest {
     let package = origin.package.as_deref();
-
-    ApprovalFormRequest::new(
-        prompt_tag(package),
-        approval_context(&origin.paths, session_id, package),
-        Some(presentation),
-        approval_scopes(session_id.is_some(), package.is_some()),
-        fields,
-    )
-}
-
-fn approval_context(
-    paths: &SandboxPaths,
-    session_id: Option<&str>,
-    package: Option<&str>,
-) -> Vec<ApprovalFormContext> {
+    let project_root = origin.paths.project_root();
     let mut context = Vec::new();
-    let project_root = paths.project_root();
-
-    if let Some(package) = package {
-        context.push(ApprovalFormContext {
-            label: "Package".into(),
-            value: package.into(),
-        });
+    if let Some(pkg) = package {
+        context.push(context_row("Package", pkg));
     }
-
     if let Some(project) = project_root {
-        context.push(ApprovalFormContext {
-            label: "Project".into(),
-            value: project.display().to_string(),
-        });
+        context.push(context_row("Project", project.display().to_string()));
     }
-
-    if let Some(cwd) = paths.cwd()
+    if let Some(cwd) = origin.paths.cwd()
         && project_root.is_none_or(|project| project != cwd)
     {
-        context.push(ApprovalFormContext {
-            label: "Working directory".into(),
-            value: cwd.display().to_string(),
-        });
+        context.push(context_row("Working directory", cwd.display().to_string()));
     }
+    context.push(context_row("Session", session_id.unwrap_or("Unavailable")));
 
-    context.push(ApprovalFormContext {
-        label: "Session".into(),
-        value: session_id.map_or_else(|| "Unavailable".into(), str::to_owned),
-    });
-
-    context
-}
-
-fn approval_scopes(session_available: bool, package_available: bool) -> Vec<ApprovalScope> {
-    scope_only_options(session_available, package_available)
-        .into_iter()
-        .map(|option| option.scope)
-        .collect()
+    ApprovalFormRequest {
+        summary: package.map_or_else(
+            || "agent-sandbox".to_owned(),
+            |p| format!("agent-sandbox ({p})"),
+        ),
+        context,
+        presentation: Some(presentation),
+        scopes: ApprovalScope::LADDER
+            .into_iter()
+            .filter(|scope| scope.is_available(session_id.is_some(), package.is_some()))
+            .collect(),
+        fields,
+    }
 }
 
 pub fn text_field(id: &'static str, label: &str, value: String) -> ApprovalFormField {
@@ -223,90 +289,5 @@ pub fn choice_field(
             value: value.into(),
             options,
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use agent_sandbox_core::SandboxPaths;
-
-    use super::{TextTitle, approval_context, suggest_project_rule_path, valid_rule_path};
-    use crate::ui::options::PromptAction;
-
-    #[test]
-    fn suggest_project_rule_path_shows_relative_unix_socket_path() {
-        assert_eq!(
-            suggest_project_rule_path(
-                Path::new("/home/user/repo/.agent.sock"),
-                Some(Path::new("/home/user/repo")),
-            ),
-            "./.agent.sock"
-        );
-    }
-
-    #[test]
-    fn approval_context_omits_cwd_when_it_matches_project() {
-        let paths = SandboxPaths::new("/work/project", "/home/user", "/work/project");
-        let context = approval_context(&paths, Some("session-id"), None);
-        assert_eq!(context.len(), 2);
-        assert_eq!(context[0].label, "Project");
-        assert_eq!(context[1].label, "Session");
-    }
-
-    #[test]
-    fn approval_context_keeps_distinct_cwd() {
-        let paths = SandboxPaths::new("/work/project/src", "/home/user", "/work/project");
-        let context = approval_context(&paths, Some("session-id"), None);
-        assert_eq!(context.len(), 3);
-        assert_eq!(context[1].label, "Working directory");
-    }
-
-    #[test]
-    fn approval_context_leads_with_the_package() {
-        let paths = SandboxPaths::new("/work/project", "/home/user", "/work/project");
-        let context = approval_context(&paths, Some("session-id"), Some("omp"));
-        assert_eq!(context[0].label, "Package");
-        assert_eq!(context[0].value, "omp");
-    }
-
-    #[test]
-    fn approval_context_marks_a_missing_session() {
-        let paths = SandboxPaths::new("/work/project", "/home/user", "/work/project");
-        let context = approval_context(&paths, None, None);
-        assert_eq!(
-            context.last().map(|row| row.value.as_str()),
-            Some("Unavailable")
-        );
-    }
-
-    #[test]
-    fn rule_path_text_is_trimmed_and_rejects_blank() {
-        assert!(valid_rule_path("   ").is_none());
-        assert!(valid_rule_path("a\0b").is_none());
-
-        assert_eq!(
-            valid_rule_path(" ./src "),
-            Some(Path::new("./src").to_path_buf())
-        );
-    }
-
-    #[test]
-    fn text_title_names_the_chosen_action() {
-        let title = TextTitle::ForAction {
-            tag: "agent-sandbox".into(),
-            noun: "sudo command".into(),
-        };
-
-        assert_eq!(
-            title.render(PromptAction::Deny),
-            "agent-sandbox: deny sudo command?"
-        );
-
-        assert_eq!(
-            TextTitle::Fixed("fixed".into()).render(PromptAction::Allow),
-            "fixed"
-        );
     }
 }

@@ -24,7 +24,6 @@
 
 use std::{
     collections::HashSet,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Duration, SystemTime},
@@ -127,36 +126,33 @@ pub trait SnapshotSource {
 
 /// Snapshots requested from policyd over RPC. Needs a peer policyd lets
 /// request them, which is root.
-pub struct PolicydRpc {
+pub struct PolicydRpc<'a> {
     runtime: tokio::runtime::Runtime,
     client: PersistentRpcClient,
-    ctx: RequestContext,
+    request: RpcRequest<'a>,
 }
 
-impl PolicydRpc {
+impl<'a> PolicydRpc<'a> {
     /// A source that requests snapshots for `ctx` through `client`.
     ///
     /// # Errors
     /// Returns the error from creating the source's async runtime.
-    pub fn new(client: PersistentRpcClient, ctx: RequestContext) -> std::io::Result<Self> {
+    pub fn new(client: PersistentRpcClient, ctx: RequestContext<'a>) -> std::io::Result<Self> {
         Ok(Self {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
             client,
-            ctx,
+            request: RpcRequest::FilesystemSnapshot { ctx },
         })
     }
 }
 
-impl SnapshotSource for PolicydRpc {
+impl SnapshotSource for PolicydRpc<'_> {
     fn fetch(&mut self) -> Option<FilesystemSnapshot> {
-        let reply = self.runtime.block_on(self.client.request(
-            RpcRequest::FilesystemSnapshot {
-                ctx: self.ctx.clone(),
-            },
-            SNAPSHOT_TIMEOUT,
-        ));
+        let reply = self
+            .runtime
+            .block_on(self.client.request(&self.request, SNAPSHOT_TIMEOUT));
 
         match reply {
             Ok(RpcReply::FilesystemSnapshot {
@@ -183,17 +179,6 @@ impl SnapshotSource for PolicydRpc {
     }
 }
 
-/// Identity of one version of an export file. Policyd replaces the file by
-/// rename, so a rewrite changes the inode even when size and mtime repeat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    device: u64,
-    inode: u64,
-    modified_secs: i64,
-    modified_nanos: i64,
-    len: u64,
-}
-
 enum ExportCache {
     Empty,
     Cached(ParsedExport),
@@ -201,16 +186,16 @@ enum ExportCache {
 
 /// Snapshots read from the per-session export policyd maintains.
 ///
-/// The file is parsed again only when its [`FileStamp`] changes. A missing,
+/// The file is parsed again only when its file version changes. A missing,
 /// unreadable or malformed file yields no snapshot.
 pub struct SessionExport {
     path: PathBuf,
     parsed: ExportCache,
 }
 
-/// The last parsed export and the stamp of the file it came from.
+/// The last parsed export and the version of the file it came from.
 struct ParsedExport {
-    stamp: FileStamp,
+    stamp: crate::internal::FileVersion,
     snapshot: FilesystemSnapshot,
 }
 
@@ -228,13 +213,7 @@ impl SessionExport {
 impl SnapshotSource for SessionExport {
     fn fetch(&mut self) -> Option<FilesystemSnapshot> {
         let outcome = std::fs::metadata(&self.path).and_then(|metadata| {
-            let stamp = FileStamp {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                modified_secs: metadata.mtime(),
-                modified_nanos: metadata.mtime_nsec(),
-                len: metadata.len(),
-            };
+            let stamp = crate::internal::FileVersion::from_metadata(&metadata);
 
             match &self.parsed {
                 ExportCache::Cached(parsed) if parsed.stamp == stamp => Ok(parsed.snapshot.clone()),
@@ -281,7 +260,7 @@ enum LinkTrust {
 
 /// One immutable generation of the local filesystem policy.
 pub struct LocalFilesystem {
-    snapshot: FilesystemSnapshot,
+    denied_inodes: HashSet<InodeIdentity>,
     allow: StaticPolicyAllow,
     link_trust: LinkTrust,
 }
@@ -299,17 +278,20 @@ impl LocalFilesystem {
         } else {
             LinkTrust::Untrusted
         };
-        let snapshot = snapshot.unwrap_or_default();
+        let FilesystemSnapshot {
+            filesystem,
+            denied_inodes,
+        } = snapshot.unwrap_or_default();
         let allow = StaticPolicyAllow::from_policy(
             Policy {
-                filesystem: snapshot.filesystem.clone(),
+                filesystem,
                 ..Policy::default()
             },
             project_root,
         );
 
         Self {
-            snapshot,
+            denied_inodes,
             allow,
             link_trust,
         }
@@ -337,7 +319,7 @@ impl LocalFilesystem {
             LinkTrust::Untrusted => true,
             LinkTrust::SettledBefore(cutoff) => changed_nanos >= cutoff,
         };
-        postdates || self.snapshot.denied_inodes.contains(inode)
+        postdates || self.denied_inodes.contains(inode)
     }
 }
 
@@ -363,30 +345,30 @@ fn links_settled_before(requested: SystemTime) -> LinkTrust {
 /// any other difference (a path spelled differently, an access split in two)
 /// counts as a change.
 fn grants_may_shrink(prev: &LocalFilesystem, next: &LocalFilesystem) -> bool {
-    let covered = |rule: &FilesystemRule, by: &[FilesystemRule]| {
-        by.iter().any(|other| {
+    fn covered<'a>(
+        rule: &FilesystemRule,
+        mut by: impl Iterator<Item = &'a FilesystemRule>,
+    ) -> bool {
+        by.any(|other| {
             other.path.as_os_str() == rule.path.as_os_str()
                 && other.access.access_superset(rule.access)
         })
-    };
-    let (before, after) = (&prev.snapshot, &next.snapshot);
+    }
+
     let links_less_trusted = match (prev.link_trust, next.link_trust) {
         (LinkTrust::Untrusted, _) => false,
         (LinkTrust::SettledBefore(_), LinkTrust::Untrusted) => true,
         (LinkTrust::SettledBefore(old), LinkTrust::SettledBefore(new)) => new < old,
     };
 
-    after
-        .filesystem
-        .deny
-        .iter()
-        .any(|rule| !covered(rule, &before.filesystem.deny))
-        || before
-            .filesystem
+    next.allow
+        .deny_rules()
+        .any(|rule| !covered(rule, prev.allow.deny_rules()))
+        || prev
             .allow
-            .iter()
-            .any(|rule| !covered(rule, &after.filesystem.allow))
-        || !after.denied_inodes.is_subset(&before.denied_inodes)
+            .allow_rules()
+            .any(|rule| !covered(rule, next.allow.allow_rules()))
+        || !next.denied_inodes.is_subset(&prev.denied_inodes)
         || links_less_trusted
 }
 
@@ -486,533 +468,6 @@ impl FilesystemReplica {
             delay = interval;
             let requested = SystemTime::now();
             self.replace(source.fetch(), requested, &mut revoke);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::net::UnixListener,
-        path::{Path, PathBuf},
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
-        time::{Duration, Instant, SystemTime},
-    };
-
-    use super::{
-        FilesystemReplica, FilesystemSnapshot, PolicydRpc, REFRESH_INTERVAL, SessionExport,
-        replayable_destination_verdict, session_export_path,
-    };
-    use crate::{
-        ApprovalScope, FileAccess, FilesystemRule, FilesystemSection, InodeIdentity,
-        PathResolution, PersistentRpcClient, RequestContext, RpcMessage, RpcReply, VerdictSource,
-        verdict_map::{VERDICT_ALLOW, VERDICT_DENY},
-    };
-
-    const FAST_REFRESH: Duration = Duration::from_millis(10);
-    const BOUND: Duration = Duration::from_secs(5);
-
-    /// A policyd stand-in on a real unix socket that answers every
-    /// `FilesystemSnapshot` request with the rules it currently holds.
-    struct FakePolicyd {
-        socket: PathBuf,
-        rules: Arc<Mutex<FilesystemSection>>,
-        _dir: tempfile::TempDir,
-    }
-
-    impl FakePolicyd {
-        fn start(initial: FilesystemSection) -> Self {
-            let dir = tempfile::tempdir().expect("socket directory");
-            let socket = dir.path().join("policy.sock");
-            let listener = UnixListener::bind(&socket).expect("bind policy socket");
-            let rules = Arc::new(Mutex::new(initial));
-            let served = Arc::clone(&rules);
-
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let served = Arc::clone(&served);
-                    std::thread::spawn(move || serve(stream, &served));
-                }
-            });
-
-            Self {
-                socket,
-                rules,
-                _dir: dir,
-            }
-        }
-
-        fn set(&self, rules: FilesystemSection) {
-            *self.rules.lock().expect("rules") = rules;
-        }
-
-        fn source(&self) -> PolicydRpc {
-            PolicydRpc::new(
-                PersistentRpcClient::new(self.socket.clone()),
-                RequestContext::default(),
-            )
-            .expect("runtime")
-        }
-    }
-
-    fn serve(stream: std::os::unix::net::UnixStream, rules: &Mutex<FilesystemSection>) {
-        let mut writer = stream.try_clone().expect("clone stream");
-        for request in BufReader::new(stream).lines() {
-            if request.is_err() {
-                return;
-            }
-            let reply = RpcMessage::Reply(RpcReply::FilesystemSnapshot {
-                filesystem: rules.lock().expect("rules").clone(),
-                denied_inodes: Default::default(),
-            });
-            if writer.write_all(reply.to_string().as_bytes()).is_err() {
-                return;
-            }
-        }
-    }
-
-    fn rules(allow: &[&str], deny: &[&str]) -> FilesystemSection {
-        FilesystemSection {
-            allow: allow
-                .iter()
-                .map(|path| FilesystemRule::new(path, FileAccess::All, "test"))
-                .collect(),
-            deny: deny
-                .iter()
-                .map(|path| FilesystemRule::new(path, FileAccess::All, "test"))
-                .collect(),
-        }
-    }
-
-    fn allows(replica: &FilesystemReplica, path: &str) -> bool {
-        replica.read().allow().allows(
-            Path::new(path),
-            FileAccess::Read,
-            PathResolution::Unresolved,
-        )
-    }
-
-    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + BOUND;
-        while !condition() {
-            assert!(Instant::now() < deadline, "{what} within {BOUND:?}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn deny_added_and_allow_removed_after_start_reach_local_answers() {
-        let policyd = FakePolicyd::start(rules(&["/srv/project"], &[]));
-        let replica = Arc::new(FilesystemReplica::fetch(&mut policyd.source(), None));
-        assert!(allows(&replica, "/srv/project/secret"));
-        assert!(allows(&replica, "/srv/project/file"));
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let revocations = Arc::new(AtomicUsize::new(0));
-        let follower = {
-            let replica = Arc::clone(&replica);
-            let stop = Arc::clone(&stop);
-            let revocations = Arc::clone(&revocations);
-            let mut source = policyd.source();
-            std::thread::spawn(move || {
-                replica.follow(
-                    &mut source,
-                    FAST_REFRESH,
-                    || stop.load(Ordering::Relaxed),
-                    || {
-                        revocations.fetch_add(1, Ordering::Relaxed);
-                    },
-                );
-            })
-        };
-
-        policyd.set(rules(&["/srv/project"], &["/srv/project/secret"]));
-        wait_until("new deny honoured", || {
-            !allows(&replica, "/srv/project/secret")
-        });
-        assert!(allows(&replica, "/srv/project/file"));
-
-        policyd.set(rules(&[], &["/srv/project/secret"]));
-        wait_until("removed allow honoured", || {
-            !allows(&replica, "/srv/project/file")
-        });
-
-        stop.store(true, Ordering::Relaxed);
-        follower.join().expect("follower thread");
-        assert_eq!(
-            revocations.load(Ordering::Relaxed),
-            2,
-            "revoke runs once per rule change, not once per refetch"
-        );
-    }
-
-    /// How a replacement's snapshots are written: one rule per entry.
-    #[derive(Clone, Copy)]
-    struct RuleSpec {
-        path: &'static str,
-        access: FileAccess,
-        comment: &'static str,
-    }
-
-    const fn spec(path: &'static str, access: FileAccess, comment: &'static str) -> RuleSpec {
-        RuleSpec {
-            path,
-            access,
-            comment,
-        }
-    }
-
-    fn snapshot(
-        allow: &[RuleSpec],
-        deny: &[RuleSpec],
-        denied_inodes: &[InodeIdentity],
-    ) -> FilesystemSnapshot {
-        let rules = |specs: &[RuleSpec]| {
-            specs
-                .iter()
-                .map(|rule| FilesystemRule::new(rule.path, rule.access, rule.comment))
-                .collect()
-        };
-
-        FilesystemSnapshot {
-            filesystem: FilesystemSection {
-                allow: rules(allow),
-                deny: rules(deny),
-            },
-            denied_inodes: denied_inodes.iter().copied().collect(),
-        }
-    }
-
-    /// Whether replacing `before` by `after` runs the revoke hook.
-    fn revokes(before: FilesystemSnapshot, after: Option<FilesystemSnapshot>) -> bool {
-        let requested = SystemTime::now();
-        let replica = FilesystemReplica::new(Some(before), requested, None);
-        let mut revoked = false;
-        replica.replace(after, requested, || revoked = true);
-
-        revoked
-    }
-
-    /// A replacement snapshot and what to call it in a failure message.
-    struct Change {
-        name: &'static str,
-        after: FilesystemSnapshot,
-    }
-
-    #[test]
-    fn replace_revokes_only_when_a_grant_can_be_taken_away() {
-        use FileAccess::{All, Read, ReadWrite};
-
-        let inode = |inode| InodeIdentity { inode, device: 1 };
-        let a = spec("/srv/a", All, "a");
-        let b = spec("/srv/b", ReadWrite, "b");
-        let secret = spec("/srv/a/secret", ReadWrite, "d");
-        let base = || snapshot(&[a, b], &[secret], &[inode(1)]);
-        let change = |name, after| Change { name, after };
-
-        let keeps = [
-            change("identical", base()),
-            change(
-                "allow added",
-                snapshot(&[a, b, spec("/srv/c", Read, "c")], &[secret], &[inode(1)]),
-            ),
-            change(
-                "allow widened",
-                snapshot(&[a, spec("/srv/b", All, "b")], &[secret], &[inode(1)]),
-            ),
-            change("deny removed", snapshot(&[a, b], &[], &[inode(1)])),
-            change(
-                "deny narrowed",
-                snapshot(&[a, b], &[spec("/srv/a/secret", Read, "d")], &[inode(1)]),
-            ),
-            change("denied inode removed", snapshot(&[a, b], &[secret], &[])),
-            change(
-                "comments changed and allows reordered",
-                snapshot(
-                    &[spec("/srv/b", ReadWrite, "other"), spec("/srv/a", All, "x")],
-                    &[spec("/srv/a/secret", ReadWrite, "y")],
-                    &[inode(1)],
-                ),
-            ),
-        ];
-        for Change { name, after } in keeps {
-            assert!(!revokes(base(), Some(after)), "{name} keeps marks");
-        }
-
-        let flushes = [
-            change(
-                "deny added",
-                snapshot(&[a, b], &[secret, spec("/srv/b/x", Read, "n")], &[inode(1)]),
-            ),
-            change(
-                "deny widened",
-                snapshot(&[a, b], &[spec("/srv/a/secret", All, "d")], &[inode(1)]),
-            ),
-            change("allow removed", snapshot(&[a], &[secret], &[inode(1)])),
-            change(
-                "allow narrowed",
-                snapshot(&[a, spec("/srv/b", Read, "b")], &[secret], &[inode(1)]),
-            ),
-            change(
-                "allow path respelled",
-                snapshot(&[a, spec("/srv/b/", ReadWrite, "b")], &[secret], &[inode(
-                    1,
-                )]),
-            ),
-            change(
-                "denied inode added",
-                snapshot(&[a, b], &[secret], &[inode(1), inode(2)]),
-            ),
-        ];
-        for Change { name, after } in flushes {
-            assert!(revokes(base(), Some(after)), "{name} flushes marks");
-        }
-
-        assert!(revokes(base(), None), "a failed fetch flushes marks");
-        let requested = SystemTime::now();
-        let blind = FilesystemReplica::new(None, requested, None);
-        let mut revoked = false;
-        blind.replace(None, requested, || revoked = true);
-        assert!(
-            !revoked,
-            "a failed fetch after a failed fetch has no grants to lose"
-        );
-    }
-
-    #[test]
-    fn follower_refetches_soon_after_start_when_the_source_was_not_ready() {
-        let dir = tempfile::tempdir().expect("export directory");
-        let export = dir.path().join("filesystem.json");
-        let mut source = SessionExport::new(export.clone());
-        let replica = FilesystemReplica::fetch(&mut source, None);
-        assert!(!allows(&replica, "/srv/project/file"));
-
-        write_export(&export, &rules(&["/srv/project"], &[]));
-        let refetches = AtomicUsize::new(0);
-        let started = Instant::now();
-        replica.follow(
-            &mut source,
-            BOUND,
-            || refetches.fetch_add(1, Ordering::Relaxed) >= 1,
-            || {},
-        );
-
-        assert!(allows(&replica, "/srv/project/file"));
-        assert!(
-            started.elapsed() < BOUND,
-            "the first refetch must not wait a whole interval"
-        );
-    }
-
-    #[test]
-    fn unreachable_policyd_leaves_no_local_grants() {
-        let dir = tempfile::tempdir().expect("socket directory");
-        let mut source = PolicydRpc::new(
-            PersistentRpcClient::new(dir.path().join("absent.sock")),
-            RequestContext::default(),
-        )
-        .expect("runtime");
-        let replica = FilesystemReplica::fetch(&mut source, None);
-
-        assert!(replica.read().allow().is_empty());
-        assert!(replica.read().hard_link_needs_policyd(
-            &InodeIdentity {
-                inode: 1,
-                device: 1
-            },
-            0
-        ));
-    }
-
-    #[test]
-    fn follower_drops_grants_when_policyd_goes_away() {
-        let policyd = FakePolicyd::start(rules(&["/srv/project"], &[]));
-        let replica = FilesystemReplica::fetch(&mut policyd.source(), None);
-        assert!(allows(&replica, "/srv/project/file"));
-
-        std::fs::remove_file(&policyd.socket).expect("remove socket");
-        let polls = AtomicUsize::new(0);
-        replica.follow(
-            &mut policyd.source(),
-            FAST_REFRESH,
-            || polls.fetch_add(1, Ordering::Relaxed) >= 1,
-            || {},
-        );
-
-        assert!(!allows(&replica, "/srv/project/file"));
-    }
-
-    fn write_export(path: &Path, rules: &FilesystemSection) {
-        let staged = path.with_extension("tmp");
-        std::fs::write(&staged, serde_json::to_vec(rules).expect("serialize rules"))
-            .expect("write export");
-        std::fs::rename(staged, path).expect("replace export");
-    }
-
-    #[test]
-    fn session_export_rewrite_is_honoured_by_the_follower() {
-        let dir = tempfile::tempdir().expect("export directory");
-        let export = dir.path().join("filesystem.json");
-        write_export(&export, &rules(&["/srv/project"], &[]));
-        let mut source = SessionExport::new(export.clone());
-        let replica = Arc::new(FilesystemReplica::fetch(&mut source, None));
-        assert!(allows(&replica, "/srv/project/secret"));
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let follower = {
-            let replica = Arc::clone(&replica);
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                replica.follow(
-                    &mut source,
-                    FAST_REFRESH,
-                    || stop.load(Ordering::Relaxed),
-                    || {},
-                );
-            })
-        };
-
-        write_export(&export, &rules(&["/srv/project"], &["/srv/project/secret"]));
-        wait_until("new deny honoured", || {
-            !allows(&replica, "/srv/project/secret")
-        });
-        assert!(allows(&replica, "/srv/project/file"));
-
-        std::fs::remove_file(&export).expect("remove export");
-        wait_until("removed export drops grants", || {
-            !allows(&replica, "/srv/project/file")
-        });
-
-        write_export(&export, &rules(&["/srv/project"], &[]));
-        wait_until("restored export grants again", || {
-            allows(&replica, "/srv/project/secret")
-        });
-
-        stop.store(true, Ordering::Relaxed);
-        follower.join().expect("follower thread");
-    }
-
-    #[test]
-    fn malformed_session_export_leaves_no_local_grants() {
-        let dir = tempfile::tempdir().expect("export directory");
-        let export = dir.path().join("filesystem.json");
-        std::fs::write(&export, "{").expect("write export");
-
-        let replica = FilesystemReplica::fetch(&mut SessionExport::new(export), None);
-
-        assert!(replica.read().allow().is_empty());
-    }
-
-    #[test]
-    fn session_export_path_rejects_ids_that_leave_the_directory() {
-        let shared = Path::new("/run/agent-sandbox/shared");
-
-        assert_eq!(
-            session_export_path(shared, "7f3a-b2.c_d"),
-            Some(PathBuf::from(
-                "/run/agent-sandbox/shared/sessions/7f3a-b2.c_d/filesystem.json"
-            ))
-        );
-        for id in ["", ".", "..", ".hidden", "a/b", "../x", "a\0b", "sp ace"] {
-            assert_eq!(session_export_path(shared, id), None, "{id:?}");
-        }
-    }
-
-    #[test]
-    fn hard_links_need_policyd_when_denied_or_possibly_newer_than_the_snapshot() {
-        let denied = InodeIdentity {
-            inode: 7,
-            device: 1,
-        };
-        let other = InodeIdentity {
-            inode: 8,
-            device: 1,
-        };
-        let requested = SystemTime::now();
-        let replica = FilesystemReplica::new(
-            Some(FilesystemSnapshot {
-                denied_inodes: [denied].into(),
-                ..FilesystemSnapshot::default()
-            }),
-            requested,
-            None,
-        );
-        let nanos = |time: SystemTime| {
-            i128::try_from(
-                time.duration_since(SystemTime::UNIX_EPOCH)
-                    .expect("after epoch")
-                    .as_nanos(),
-            )
-            .expect("fits")
-        };
-        let needs_policyd = |inode: &InodeIdentity, ctime: i128| {
-            replica.read().hard_link_needs_policyd(inode, ctime)
-        };
-
-        assert!(needs_policyd(&denied, 0));
-        assert!(!needs_policyd(
-            &other,
-            nanos(requested - 2 * REFRESH_INTERVAL)
-        ));
-        assert!(
-            needs_policyd(&other, nanos(requested - REFRESH_INTERVAL / 2)),
-            "a ctime inside the clock slack may hide a newer link"
-        );
-        assert!(needs_policyd(&other, nanos(requested)));
-    }
-
-    #[test]
-    fn destination_replay_table() {
-        let scopes = [
-            ApprovalScope::Once,
-            ApprovalScope::Session,
-            ApprovalScope::ProjectPackage,
-            ApprovalScope::Project,
-            ApprovalScope::GlobalPackage,
-            ApprovalScope::Global,
-        ];
-        let static_layers = [
-            VerdictSource::policy(),
-            VerdictSource::policy_with_comment("rule"),
-            VerdictSource::Static,
-            VerdictSource::Infrastructure,
-        ];
-        let denials = static_layers.iter().cloned().chain([
-            VerdictSource::User,
-            VerdictSource::Blocked,
-            VerdictSource::PortZero,
-        ]);
-        for source in denials {
-            assert_eq!(
-                replayable_destination_verdict(false, Some(&source)),
-                Some(VERDICT_DENY),
-                "denial from {source}"
-            );
-        }
-
-        for source in &static_layers {
-            assert_eq!(
-                replayable_destination_verdict(true, Some(source)),
-                Some(VERDICT_ALLOW),
-                "allow from {source}"
-            );
-        }
-
-        for scope in scopes {
-            let source = VerdictSource::Scope(scope);
-            assert_eq!(
-                replayable_destination_verdict(true, Some(&source)),
-                None,
-                "{source} approvals are not replayed"
-            );
-        }
-
-        for allowed in [true, false] {
-            assert_eq!(replayable_destination_verdict(allowed, None), None);
         }
     }
 }

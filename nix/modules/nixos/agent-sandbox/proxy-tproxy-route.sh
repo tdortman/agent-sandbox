@@ -19,6 +19,11 @@ action="${12:-up}"
 # the stream to tell HTTP(S) apart from raw TCP. Established segments skip
 # the queue via their SYN-only match and stay entirely in the kernel.
 #
+# The packet mark steers TCP to the proxy, never output NAT. Rewriting every
+# destination to the listener would give two flows from one source port the
+# same tuple, conntrack would renumber one of them, and the proxy would claim
+# a flow under a port nobody registered.
+#
 # UDP still needs its intercept ports (one bound socket per port), but the
 # first payload byte decides: only QUIC long headers steer to the HTTP/3
 # backend. Anything else on those ports takes the ordinary route and the
@@ -31,23 +36,11 @@ read -r -a udp_port_array <<<"$udp_ports"
 
 udp_elements() {
   [[ ${#udp_port_array[@]} -gt 0 ]] || return 1
-  printf '%s' "$(
-    IFS=','
-    echo "${udp_port_array[*]}"
-  )"
+  local IFS=,
+  printf '%s' "${udp_port_array[*]}"
 }
-
-udp_set() {
-  printf '{ %s }' "$(udp_elements)"
-}
-
-reject_rule() {
-  if [[ -n "$udp_ports" ]]; then
-    echo "udp dport 853 reject"
-  else
-    echo "udp dport { 443, 853 } reject"
-  fi
-}
+udp_set() { printf '{ %s }' "$(udp_elements)"; }
+reject_rule() { [[ -n "$udp_ports" ]] && echo "udp dport 853 reject" || echo "udp dport { 443, 853 } reject"; }
 
 udp_steer_restore_rule() {
   [[ -n "$udp_ports" ]] || return 0
@@ -83,40 +76,27 @@ queue_rule() {
 
 }
 
-tproxy_rules() {
+udp_port_rules() {
   [[ -n "$udp_ports" ]] || return 0
-  local port
+  local fmt="$1" port
   for port in "${udp_port_array[@]}"; do
-    echo "udp dport $port $quic_match counter tproxy to :$port meta mark set $mark"
-  done
-}
-
-output_redirect_rules() {
-  [[ -n "$udp_ports" ]] || return 0
-  local port
-  for port in "${udp_port_array[@]}"; do
-    # Marked datagrams were accepted by NFQUEUE and already use the local
-    # route table; redirecting them would hide the original destination
-    # from the proxy. Only unmarked QUIC falls back to the local redirect.
-    echo "udp dport $port $quic_match meta mark != $mark counter redirect to :$port"
+    # shellcheck disable=SC2059
+    printf "$fmt\n" "$port" "$port"
   done
 }
 
 systemctl_ready() {
-  local unit="$1"
-  local marker="$2"
   local invocation
-  invocation="$(systemctl show --property=InvocationID --value "$unit" 2>/dev/null || true)"
-  [[ "$invocation" =~ ^[0-9a-f]{32}$ ]] || return 1
-  [[ -f "$marker" && ! -L "$marker" ]] || return 1
-  [[ "$(cat -- "$marker")" == "$invocation" ]]
+  invocation="$(systemctl show --property=InvocationID --value "$1" 2>/dev/null || true)"
+  [[ "$invocation" =~ ^[0-9a-f]{32}$ && -f "$2" && ! -L "$2" && "$(cat -- "$2")" == "$invocation" ]]
 }
 
 remove_rules() {
-  while ip rule del priority 100 fwmark "$mark" table "$route_table" 2>/dev/null; do :; done
-  while ip -6 rule del priority 100 fwmark "$mark" table "$route_table" 2>/dev/null; do :; done
-  ip route flush table "$route_table" 2>/dev/null || true
-  ip -6 route flush table "$route_table" 2>/dev/null || true
+  local fam
+  for fam in "" -6; do
+    while ip ${fam:+"$fam"} rule del priority 100 fwmark "$mark" table "$route_table" 2>/dev/null; do :; done
+    ip ${fam:+"$fam"} route flush table "$route_table" 2>/dev/null || true
+  done
   nft delete table inet "$nft_table" 2>/dev/null || true
 }
 
@@ -138,7 +118,6 @@ fail_closed() {
      ip6 daddr ::1 return
      fib daddr type local return
      tcp dport != 53 reject with tcp reset
-     tcp dport 853 reject with tcp reset
      $udp_reject
    }
    chain prerouting {
@@ -148,7 +127,6 @@ fail_closed() {
      ip daddr 127.0.0.2 return
      ip6 daddr ::2 return
      tcp dport != 53 reject with tcp reset
-     tcp dport 853 reject with tcp reset
      $udp_reject
    }
  }
@@ -164,15 +142,8 @@ fail_closed
 trap fail_closed EXIT HUP INT TERM
 
 for _attempt in $(seq 1 60); do
-  if systemctl_ready "$proxy_unit" "$proxy_ready" && systemctl_ready "$nfq_unit" "$nfq_ready"; then
-    break
-  fi
-
-  [[ "$_attempt" -lt 60 ]] || {
-    echo "agent-sandbox tproxy route: readiness markers are missing or stale" >&2
-    exit 1
-  }
-
+  systemctl_ready "$proxy_unit" "$proxy_ready" && systemctl_ready "$nfq_unit" "$nfq_ready" && break
+  [[ "$_attempt" -lt 60 ]] || { echo "agent-sandbox tproxy route: readiness markers are missing or stale" >&2; exit 1; }
   sleep 0.5
 done
 
@@ -205,11 +176,14 @@ nft -f - <<EOF
     $(reject_rule)
     # Every TCP SYN is queued exactly once. NFQUEUE registers the flow for
     # the proxy; direct flows (loopback, DNS) never reach the queue.
-    # Established segments match nothing here and stay in the kernel.
     # NOTE: an NFQUEUE verdict continues traversal at the next hook, not
     # the next rule, so nothing below the queue rule may depend on the
-    # verdict. Steering state therefore precedes the queue.
-    tcp dport != 53 tcp flags & (syn | ack) == syn counter meta mark set $mark queue num $queue_number
+    # verdict. Steering state therefore precedes the queue: the conntrack
+    # mark steers the established segments, and the verdict's packet mark
+    # reroutes the SYN itself. A packet mark set here would hide that change
+    # from the reinjection, which reroutes only a packet whose mark changed.
+    tcp dport != 53 tcp flags & (syn | ack) == syn counter ct mark set $mark queue num $queue_number
+    tcp dport != 53 ct state established,related ct mark $mark meta mark set $mark
     $(udp_steer_restore_rule)
     $(udp_steer_connmark_rule)
     $(queue_rule)
@@ -226,7 +200,7 @@ nft -f - <<EOF
      tcp dport 853 reject with tcp reset
      $(reject_rule)
      tcp dport != 53 counter tproxy to :$listen_port meta mark set $mark
-     $(tproxy_rules)
+     $(udp_port_rules "udp dport %s $quic_match counter tproxy to :%s meta mark set $mark")
    }
 
   chain output_redirect {
@@ -236,8 +210,10 @@ nft -f - <<EOF
     ip daddr 127.0.0.0/8 return
     ip6 daddr ::1 return
     fib daddr type local return
-    tcp dport != 53 counter redirect to :$listen_port
-    $(output_redirect_rules)
+    # Marked datagrams were accepted by NFQUEUE and already use the local
+    # route table; redirecting them would hide the original destination
+    # from the proxy. Only unmarked QUIC falls back to the local redirect.
+    $(udp_port_rules "udp dport %s $quic_match meta mark != $mark counter redirect to :%s")
   }
  }
 EOF

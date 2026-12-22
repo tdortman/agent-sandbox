@@ -1,48 +1,40 @@
 //! Policy store: the lifecycle of a pending approval.
 //!
 //! A request no rule decides becomes a pending approval. This module owns
-//! what happens to it from there: the verdict cache that answers repeats,
-//! joining an identical prompt or queueing a new one under both caps, the
-//! wait for a verdict and what each way out of it does, settling pendings
-//! the rules decide in the meantime, answering the waiters, and applying a
-//! decision, including putting a taken pending back when the decision could
-//! not be applied.
-//!
-//! [`PromptKind`] is what a capability kind with a regular prompt supplies
-//! (filesystem, resource, D-Bus, secret). [`ApprovalKind`] is the part that
-//! settling and deciding need, which network supplies too; network keeps its
-//! own waiters because one proxy check can leave a prompt on its own.
-//! Elevation and HTTP use the board and the wait directly.
+//! the verdict cache, joining an identical prompt or queueing a new one under
+//! both caps, waiting for a verdict, settling pendings covered by current
+//! rules, answering waiters, and applying decisions.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     convert::Infallible,
     future::Future,
-    hash::Hash,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use agent_sandbox_core::{
-    ApprovalScope, ApprovalTarget, ResolvedRequestContext, RpcReply, ScopeActionReply, Verdict,
-    VerdictSource,
+    ApprovalScope, ApprovalTarget, DbusRule, DbusTarget, FileAccess, FilesystemRuleKey,
+    InodeIdentity, NetworkRuleKey, ResolvedRequestContext, ResourceAccess, ResourceKind, RpcReply,
+    ScopeActionReply, SecretTarget, Verdict, VerdictSource, host_pattern_matches,
+    remote::{EgressRule, accepts_entry},
+    trusted_project_policy_path,
 };
 use tokio::{sync::oneshot, time};
 use uuid::Uuid;
 
 use super::{
-    dbus::DbusApproval,
-    decision_context::{ContextKey, DecisionContext},
+    Asks, DecisionContext,
     decisions::DecisionAction,
-    filesystem::FilesystemApproval,
-    network::NetworkApproval,
+    lifecycle::CgroupFreezeHold,
     prompt_queue::{PromptSlot, scope_of},
-    remote::RemoteApproval,
-    resource::ResourceApproval,
-    secrets::SecretApproval,
-    state::{PendingBoard, PolicyDecisionState, Withdrawal},
+    remote::{PromptKey, RemoteTarget, save_remote},
+    state::{PendingBoard, PendingWaiter, SettledVerdict, VerdictKey},
     types::{
-        MAX_PENDING_APPROVALS, MAX_WAITERS_PER_PENDING, Pending, PolicyStore, VerdictEntry,
-        enforce_verdict_cache_limit,
+        MAX_PENDING_APPROVALS, MAX_WAITERS_PER_PENDING, NetworkPending, Pending, PendingKind,
+        PendingRequest, PolicyStore, RuleAsk, VerdictEntry, enforce_verdict_cache_limit,
     },
 };
 use crate::{
@@ -58,29 +50,22 @@ pub(super) const TOO_MANY_PENDING: &str = "agent-sandbox: too many pending appro
 pub(super) const TOO_MANY_SANDBOX_PENDING: &str =
     "agent-sandbox: too many pending approvals for this sandbox";
 
+pub(super) const DEFAULT_VERDICT_TTL: Duration = Duration::from_secs(2);
+
 /// Why a verdict wait ended without a verdict. `C` is what the wait's cancel
 /// signal yields, so a wait with no cancel signal has no cancelled exit.
 pub(super) enum VerdictExit<C = Infallible> {
-    /// No policy UI registered within the short wait window.
     NoUi,
-
-    /// The verdict channel closed before a reply arrived.
     ChannelClosed,
-
-    /// The full approval timeout elapsed.
     Timeout,
-
-    /// The cancel signal fired.
     Cancelled(C),
 }
 
 /// Where a waiter landed on the board.
 pub(super) struct Joined {
-    pub(super) id: String,
-
-    /// The pending this request queued; `None` when it joined an existing
-    /// one.
-    pub(super) queued: Option<Pending>,
+    pub(super) pending: Arc<Pending>,
+    /// Whether this waiter queued the pending, which then needs announcing.
+    pub(super) queued: bool,
 }
 
 /// The cap a request hit instead of landing on the board.
@@ -89,169 +74,155 @@ pub(super) enum CapHit {
     Pendings,
 }
 
-/// A decision on one pending approval, as submitted.
+/// A decision on one pending approval, as submitted, beside the target it
+/// names.
 pub(super) struct Decision {
     pub(super) wire: ScopeWire,
     pub(super) scope: ApprovalScope,
-    pub(super) target: Option<ApprovalTarget>,
     pub(super) action: DecisionAction,
 }
 
 /// How a decision on a taken pending ended.
-pub(super) struct Decided {
-    pub(super) reply: RpcReply,
-
-    /// The taken pending, when the decision was not applied: it goes back on
-    /// the board.
-    pub(super) unapplied: Option<Pending>,
+pub(super) enum Decided {
+    /// The pending is done with.
+    Done(RpcReply),
+    /// The decision did not apply, so the pending goes back on the board.
+    PutBack(RpcReply),
 }
 
-impl Decided {
-    pub(super) const fn done(reply: RpcReply) -> Self {
-        Self {
-            reply,
-            unapplied: None,
+/// Slot + cgroup freeze hold acquired before queuing an interactive prompt.
+pub(super) struct PromptGuard {
+    pub(super) slot: PromptSlot,
+    pub(super) freeze: Option<CgroupFreezeHold>,
+}
+
+impl PromptGuard {
+    /// Release the cgroup freeze hold and wait for the thaw.
+    pub(super) async fn release(self) {
+        if let Some(hold) = self.freeze {
+            hold.release().await;
         }
     }
+}
 
-    pub(super) const fn put_back(pending: Pending, reply: RpcReply) -> Self {
-        Self {
-            reply,
-            unapplied: Some(pending),
+/// Outcome of a regular approval prompt (`Filesystem`, `Resource`, `Dbus`,
+/// `Secret`, `Remote`).
+pub(super) enum PromptOutcome {
+    Verdict(SettledVerdict),
+    Blocked(String),
+}
+
+struct PromptMessages {
+    prefix: &'static str,
+    name: &'static str,
+    too_many_waiters: &'static str,
+    no_ui: &'static str,
+    timed_out: &'static str,
+}
+
+const fn prompt_messages(kind: &PendingKind) -> PromptMessages {
+    const DEFAULT_NO_UI: &str =
+        "agent-sandbox: no standalone policy UI registered (agent-sandbox-ui or auto-spawn)";
+    macro_rules! std_msg {
+        ($prefix:literal, $name:literal, $no_ui:expr) => {
+            PromptMessages {
+                prefix: $prefix,
+                name: $name,
+                too_many_waiters: concat!(
+                    "agent-sandbox: too many waiters for one ",
+                    $name,
+                    " approval"
+                ),
+                no_ui: $no_ui,
+                timed_out: concat!(
+                    "agent-sandbox: ",
+                    $name,
+                    " approval timed out (no response from policy UI)"
+                ),
+            }
+        };
+    }
+    match kind {
+        PendingKind::Filesystem { .. } => std_msg!(
+            "fs",
+            "filesystem",
+            "agent-sandbox: no standalone filesystem policy UI registered (agent-sandbox-ui or \
+             auto-spawn)"
+        ),
+        PendingKind::Resource { .. } => std_msg!(
+            "res",
+            "resource",
+            "agent-sandbox: no standalone resource policy UI registered (agent-sandbox-ui or \
+             auto-spawn)"
+        ),
+        PendingKind::Dbus { .. } => std_msg!("dbus", "D-Bus", DEFAULT_NO_UI),
+        PendingKind::Secret { .. } => std_msg!("secret", "secret", DEFAULT_NO_UI),
+        PendingKind::Remote { .. } => PromptMessages {
+            prefix: "remote",
+            name: "remote access",
+            too_many_waiters: "too many SSH access requests",
+            no_ui: "no SSH approval UI",
+            timed_out: "SSH access approval timed out",
+        },
+    }
+}
+
+/// Whether `existing` is the prompt a new request for `kind` in `ctx` joins.
+/// `context` is the decision context of `ctx`.
+fn same_prompt(
+    existing: &Pending,
+    kind: &PendingKind,
+    ctx: &ResolvedRequestContext,
+    context: &DecisionContext,
+) -> bool {
+    let PendingRequest::Rule {
+        ctx: asked_in,
+        ask: RuleAsk::Capability(asked),
+    } = &existing.request
+    else {
+        return false;
+    };
+    let same_session = asked_in.sandbox_session_id == ctx.sandbox_session_id;
+    let same_package = asked_in.package == ctx.package;
+    macro_rules! eq {
+        ($lhs:expr, $rhs:expr, { $($pat:pat => $cond:expr,)+ }) => {
+            match ($lhs, $rhs) { $($pat => $cond,)+ _ => false }
+        };
+    }
+    let same_request = eq!(asked, kind, {
+        (PendingKind::Filesystem { path: p1, access: a1 }, PendingKind::Filesystem { path: p2, access: a2 }) => p1 == p2 && a1 == a2,
+        (PendingKind::Resource { kind: k1, path: p1, access: a1 }, PendingKind::Resource { kind: k2, path: p2, access: a2 }) => k1 == k2 && p1 == p2 && a1 == a2 && same_session,
+        (PendingKind::Dbus { target: t1 }, PendingKind::Dbus { target: t2 }) => t1 == t2 && same_session,
+        (PendingKind::Secret { request: r1 }, PendingKind::Secret { request: r2 }) => r1 == r2 && same_session && same_package,
+        (PendingKind::Remote { key: k1 }, PendingKind::Remote { key: k2 }) => k1.request == k2.request && k1.operation == k2.operation && same_session && same_package,
+    });
+    same_request && DecisionContext::from(&**asked_in) == *context
+}
+
+fn aliased_fs_verdict<'k>(
+    cache: &HashMap<VerdictKey<'k>, VerdictEntry>,
+    context: &DecisionContext<'k>,
+    path: &Path,
+    access: FileAccess,
+) -> Option<Verdict> {
+    let identity = InodeIdentity::of_entry(path)?;
+    cache.iter().find_map(|(key, entry)| match key {
+        VerdictKey::Filesystem {
+            context: cached_context,
+            path: cached_path,
+            access: cached_access,
+        } if entry.time.elapsed() < DEFAULT_VERDICT_TTL
+            && cached_context == context
+            && cached_access.covers(access)
+            && InodeIdentity::of_entry(cached_path) == Some(identity) =>
+        {
+            Some(Verdict {
+                allowed: entry.allowed,
+                source: entry.source.clone(),
+            })
         }
-    }
-}
-
-/// The points of a prompt's life a kind may log.
-pub(super) enum PromptStage {
-    Queued,
-    AwaitingUi,
-    AwaitingDecision,
-}
-
-/// What a capability kind supplies to settle and decide its pendings.
-pub(super) trait ApprovalKind: Sized {
-    /// The kind's record on the board.
-    type Pending: Send + Sync;
-
-    /// What a finished verdict is recorded and replied under.
-    type Key: Send;
-
-    /// A validated approval target.
-    type Target: Send;
-
-    /// The context the pending request was made in.
-    fn ctx(pending: &Self::Pending) -> &ResolvedRequestContext;
-
-    /// Whether an approval whose scope application failed answers the
-    /// waiters as blocked. Otherwise the pending stays queued.
-    const FAILED_APPROVAL_BLOCKS: bool;
-
-    fn into_pending(pending: Self::Pending) -> Pending;
-
-    fn id(pending: &Self::Pending) -> &str;
-
-    fn key(pending: &Self::Pending) -> Self::Key;
-
-    /// The verdict the current rules give the pending request, when they
-    /// decide it.
-    fn decided_verdict(
-        store: &PolicyStore,
-        pending: &Self::Pending,
-    ) -> impl Future<Output = Option<Verdict>> + Send;
-
-    /// Answer every waiter of the pending.
-    fn finish(
-        store: &PolicyStore,
-        pending_id: &str,
-        key: ContextKey<Self::Key>,
-        verdict: Verdict,
-    ) -> impl Future<Output = ()> + Send;
-
-    /// Validate the decision's approval target against the pending request.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error that rejects a target the request does not allow.
-    fn approval_target(
-        pending: &Self::Pending,
-        decision: &Decision,
-    ) -> Result<Self::Target, PolicydError>;
-
-    /// Whether a once decision finishes the pending without scope
-    /// application.
-    fn once_skips_scope(_action: DecisionAction) -> bool {
-        true
-    }
-
-    /// Audit a once decision that skips scope application.
-    fn audit_once(_pending: &Self::Pending, _target: &Self::Target, _action: DecisionAction) {}
-
-    /// The key a decision on `target` finishes the pending under.
-    fn decided_key(pending: &Self::Pending, target: &Self::Target) -> Self::Key;
-
-    /// The reply to a once decision that skipped scope application.
-    fn once_reply(pending: &Self::Pending, target: Self::Target) -> ScopeActionReply;
-
-    fn apply_scope(
-        store: &PolicyStore,
-        pending: &Self::Pending,
-        target: Self::Target,
-        decision: Decision,
-    ) -> impl Future<Output = RpcReply> + Send;
-}
-
-/// What a capability kind supplies to prompt for its requests. The key
-/// identifies a request: it is the verdict-cache key and what a reply is
-/// built from.
-pub(super) trait PromptKind: ApprovalKind<Key: Clone + Eq + Hash + Sync> {
-    type Reply: Clone + Send;
-
-    const ID_PREFIX: &'static str;
-    /// Names the kind in the reply of an approval whose sandbox cannot be
-    /// frozen.
-    const APPROVAL_NAME: &'static str;
-    const TOO_MANY_WAITERS: &'static str;
-    const NO_UI: &'static str;
-    const TIMED_OUT: &'static str;
-    const VERDICT_TTL: Duration;
-
-    fn waiters(board: &mut PendingBoard)
-    -> &mut HashMap<String, Vec<oneshot::Sender<Self::Reply>>>;
-
-    fn verdict_cache(
-        state: &mut PolicyDecisionState,
-    ) -> &mut HashMap<ContextKey<Self::Key>, VerdictEntry>;
-
-    /// Whether a queued pending is the prompt a request for `key` from `ctx`
-    /// joins.
-    fn same_prompt(pending: &Pending, key: &Self::Key, ctx: &ResolvedRequestContext) -> bool;
-
-    fn new_pending(
-        id: String,
-        created_at: f64,
-        key: &Self::Key,
-        ctx: &ResolvedRequestContext,
-    ) -> Pending;
-
-    fn reply(key: &Self::Key, verdict: Verdict) -> Self::Reply;
-
-    fn blocked(key: &Self::Key, message: &str) -> Self::Reply;
-
-    /// Whether a finished verdict is recorded in the verdict cache.
-    fn caches(_verdict: &Verdict) -> bool {
-        true
-    }
-
-    /// A cached verdict recorded under another key that also covers `key`.
-    fn aliased_verdict(
-        _cache: &HashMap<ContextKey<Self::Key>, VerdictEntry>,
-        _key: &ContextKey<Self::Key>,
-    ) -> Option<Verdict> {
-        None
-    }
-
-    fn trace(_stage: PromptStage, _id: &str, _key: &Self::Key, _ctx: &ResolvedRequestContext) {}
+        _ => None,
+    })
 }
 
 /// Verdict source of a finished decision. Denied verdicts report
@@ -266,9 +237,9 @@ fn decision_source(scope: ApprovalScope, action: DecisionAction) -> VerdictSourc
 }
 
 /// The verdict recorded for `key` within the last `ttl`.
-pub(super) fn cached_verdict<K: Eq + Hash>(
-    cache: &HashMap<K, VerdictEntry>,
-    key: &K,
+pub(super) fn cached_verdict<'k>(
+    cache: &HashMap<VerdictKey<'k>, VerdictEntry>,
+    key: &VerdictKey<'k>,
     ttl: Duration,
 ) -> Option<Verdict> {
     cache
@@ -280,9 +251,9 @@ pub(super) fn cached_verdict<K: Eq + Hash>(
         })
 }
 
-pub(super) fn record_verdict<K: Clone + Eq + Hash>(
-    cache: &mut HashMap<K, VerdictEntry>,
-    key: K,
+pub(super) fn record_verdict(
+    cache: &mut HashMap<VerdictKey<'static>, VerdictEntry>,
+    key: VerdictKey<'static>,
     verdict: Verdict,
 ) {
     cache.insert(key, VerdictEntry {
@@ -290,168 +261,353 @@ pub(super) fn record_verdict<K: Clone + Eq + Hash>(
         source: verdict.source,
         time: Instant::now(),
     });
-
     enforce_verdict_cache_limit(cache);
 }
 
+/// Send `value` to every sender, moving it into the last one.
+pub(super) fn send_each<T: Clone>(mut senders: impl Iterator<Item = oneshot::Sender<T>>, value: T) {
+    let Some(mut sender) = senders.next() else {
+        return;
+    };
+    for next in senders {
+        let _ = std::mem::replace(&mut sender, next).send(value.clone());
+    }
+    let _ = sender.send(value);
+}
+
 impl PendingBoard {
-    /// Queue the pending `make` builds from a fresh id and the creation
-    /// time, placing it in line behind `slot`'s scope's earlier prompts.
-    /// `None` at the pending cap.
+    /// Queue a pending for `request` under a fresh id. `None` at the pending
+    /// cap.
     pub(super) fn create(
         &mut self,
         slot: &PromptSlot,
         id_prefix: &str,
-        make: impl FnOnce(String, f64) -> Pending,
-    ) -> Option<Pending> {
+        request: impl FnOnce() -> PendingRequest,
+    ) -> Option<Arc<Pending>> {
         if self.pending.len() >= MAX_PENDING_APPROVALS {
             return None;
         }
-
         let id = format!("{id_prefix}:{}", Uuid::now_v7().simple());
-
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-
-        let pending = make(id.clone(), created_at);
-        self.pending.insert(id.clone(), pending.clone());
-        self.queue.enqueue(&id, slot, created_at, &self.pending);
-        self.changed.send_replace(());
+        let pending = Arc::new(Pending {
+            id,
+            created_at,
+            request: request(),
+        });
+        self.enqueue(Arc::clone(&pending), slot);
         Some(pending)
     }
 
-    /// Add `waiter` to the pending `same` selects, or to a new one built by
-    /// `make`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the cap the request hit; nothing is queued then.
-    pub(super) fn join_or_create<W>(
+    /// Place a new pending on the board and in its scope's line.
+    pub(super) fn enqueue(&mut self, pending: Arc<Pending>, slot: &PromptSlot) {
+        self.queue
+            .enqueue(&pending.id, slot, pending.created_at, &self.pending);
+        self.pending.insert(pending.id.clone(), pending);
+        self.changed.send_replace(());
+    }
+
+    /// Add `waiter` to the pending `same` selects for `asked`, or to a new one
+    /// `make` builds from it.
+    pub(super) fn join_or_create<T>(
         &mut self,
-        waiters: fn(&mut Self) -> &mut HashMap<String, Vec<W>>,
-        waiter: W,
+        waiter: PendingWaiter,
         slot: &PromptSlot,
         id_prefix: &str,
-        same: impl Fn(&Pending) -> bool,
-        make: impl FnOnce(String, f64) -> Pending,
+        asked: T,
+        same: impl Fn(&Pending, &T) -> bool,
+        make: impl FnOnce(T) -> PendingRequest,
     ) -> Result<Joined, CapHit> {
-        let existing = self
-            .pending
-            .values()
-            .find(|pending| same(pending))
-            .map(|pending| pending.id().to_owned());
+        let existing = self.pending.values().find(|p| same(p, &asked));
 
-        let joined = if let Some(id) = existing {
-            if waiters(self).get(&id).map_or(0, Vec::len) >= MAX_WAITERS_PER_PENDING {
+        let Some(pending) = existing.map(Arc::clone) else {
+            let pending = self
+                .create(slot, id_prefix, || make(asked))
+                .ok_or(CapHit::Pendings)?;
+            self.waiters.insert(pending.id.clone(), vec![waiter]);
+            return Ok(Joined {
+                pending,
+                queued: true,
+            });
+        };
+        match self.waiters.get_mut(&pending.id) {
+            Some(waiters) if waiters.len() >= MAX_WAITERS_PER_PENDING => {
                 return Err(CapHit::Waiters);
             }
-
-            Joined { id, queued: None }
-        } else {
-            let pending = self.create(slot, id_prefix, make).ok_or(CapHit::Pendings)?;
-
-            Joined {
-                id: pending.id().to_owned(),
-                queued: Some(pending),
+            Some(waiters) => waiters.push(waiter),
+            None => {
+                self.waiters.insert(pending.id.clone(), vec![waiter]);
             }
-        };
-
-        waiters(self)
-            .entry(joined.id.clone())
-            .or_default()
-            .push(waiter);
-
-        Ok(joined)
+        }
+        Ok(Joined {
+            pending,
+            queued: false,
+        })
     }
 
     /// Drop a pending together with its waiters.
-    pub(super) fn abandon<W>(
-        &mut self,
-        waiters: fn(&mut Self) -> &mut HashMap<String, W>,
-        pending_id: &str,
-    ) {
+    pub(super) fn abandon(&mut self, pending_id: &str) {
         self.take(pending_id);
-        waiters(self).remove(pending_id);
+        self.waiters.remove(pending_id);
     }
 
-    /// Remove the waiters of `pending_id` whose wait has ended (their
-    /// receiver is gone) and drop the pending with the last of them. One
-    /// waiter giving up must not deny the others that joined the same prompt.
-    pub(super) fn leave<R>(
-        &mut self,
-        waiters: fn(&mut Self) -> &mut HashMap<String, Vec<oneshot::Sender<R>>>,
-        pending_id: &str,
-    ) {
-        let waiting = waiters(self);
-
-        let Some(senders) = waiting.get_mut(pending_id) else {
+    /// Remove closed waiters of `pending_id` and drop the pending with the last
+    /// of them.
+    pub(super) fn leave_closed(&mut self, pending_id: &str) {
+        let Some(senders) = self.waiters.get_mut(pending_id) else {
             return;
         };
-
-        senders.retain(|tx| !tx.is_closed());
-
+        senders.retain(|w| !w.is_closed());
         if senders.is_empty() {
-            waiting.remove(pending_id);
+            self.waiters.remove(pending_id);
             self.take(pending_id);
         }
     }
 
-    /// Take `pending_id` off the board and withdraw its UI prompts; `None`
-    /// when it is not queued.
-    pub(super) fn take(&mut self, pending_id: &str) -> Option<Pending> {
-        self.lift(pending_id).inspect(|pending| {
-            self.withdraw(Withdrawal::of(pending));
-        })
+    /// Take `pending_id` off the board and withdraw its UI prompts.
+    pub(super) fn take(&mut self, pending_id: &str) -> Option<Arc<Pending>> {
+        self.lift(pending_id)
+            .inspect(|pending| self.withdraw(Arc::clone(pending)))
     }
 
-    /// Take `pending_id` off the board and leave its UI prompts standing:
-    /// for a pending a decision is applied to, which goes back when the
-    /// decision fails.
-    pub(super) fn lift(&mut self, pending_id: &str) -> Option<Pending> {
-        self.pending.remove(pending_id).inspect(|_| {
-            self.changed.send_replace(());
-        })
+    /// Take `pending_id` off the board and leave its UI prompts standing.
+    pub(super) fn lift(&mut self, pending_id: &str) -> Option<Arc<Pending>> {
+        self.pending
+            .remove(pending_id)
+            .inspect(|_| self.changed.send_replace(()))
     }
 
-    /// Queue the withdrawal of the UI prompts of a pending that left the
-    /// board for good.
-    pub(super) fn withdraw(&mut self, departed: Withdrawal) {
+    /// Queue the withdrawal of the UI prompts of a departed pending.
+    pub(super) fn withdraw(&mut self, departed: Arc<Pending>) {
         self.departed.push(departed);
         self.departures.notify_one();
     }
 
-    /// Queue a taken pending again.
-    fn put_back(&mut self, pending: Pending) {
-        self.pending.insert(pending.id().to_owned(), pending);
+    fn put_back(&mut self, pending: Arc<Pending>) {
+        self.pending.insert(pending.id.clone(), pending);
         self.changed.send_replace(());
     }
 }
 
-impl Withdrawal {
-    pub(super) fn of(pending: &Pending) -> Self {
-        Self {
-            id: pending.id().to_owned(),
-            route: PolicyStore::route_for_pending(pending),
+/// Trace a stage of `pending` when it asks for a file.
+fn trace_fs(stage: &str, pending: &Pending, ctx: &ResolvedRequestContext) {
+    if let PendingRequest::Rule {
+        ask: RuleAsk::Capability(PendingKind::Filesystem { path, access }),
+        ..
+    } = &pending.request
+    {
+        tracing::info!(
+            pending_id = %pending.id,
+            path = %path.display(),
+            access = ?access,
+            sandbox_session_id = ?ctx.sandbox_session_id,
+            "{stage}"
+        );
+    }
+}
+
+/// `candidate`, when a decision of `scope` may apply to it in place of the
+/// `requested` path.
+fn validate_path_target(
+    ctx: &ResolvedRequestContext,
+    requested: &Path,
+    candidate: PathBuf,
+    scope: ApprovalScope,
+    wire: &ScopeWire,
+) -> Result<PathBuf, PolicydError> {
+    if candidate == requested {
+        return Ok(candidate);
+    }
+    if scope == ApprovalScope::Once {
+        return Err(PolicydError::InvalidDecisionTarget);
+    }
+    let project_root = wire
+        .paths
+        .project_root()
+        .or_else(|| ctx.paths.project_root());
+    let rule = FilesystemRuleKey::new(candidate, FileAccess::Read);
+    if rule.matches(requested, FileAccess::Read, project_root) {
+        Ok(rule.path)
+    } else {
+        Err(PolicydError::InvalidDecisionTarget)
+    }
+}
+
+/// The path a decision applies to: the one it names, checked against the
+/// `requested` path, or that path itself.
+fn path_target<'a>(
+    ctx: &ResolvedRequestContext,
+    requested: &'a Path,
+    named: Option<PathBuf>,
+    scope: ApprovalScope,
+    wire: &ScopeWire,
+) -> Result<Cow<'a, Path>, PolicydError> {
+    named.map_or(Ok(Cow::Borrowed(requested)), |candidate| {
+        validate_path_target(ctx, requested, candidate, scope, wire).map(Cow::Owned)
+    })
+}
+
+/// The rule target a decision names, when it names one of the pending's kind.
+macro_rules! pick {
+    ($named:expr, $pat:pat $(if $guard:expr)? => $value:expr) => {
+        match $named {
+            None => None,
+            Some($pat) $(if $guard)? => Some($value),
+            Some(_) => return Err(PolicydError::InvalidDecisionTarget),
+        }
+    };
+}
+
+fn network_target(
+    net: &NetworkPending,
+    scope: ApprovalScope,
+    named: Option<ApprovalTarget>,
+) -> Result<NetworkRuleKey, PolicydError> {
+    let host = pick!(named, ApprovalTarget::NetworkHost { host } => host)
+        .map_or(Cow::Borrowed(net.host.as_str()), Cow::Owned);
+    if !host_pattern_matches(&host, &net.host) || (scope == ApprovalScope::Once && host != net.host)
+    {
+        return Err(PolicydError::InvalidDecisionTarget);
+    }
+    Ok(NetworkRuleKey::new(&*host, net.port))
+}
+
+/// A validated capability decision: the pending's facts with the rule target
+/// chosen for them.
+enum DecidedTarget<'a> {
+    /// The path is owned when the decision names it.
+    Filesystem {
+        path: Cow<'a, Path>,
+        access: FileAccess,
+    },
+    /// The path is owned when the decision names it.
+    Resource {
+        kind: ResourceKind,
+        path: Cow<'a, Path>,
+        access: ResourceAccess,
+    },
+    Dbus(Cow<'a, DbusTarget>),
+    Secret(SecretTarget),
+    Remote {
+        key: &'a PromptKey,
+        target: RemoteTarget,
+    },
+}
+
+fn capability_target<'a>(
+    ctx: &ResolvedRequestContext,
+    kind: &'a PendingKind,
+    decision: &Decision,
+    named: Option<ApprovalTarget>,
+) -> Result<DecidedTarget<'a>, PolicydError> {
+    let allow = decision.action == DecisionAction::Approve;
+    match kind {
+        PendingKind::Filesystem { path, access } => {
+            let named = pick!(named, ApprovalTarget::FilesystemPath { path } => path);
+            path_target(ctx, path, named, decision.scope, &decision.wire).map(|path| {
+                DecidedTarget::Filesystem {
+                    path,
+                    access: *access,
+                }
+            })
+        }
+        PendingKind::Resource {
+            kind: rk,
+            path,
+            access,
+        } => {
+            let named = pick!(named, ApprovalTarget::ResourcePath { resource_kind, path } if resource_kind == *rk => path);
+            path_target(ctx, path, named, decision.scope, &decision.wire).map(|path| {
+                DecidedTarget::Resource {
+                    kind: *rk,
+                    path,
+                    access: *access,
+                }
+            })
+        }
+        PendingKind::Dbus { target: req } => {
+            let target = match pick!(named, ApprovalTarget::Dbus { target } => target) {
+                None => Cow::Borrowed(req),
+                Some(target) => {
+                    let rule = DbusRule::new(target, "");
+                    if !rule.matches(req) {
+                        return Err(PolicydError::InvalidDecisionTarget);
+                    }
+                    Cow::Owned(rule.target)
+                }
+            };
+            Ok(DecidedTarget::Dbus(target))
+        }
+        PendingKind::Secret { request } => {
+            let target = pick!(named, ApprovalTarget::Secret { target } => target)
+                .unwrap_or_else(|| SecretTarget::exact_for_request(request));
+            let ok = if allow {
+                target.validate_for_allow()
+            } else {
+                target.validate()
+            }
+            .is_ok();
+            if target.partition == request.partition
+                && ok
+                && target.matches(request, ctx.package.is_some())
+            {
+                Ok(DecidedTarget::Secret(target))
+            } else {
+                Err(PolicydError::InvalidDecisionTarget)
+            }
+        }
+        PendingKind::Remote { key } => {
+            let first = || key.entries.first().cloned();
+            let (entry, pattern, egress) = match named {
+                None => (first(), None, None),
+                Some(ApprovalTarget::RemoteNetwork { entry, rule }) => {
+                    (Some(entry), None, Some(rule))
+                }
+                Some(ApprovalTarget::Http { target }) => {
+                    (first(), None, Some(EgressRule::Http(Box::new(target))))
+                }
+                Some(ApprovalTarget::NetworkHost { host }) => {
+                    (first(), None, Some(EgressRule::Host(host)))
+                }
+                Some(ApprovalTarget::Remote { entry, path }) => (entry, path, None),
+                Some(_) => return Err(PolicydError::InvalidDecisionTarget),
+            };
+            if !accepts_entry(&key.entries, entry.as_deref())
+                || pattern
+                    .as_deref()
+                    .is_some_and(|r| !key.request.access.accepts_rule_path(r))
+                || egress
+                    .as_ref()
+                    .is_some_and(|r| !r.covers_for_action(&key.request.access, allow))
+            {
+                return Err(PolicydError::InvalidDecisionTarget);
+            }
+            Ok(DecidedTarget::Remote {
+                key,
+                target: RemoteTarget {
+                    entry,
+                    pattern,
+                    egress,
+                },
+            })
         }
     }
 }
 
+/// The access suffix of an approval's audit detail.
+fn access_tail(action: DecisionAction, access: impl std::fmt::Debug) -> String {
+    if action == DecisionAction::Approve {
+        format!(" access={access:?}")
+    } else {
+        String::new()
+    }
+}
+
 impl PolicyStore {
-    /// Wait for the verdict of the queued request `pending_id`. A CLI
-    /// approval can arrive before any policy UI does, so the verdict channel
-    /// is raced against UI registration: a short wait for a UI to register,
-    /// then the full `approval_timeout` for the verdict.
-    ///
-    /// The UI shows one prompt at a time per user, so a pending that is not
-    /// the oldest unresolved one of its owner is not on screen yet. Its
-    /// `approval_timeout` starts once every older pending is resolved, and the
-    /// verdict can still arrive while it waits its turn.
-    ///
-    /// `on_ui_poll` hears each fresh answer to whether a UI is registered.
+    /// Wait for the verdict of the queued request `pending_id`.
     ///
     /// # Errors
-    ///
     /// Returns why the wait ended without a verdict.
     pub(super) async fn wait_for_verdict_or<R: Send, C: Send>(
         &self,
@@ -464,25 +620,18 @@ impl PolicyStore {
         let ui_deadline = Instant::now() + self.args.approval_timeout.min(Duration::from_mins(1));
         tokio::pin!(rx);
         tokio::pin!(cancel);
-
-        // Subscribed before the first look, so a registration between a look
-        // and the wait for the next one still ends that wait.
         let mut ui_registered = self.ui_registered.subscribe();
 
         loop {
             let registered = self.has_ui_for_context(ctx).await;
             on_ui_poll(registered);
-
             if registered {
                 break;
             }
-
             let now = Instant::now();
-
             if now >= ui_deadline {
                 return Err(VerdictExit::NoUi);
             }
-
             tokio::select! {
                 biased;
                 _ = ui_registered.changed() => {}
@@ -494,11 +643,8 @@ impl PolicyStore {
 
         let queued_wait = async {
             let reached_head = async {
-                // Subscribed before the first look, so a change between a
-                // look and the wait for the next one still ends that wait.
                 let mut board_changed = self.inner.lock().await.pending.changed.subscribe();
                 let mut sessions_changed = self.sandbox_sessions.changed.subscribe();
-
                 while !self.is_queue_head(pending_id).await {
                     tokio::select! {
                         _ = board_changed.changed() => {}
@@ -506,12 +652,10 @@ impl PolicyStore {
                     }
                 }
             };
-
             tokio::select! {
                 verdict = &mut rx => return Ok(verdict),
                 () = reached_head => {}
             }
-
             time::timeout(self.args.approval_timeout, &mut rx).await
         };
 
@@ -524,59 +668,7 @@ impl PolicyStore {
         }
     }
 
-    /// A slot for one approval request of `ctx`'s sandbox scope; `None` when
-    /// the scope already has the most requests in flight it may have.
-    pub(super) async fn prompt_slot(&self, ctx: &ResolvedRequestContext) -> Option<PromptSlot> {
-        self.inner
-            .lock()
-            .await
-            .pending
-            .queue
-            .acquire(scope_of(ctx), self.args.approval_timeout)
-    }
-
-    /// Whether no pending of the same owner stands before this one in line.
-    /// Pendings without a registered sandbox session share the owner `None`.
-    /// Line position is the creation time, pushed back for a scope that
-    /// queued several prompts (see `PromptQueue::enqueue`), so one sandbox's
-    /// backlog never keeps another sandbox's prompt from the head.
-    async fn is_queue_head(&self, pending_id: &str) -> bool {
-        let sessions = self.sandbox_sessions.snapshot();
-
-        let owner = |pending: &Pending| {
-            pending
-                .sandbox_session_id()
-                .and_then(|id| sessions.get(id))
-                .map(|registration| registration.owner_uid)
-        };
-
-        let inner = self.inner.lock().await;
-        let board = &inner.pending;
-
-        let Some(this) = board.pending.get(pending_id) else {
-            return true;
-        };
-
-        let this_owner = owner(this);
-        let position = |pending: &Pending| board.queue.start_of(pending.id(), pending.created_at());
-
-        let head = !board.pending.values().any(|other| {
-            position(other)
-                .total_cmp(&position(this))
-                .then_with(|| other.id().cmp(this.id()))
-                .is_lt()
-                && owner(other) == this_owner
-        });
-
-        drop(inner);
-        head
-    }
-
     /// [`Self::wait_for_verdict_or`] for a wait nothing cancels.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the wait ended without a verdict.
     pub(super) async fn wait_for_verdict<R: Send>(
         &self,
         ctx: &ResolvedRequestContext,
@@ -587,252 +679,312 @@ impl PolicyStore {
             .await
     }
 
-    /// Drop a pending whose wait ended without a verdict, with its waiters.
-    pub(super) async fn abandon_pending<W>(
-        &self,
-        waiters: fn(&mut PendingBoard) -> &mut HashMap<String, W>,
-        pending_id: &str,
-    ) {
-        self.inner.lock().await.pending.abandon(waiters, pending_id);
+    pub(super) async fn prompt_slot(&self, ctx: &ResolvedRequestContext) -> Option<PromptSlot> {
+        self.inner
+            .lock()
+            .await
+            .pending
+            .queue
+            .acquire(scope_of(ctx), self.args.approval_timeout)
     }
 
-    /// Push a newly queued pending to the policy UI of its request context,
-    /// spawning a UI when none is registered.
-    pub(super) async fn announce(&self, pending: &Pending, ctx: &ResolvedRequestContext) {
-        self.notify_general_ui(ctx, &Self::ui_push(pending)).await;
+    async fn is_queue_head(&self, pending_id: &str) -> bool {
+        let sessions = self.sandbox_sessions.snapshot();
+        let owner = |p: &Pending| {
+            p.sandbox_session_id()
+                .and_then(|id| sessions.get(id))
+                .map(|reg| reg.owner_uid)
+        };
+        let inner = self.inner.lock().await;
+        let board = &inner.pending;
+        let Some(this) = board.pending.get(pending_id) else {
+            return true;
+        };
+        let this_owner = owner(this);
+        let pos = |p: &Pending| board.queue.start_of(p.id(), p.created_at());
+        let is_head = !board.pending.values().any(|other| {
+            pos(other)
+                .total_cmp(&pos(this))
+                .then_with(|| other.id().cmp(this.id()))
+                .is_lt()
+                && owner(other) == this_owner
+        });
+        drop(inner);
+        is_head
+    }
 
+    /// Drop a pending whose wait ended without a verdict, with its waiters.
+    pub(super) async fn abandon_pending(&self, pending_id: &str) {
+        self.inner.lock().await.pending.abandon(pending_id);
+    }
+
+    /// Push a newly queued pending to the policy UI and spawn one if needed.
+    pub(super) async fn announce(&self, pending: &Pending, ctx: &ResolvedRequestContext) {
+        self.notify_general_ui(ctx, Self::ui_push(pending)).await;
         self.maybe_spawn_ui(
             || self.has_ui_for_context(ctx),
             ctx.ids.uid(),
-            pending.home(),
-            pending.cwd(),
-            pending.project_root(),
-            pending.sandbox_session_id(),
+            ctx.paths.home(),
+            ctx.paths.cwd(),
+            ctx.paths.project_root(),
+            ctx.sandbox_session_id.as_deref(),
         )
         .await;
     }
 
-    /// The reply a recent verdict for `key` already gives.
-    pub(super) async fn cached_reply<K: PromptKind>(
+    /// Acquire both the per-sandbox prompt slot and the cgroup freeze hold.
+    pub(super) async fn acquire_prompt_guard(
         &self,
-        key: &K::Key,
         ctx: &ResolvedRequestContext,
-    ) -> Option<K::Reply> {
-        let cache_key = ContextKey::new(ctx, key.clone());
-        let mut inner = self.inner.lock().await;
-        let cache = K::verdict_cache(&mut inner);
-
-        let verdict = cached_verdict(cache, &cache_key, K::VERDICT_TTL)
-            .or_else(|| K::aliased_verdict(cache, &cache_key))?;
-
-        drop(inner);
-        Some(K::reply(key, verdict))
-    }
-
-    /// Prompt for the request `key` identifies and wait for its verdict. The
-    /// request joins the prompt already queued for it, or queues and
-    /// announces a new one. A wait that ends with no UI or no decision
-    /// removes the pending and answers blocked.
-    pub(super) async fn prompt<K: PromptKind>(
-        &self,
-        key: K::Key,
-        ctx: &ResolvedRequestContext,
-    ) -> K::Reply {
-        // One request's share of what its sandbox may have in flight: past
-        // it the request is blocked before it freezes or queues anything.
+        approval_name: &str,
+    ) -> Result<PromptGuard, String> {
         let Some(slot) = self.prompt_slot(ctx).await else {
-            return K::blocked(&key, TOO_MANY_SANDBOX_PENDING);
+            return Err(TOO_MANY_SANDBOX_PENDING.to_owned());
         };
-
-        // Freeze the requester's sandbox while the approval pends so the
-        // agent cannot keep working before the user decides. A failed freeze
-        // fails closed without creating an approval. Every request holds the
-        // scope itself, also one that joins a prompt another request queued.
-        let freeze_hold = match self
+        let freeze = self
             .cgroup_freeze
             .acquire(ctx.ids.pid(), ctx.ids.uid())
             .await
-        {
-            Ok(hold) => hold,
-            Err(error) => {
-                return K::blocked(
-                    &key,
-                    &format!(
-                        "agent-sandbox: cannot freeze sandbox for {} approval: {error}",
-                        K::APPROVAL_NAME
-                    ),
-                );
+            .map_err(|error| {
+                format!(
+                    "agent-sandbox: cannot freeze sandbox for {approval_name} approval: {error}"
+                )
+            })?;
+        Ok(PromptGuard { slot, freeze })
+    }
+
+    /// Look up a cached verdict for a regular capability prompt.
+    pub(super) async fn cached_verdict_for(&self, key: &VerdictKey<'_>) -> Option<Verdict> {
+        let inner = self.inner.lock().await;
+        cached_verdict(&inner.verdict_cache, key, DEFAULT_VERDICT_TTL).or_else(|| match key {
+            VerdictKey::Filesystem {
+                context,
+                path,
+                access,
+            } => aliased_fs_verdict(&inner.verdict_cache, context, path, *access),
+            _ => None,
+        })
+    }
+
+    /// Prompt for a regular capability request (`Filesystem`, `Resource`,
+    /// `Dbus`, `Secret`, `Remote`) and wait for its verdict.
+    pub(super) async fn prompt_verdict(
+        &self,
+        kind: PendingKind,
+        ctx: ResolvedRequestContext,
+    ) -> PromptOutcome {
+        let msg = prompt_messages(&kind);
+        if ctx.paths.project_root().is_some() {
+            self.ask_project_files(&ctx, Asks::Any).await;
+            if let Some(verdict) = self.capability_verdict(&kind, &ctx).await {
+                return PromptOutcome::Verdict(SettledVerdict {
+                    verdict,
+                    target_path: None,
+                });
             }
+        }
+        let guard = match self.acquire_prompt_guard(&ctx, msg.name).await {
+            Ok(guard) => guard,
+            Err(message) => return PromptOutcome::Blocked(message),
         };
-
         let (tx, rx) = oneshot::channel();
-
-        let context = DecisionContext::from(ctx);
-
+        let ctx = Arc::new(ctx);
+        let context = DecisionContext::from(&*ctx);
         let joined = self.inner.lock().await.pending.join_or_create(
-            K::waiters,
-            tx,
-            &slot,
-            K::ID_PREFIX,
-            |pending| {
-                K::same_prompt(pending, &key, ctx)
-                    && pending
-                        .resolved_context()
-                        .is_some_and(|other| DecisionContext::from(other) == context)
+            PendingWaiter::Verdict(tx),
+            &guard.slot,
+            msg.prefix,
+            kind,
+            |existing, kind| same_prompt(existing, kind, &ctx, &context),
+            |kind| PendingRequest::Rule {
+                ctx: Arc::clone(&ctx),
+                ask: RuleAsk::Capability(kind),
             },
-            |id, created_at| K::new_pending(id, created_at, &key, ctx),
         );
-
-        let joined = match joined {
+        let Joined { pending, queued } = match joined {
             Ok(joined) => joined,
-            Err(CapHit::Waiters) => return K::blocked(&key, K::TOO_MANY_WAITERS),
-            Err(CapHit::Pendings) => return K::blocked(&key, TOO_MANY_PENDING),
+            Err(CapHit::Waiters) => return PromptOutcome::Blocked(msg.too_many_waiters.to_owned()),
+            Err(CapHit::Pendings) => return PromptOutcome::Blocked(TOO_MANY_PENDING.to_owned()),
         };
 
-        if let Some(pending) = &joined.queued {
-            K::trace(PromptStage::Queued, &joined.id, &key, ctx);
-            self.announce(pending, ctx).await;
+        if queued {
+            trace_fs(
+                "filesystem approval pending; run agent-sandbox-approve pending or respond in the \
+                 policy UI",
+                &pending,
+                &ctx,
+            );
+            self.announce(&pending, &ctx).await;
         }
 
         let mut awaiting_ui_traced = false;
-
         let waited = self
             .wait_for_verdict_or(
-                ctx,
-                &joined.id,
+                &ctx,
+                &pending.id,
                 rx,
                 std::future::pending::<Infallible>(),
                 |registered| {
                     if registered {
-                        K::trace(PromptStage::AwaitingDecision, &joined.id, &key, ctx);
+                        trace_fs(
+                            "filesystem approval waiting for user decision",
+                            &pending,
+                            &ctx,
+                        );
                     } else if !awaiting_ui_traced {
                         awaiting_ui_traced = true;
-                        K::trace(PromptStage::AwaitingUi, &joined.id, &key, ctx);
+                        trace_fs(
+                            "filesystem approval waiting for policy UI to register",
+                            &pending,
+                            &ctx,
+                        );
                     }
                 },
             )
             .await;
 
-        let reply = match waited {
-            Ok(reply) => reply,
-            Err(VerdictExit::ChannelClosed) => {
-                K::reply(&key, Verdict::denied(VerdictSource::Blocked))
-            }
-            Err(VerdictExit::NoUi) => {
-                self.inner
-                    .lock()
-                    .await
-                    .pending
-                    .leave(K::waiters, &joined.id);
-                K::blocked(&key, K::NO_UI)
-            }
-            Err(VerdictExit::Timeout) => {
-                self.inner
-                    .lock()
-                    .await
-                    .pending
-                    .leave(K::waiters, &joined.id);
-                K::blocked(&key, K::TIMED_OUT)
+        let outcome = match waited {
+            Ok(settled) => PromptOutcome::Verdict(settled),
+            Err(VerdictExit::ChannelClosed) => PromptOutcome::Verdict(SettledVerdict {
+                verdict: Verdict::denied(VerdictSource::Blocked),
+                target_path: None,
+            }),
+            Err(exit @ (VerdictExit::NoUi | VerdictExit::Timeout)) => {
+                self.inner.lock().await.pending.leave_closed(&pending.id);
+                let text = if matches!(exit, VerdictExit::NoUi) {
+                    msg.no_ui
+                } else {
+                    msg.timed_out
+                };
+                PromptOutcome::Blocked(text.to_owned())
             }
         };
 
-        // The sandbox thaws before the reply leaves.
-        if let Some(hold) = freeze_hold {
-            hold.release().await;
-        }
-
-        reply
+        guard.release().await;
+        outcome
     }
 
-    /// Answer every waiter of a pending with `verdict` and record it in the
-    /// kind's verdict cache.
-    pub(super) async fn finish_prompt<K: PromptKind>(
+    /// Answer every waiter of a regular pending with `verdict` and cache it
+    /// when the kind allows caching.
+    pub(super) async fn finish_verdict_pending(
         &self,
         pending_id: &str,
-        key: ContextKey<K::Key>,
+        kind: &PendingKind,
+        ctx: &ResolvedRequestContext,
+        target_path: Option<PathBuf>,
         verdict: Verdict,
     ) {
-        let mut inner = self.inner.lock().await;
-
-        let waiters = K::waiters(&mut inner.pending)
-            .remove(pending_id)
-            .unwrap_or_default();
-        let reply = (!waiters.is_empty()).then(|| K::reply(&key.key, verdict.clone()));
-
-        if K::caches(&verdict) {
-            record_verdict(K::verdict_cache(&mut inner), key, verdict);
+        let cache_key = match kind {
+            PendingKind::Filesystem { path, access } => (!verdict.allowed).then(|| {
+                VerdictKey::filesystem(ctx, target_path.as_deref().unwrap_or(path), *access)
+            }),
+            PendingKind::Resource { kind, path, access } => Some(VerdictKey::resource(
+                ctx,
+                *kind,
+                target_path.as_deref().unwrap_or(path),
+                *access,
+            )),
+            PendingKind::Dbus { target } => Some(VerdictKey::dbus(ctx, target)),
+            PendingKind::Secret { request } => Some(VerdictKey::secret(ctx, request)),
+            PendingKind::Remote { .. } => None,
         }
-
+        .map(VerdictKey::into_owned);
+        let mut inner = self.inner.lock().await;
+        let waiters = inner.pending.waiters.remove(pending_id).unwrap_or_default();
+        if let Some(key) = cache_key {
+            record_verdict(&mut inner.verdict_cache, key, verdict.clone());
+        }
         drop(inner);
 
-        if let Some(reply) = reply {
-            for tx in waiters {
-                let _ = tx.send(reply.clone());
-            }
-        }
+        let senders = waiters.into_iter().filter_map(|waiter| match waiter {
+            PendingWaiter::Verdict(tx) => Some(tx),
+            _ => None,
+        });
+        send_each(senders, SettledVerdict {
+            verdict,
+            target_path,
+        });
     }
 
-    /// Finish every pending filesystem, resource, network, D-Bus, and secret
-    /// approval that the current declarative and session rules decide.
-    ///
-    /// A scoped decision on one prompt often covers others queued behind it:
-    /// a directory rule covers sibling files, a host rule covers the same host
-    /// from another context. Each pending is re-evaluated exactly as a fresh
-    /// request would be, so denies still win over allows.
-    ///
-    /// HTTP scope application settles matching HTTP pendings itself.
-    /// Elevation pendings stay queued: approving one runs the command.
+    /// Finish every pending approval that the current declarative and session
+    /// rules decide. HTTP and elevation pendings stay queued.
     pub(crate) async fn settle_covered_pendings(&self) {
-        let pending: Vec<Pending> = self
+        let candidates: Vec<Arc<Pending>> = self
             .inner
             .lock()
             .await
             .pending
             .pending
             .values()
-            .filter(|pending| !matches!(pending, Pending::Elevation(_) | Pending::Http(_)))
-            .cloned()
+            .filter(|p| match &p.request {
+                // A port-less network request has no rule that settles it.
+                PendingRequest::Rule {
+                    ask: RuleAsk::Network(net),
+                    ..
+                } => net.port != 0,
+                PendingRequest::Rule { .. } => true,
+                PendingRequest::Http(_)
+                | PendingRequest::Elevation { .. }
+                | PendingRequest::ProjectFile { .. } => false,
+            })
+            .map(Arc::clone)
             .collect();
 
-        for pending in pending {
-            match pending {
-                Pending::Filesystem(fs) => self.settle::<FilesystemApproval>(fs).await,
-                Pending::Resource(res) => self.settle::<ResourceApproval>(res).await,
-                Pending::Network(net) => self.settle::<NetworkApproval>(net).await,
-                Pending::Dbus(dbus) => self.settle::<DbusApproval>(dbus).await,
-                Pending::Secret(secret) => self.settle::<SecretApproval>(secret).await,
-                Pending::Remote(request) => self.settle::<RemoteApproval>(request).await,
-                Pending::Elevation(_) | Pending::Http(_) => {}
+        for pending in candidates {
+            let PendingRequest::Rule { ctx, ask } = &pending.request else {
+                continue;
+            };
+            let verdict = match ask {
+                RuleAsk::Network(net) => self
+                    .allow_verdict(&net.host, net.port, ctx)
+                    .await
+                    .filter(|v| !v.is_once()),
+                RuleAsk::Capability(kind) => self.capability_verdict(kind, ctx).await,
+            };
+            let Some(verdict) = verdict else { continue };
+            if self.inner.lock().await.pending.take(&pending.id).is_none() {
+                continue;
+            }
+            tracing::info!(pending_id = %pending.id, "pending settled by current policy");
+            match ask {
+                RuleAsk::Network(net) => {
+                    let key = VerdictKey::network(ctx, &net.host, net.port);
+                    self.finish_network(&pending.id, verdict.allowed, verdict.source, key)
+                        .await;
+                }
+                RuleAsk::Capability(kind) => {
+                    self.finish_verdict_pending(&pending.id, kind, ctx, None, verdict)
+                        .await;
+                }
             }
         }
     }
 
-    async fn settle<K: ApprovalKind>(&self, pending: K::Pending) {
-        let Some(verdict) = K::decided_verdict(self, &pending).await else {
-            return;
-        };
-
-        let id = K::id(&pending);
-
-        // A concurrent decision may have taken the pending first.
-        let taken = self.inner.lock().await.pending.take(id).is_some();
-
-        if !taken {
-            return;
+    /// What current rules decide for a capability request.
+    async fn capability_verdict(
+        &self,
+        kind: &PendingKind,
+        ctx: &ResolvedRequestContext,
+    ) -> Option<Verdict> {
+        match kind {
+            PendingKind::Filesystem { path, access } => {
+                self.filesystem_allow_source(path, *access, ctx).await
+            }
+            PendingKind::Resource { kind, path, access } => {
+                self.resource_allow_source(*kind, path, *access, ctx).await
+            }
+            PendingKind::Dbus { target } => self.dbus_decided_verdict(target, ctx).await,
+            PendingKind::Secret { request } => self.secret_decided_verdict(request, ctx).await,
+            PendingKind::Remote { key } => self.remote_verdict(ctx, key).await,
         }
-
-        tracing::info!(pending_id = id, "pending settled by current policy");
-        let key = ContextKey::new(K::ctx(&pending), K::key(&pending));
-        K::finish(self, id, key, verdict).await;
     }
 
-    /// Queue a taken pending again: the decision on it was not applied.
-    pub(super) async fn put_back(&self, pending: Pending) {
+    pub(super) async fn put_back(&self, pending: Arc<Pending>) {
         self.inner.lock().await.pending.put_back(pending);
     }
 
-    /// Apply an approve or deny decision to the pending it names, then
-    /// settle the pendings a scoped decision now covers.
+    /// Apply an approve or deny decision to the pending it names, then settle
+    /// the pendings a scoped decision now covers.
     pub(crate) async fn apply_pending_decision(
         &self,
         decision: PendingDecision,
@@ -840,11 +992,9 @@ impl PolicyStore {
     ) -> RpcReply {
         let scoped = decision.scope != ApprovalScope::Once;
         let reply = self.decide_pending(decision, action).await;
-
         if scoped {
             self.settle_covered_pendings().await;
         }
-
         reply
     }
 
@@ -853,666 +1003,347 @@ impl PolicyStore {
             Ok(taken) => taken,
             Err(err) => return *err,
         };
-
-        let departed = Withdrawal::of(&taken.pending);
-
+        let pending = taken.pending;
+        let named = taken.target;
         let decision = Decision {
             wire: taken.wire,
             scope: taken.scope,
-            target: taken.target,
             action,
         };
 
-        let decided = match taken.pending {
-            Pending::Network(net) => self.decide::<NetworkApproval>(net, decision).await,
-            Pending::Filesystem(fs) => self.decide::<FilesystemApproval>(fs, decision).await,
-            Pending::Resource(res) => self.decide::<ResourceApproval>(res, decision).await,
-            Pending::Dbus(dbus) => self.decide::<DbusApproval>(dbus, decision).await,
-            Pending::Secret(secret) => self.decide::<SecretApproval>(secret, decision).await,
-            Pending::Remote(request) => self.decide::<RemoteApproval>(request, decision).await,
-            Pending::Elevation(elev) => self.decide_elevation(elev, decision).await,
-            Pending::Http(http) => Decided::done(self.decide_http(http, decision).await),
+        if action == DecisionAction::Approve
+            && let Err(error) = self.refuse_save_into_unknown_file(&pending, &decision)
+        {
+            // The UI closed its prompt on answering: show it again.
+            self.put_back(Arc::clone(&pending)).await;
+            self.reprompt(&pending).await;
+            return PolicydError::from(error).into();
+        }
+
+        let id = pending.id.as_str();
+        let decided = match &pending.request {
+            PendingRequest::Http(http) => self.decide_http(&pending, http, decision, named).await,
+            PendingRequest::Elevation { ctx, argv } => {
+                self.decide_elevation(id, ctx, argv, decision, named).await
+            }
+            PendingRequest::ProjectFile { file, .. } => {
+                self.decide_project_file(id, file, decision, named).await
+            }
+            PendingRequest::Rule {
+                ctx,
+                ask: RuleAsk::Network(net),
+            } => self.decide_network(id, ctx, net, decision, named).await,
+            PendingRequest::Rule {
+                ctx,
+                ask: RuleAsk::Capability(kind),
+            } => self.decide_capability(id, ctx, kind, decision, named).await,
         };
 
-        if let Some(pending) = decided.unapplied {
-            self.put_back(pending).await;
-        } else {
-            let mut inner = self.inner.lock().await;
-
-            if !inner.pending.pending.contains_key(&departed.id) {
-                inner.pending.withdraw(departed);
+        match decided {
+            Decided::PutBack(reply) => {
+                self.put_back(pending).await;
+                reply
+            }
+            Decided::Done(reply) => {
+                let mut inner = self.inner.lock().await;
+                if !inner.pending.pending.contains_key(&pending.id) {
+                    inner.pending.withdraw(pending);
+                }
+                reply
             }
         }
-
-        decided.reply
     }
 
-    /// The decide skeleton: validate the approval target, finish a once
-    /// decision that needs no scope application, otherwise apply the scope
-    /// and finish on success.
-    async fn decide<K: ApprovalKind>(&self, pending: K::Pending, decision: Decision) -> Decided {
-        let target = match K::approval_target(&pending, &decision) {
-            Ok(target) => target,
-            Err(err) => return Decided::put_back(K::into_pending(pending), err.into()),
+    /// Fail an approval that would be saved into a project file the user has
+    /// not allowed, before it answers the request.
+    fn refuse_save_into_unknown_file(
+        &self,
+        pending: &Pending,
+        decision: &Decision,
+    ) -> std::io::Result<()> {
+        if !matches!(
+            decision.scope,
+            ApprovalScope::Project | ApprovalScope::ProjectPackage
+        ) || matches!(pending.request, PendingRequest::ProjectFile { .. })
+        {
+            return Ok(());
+        }
+        let mut wire = decision.wire.clone();
+        if wire.sandbox_session_id.is_none() {
+            wire.sandbox_session_id = pending.sandbox_session_id().map(str::to_owned);
+        }
+        if wire.paths.project_root().is_none() {
+            let root = pending.project_root().map(Path::to_path_buf);
+            wire.paths = wire.paths.merged_with(None, None, root);
+        }
+        let package = wire
+            .package
+            .as_deref()
+            .or_else(|| pending.package())
+            .filter(|_| decision.scope == ApprovalScope::ProjectPackage);
+        let Some(root) = wire.paths.project_root() else {
+            return Ok(());
         };
+        // Without a valid target the scope itself is refused when applied.
+        let path = match package {
+            Some(package) => root
+                .join(".agent-sandbox/packages")
+                .join(format!("{package}.json")),
+            None => match trusted_project_policy_path(root) {
+                Ok(path) => path,
+                Err(_) => return Ok(()),
+            },
+        };
+        Self::blocking(|| self.project_save(&wire, package, &path, true)).map(|_| ())
+    }
 
+    async fn decide_network(
+        &self,
+        pending_id: &str,
+        ctx: &ResolvedRequestContext,
+        net: &NetworkPending,
+        decision: Decision,
+        named: Option<ApprovalTarget>,
+    ) -> Decided {
         let scope = decision.scope;
         let action = decision.action;
-        let key = ContextKey::new(K::ctx(&pending), K::decided_key(&pending, &target));
-
-        let verdict = Verdict {
-            allowed: action == DecisionAction::Approve,
-            source: decision_source(scope, action),
+        let key = match network_target(net, scope, named) {
+            Ok(key) => key,
+            Err(err) => return Decided::PutBack(err.into()),
+        };
+        // A `once` denial still goes through the scope ladder.
+        let once_skips = scope == ApprovalScope::Once && action == DecisionAction::Approve;
+        let reply = if once_skips {
+            Self::audit(
+                action.audit_verb(),
+                Some(&key.host),
+                Some(key.port),
+                scope.as_str(),
+            );
+            RpcReply::ScopeAction(ScopeActionReply::ok_network(
+                key.host.clone(),
+                key.port,
+                scope,
+                None,
+            ))
+        } else {
+            let wire = Self::scope_wire_for_context(decision.wire, ctx);
+            self.apply_network_scope(key.host.clone(), key.port, scope, &wire, action)
+                .await
         };
 
-        if scope == ApprovalScope::Once && K::once_skips_scope(action) {
-            K::audit_once(&pending, &target, action);
-            K::finish(self, K::id(&pending), key, verdict).await;
-
-            return Decided::done(RpcReply::ScopeAction(K::once_reply(&pending, target)));
-        }
-
-        let reply = K::apply_scope(self, &pending, target, decision).await;
-
-        if reply.scope_succeeded() {
-            K::finish(self, K::id(&pending), key, verdict).await;
-        } else if action == DecisionAction::Approve && K::FAILED_APPROVAL_BLOCKS {
-            let blocked = Verdict::denied(VerdictSource::Blocked);
-            K::finish(self, K::id(&pending), key, blocked).await;
+        let verdict = if once_skips || reply.scope_succeeded() {
+            Verdict {
+                allowed: action == DecisionAction::Approve,
+                source: decision_source(scope, action),
+            }
+        } else if action == DecisionAction::Approve {
+            Verdict::denied(VerdictSource::Blocked)
         } else {
-            return Decided::put_back(K::into_pending(pending), reply);
-        }
+            return Decided::PutBack(reply);
+        };
+        let cache_key = VerdictKey::Network {
+            context: DecisionContext::from(ctx),
+            host: Cow::Owned(key.host),
+            port: key.port,
+        };
+        self.finish_network(pending_id, verdict.allowed, verdict.source, cache_key)
+            .await;
+        Decided::Done(reply)
+    }
 
-        Decided::done(reply)
+    async fn decide_capability(
+        &self,
+        pending_id: &str,
+        ctx: &ResolvedRequestContext,
+        kind: &PendingKind,
+        decision: Decision,
+        named: Option<ApprovalTarget>,
+    ) -> Decided {
+        let target = match capability_target(ctx, kind, &decision, named) {
+            Ok(target) => target,
+            Err(err) => return Decided::PutBack(err.into()),
+        };
+        let scope = decision.scope;
+        let action = decision.action;
+        let once = scope == ApprovalScope::Once;
+        // Waiters asked for the pending's own path, so only a named one is
+        // passed on to them.
+        let target_path = match &target {
+            DecidedTarget::Filesystem {
+                path: Cow::Owned(path),
+                ..
+            }
+            | DecidedTarget::Resource {
+                path: Cow::Owned(path),
+                ..
+            } => Some(path.clone()),
+            _ => None,
+        };
+
+        let reply = match target {
+            DecidedTarget::Filesystem { path, access } if once => {
+                let detail = format!(
+                    "id={pending_id} path={}{}",
+                    path.display(),
+                    access_tail(action, access)
+                );
+                Self::audit(action.audit_verb(), None, None, &detail);
+                RpcReply::ScopeAction(ScopeActionReply::ok_filesystem(
+                    path.into_owned(),
+                    access,
+                    scope,
+                    None,
+                ))
+            }
+            DecidedTarget::Filesystem { path, access } => {
+                let wire = self.session_scope_wire(decision.wire, ctx, scope).await;
+                self.apply_filesystem_scope(path.into_owned(), access, scope, &wire, action)
+                    .await
+            }
+            DecidedTarget::Resource { kind, path, access } if once => {
+                let detail = format!(
+                    "id={pending_id} kind={kind:?} path={}{}",
+                    path.display(),
+                    access_tail(action, access)
+                );
+                Self::audit(action.audit_verb(), None, None, &detail);
+                RpcReply::ScopeAction(ScopeActionReply::ok_resource(
+                    kind,
+                    path.into_owned(),
+                    access,
+                    scope,
+                    None,
+                ))
+            }
+            DecidedTarget::Resource { kind, path, access } => {
+                let wire = self.session_scope_wire(decision.wire, ctx, scope).await;
+                self.apply_resource_scope(kind, path.into_owned(), access, scope, &wire, action)
+                    .await
+            }
+            DecidedTarget::Dbus(target) if once => {
+                RpcReply::ScopeAction(ScopeActionReply::ok_dbus(target.into_owned(), scope, None))
+            }
+            DecidedTarget::Dbus(target) => {
+                let wire = Self::scope_wire_for_context(decision.wire, ctx);
+                self.apply_dbus_scope(target.into_owned(), scope, &wire, action)
+                    .await
+            }
+            DecidedTarget::Secret(target) if once => {
+                RpcReply::ScopeAction(ScopeActionReply::ok_secret(target, scope, None))
+            }
+            DecidedTarget::Secret(target) => {
+                let wire = Self::scope_wire_for_context(decision.wire, ctx);
+                self.apply_secret_scope(target, scope, &wire, action).await
+            }
+            DecidedTarget::Remote { key, .. } if once => {
+                RpcReply::ScopeAction(ScopeActionReply::Remote {
+                    ok: true,
+                    remote: key.request.clone(),
+                    scope: scope.to_string(),
+                    path: None,
+                })
+            }
+            DecidedTarget::Remote { key, target } => {
+                self.apply_remote_scope(ctx, key, target, decision).await
+            }
+        };
+
+        let failed_blocks = matches!(
+            kind,
+            PendingKind::Filesystem { .. } | PendingKind::Resource { .. }
+        );
+        let verdict = if once || reply.scope_succeeded() {
+            Verdict {
+                allowed: action == DecisionAction::Approve,
+                source: decision_source(scope, action),
+            }
+        } else if action == DecisionAction::Approve && failed_blocks {
+            Verdict::denied(VerdictSource::Blocked)
+        } else {
+            return Decided::PutBack(reply);
+        };
+        self.finish_verdict_pending(pending_id, kind, ctx, target_path, verdict)
+            .await;
+        Decided::Done(reply)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
-    };
-
-    use agent_sandbox_core::{
-        ApprovalScope, ApprovalTarget, DbusCheckReply, DbusMessageKind, DbusTarget, ProcessIds,
-        ResolvedRequestContext, RpcReply, SandboxPaths, Verdict, VerdictSource,
-    };
-    use tokio::{net::UnixStream, sync::Mutex, task::JoinHandle};
-
-    use super::TOO_MANY_SANDBOX_PENDING;
-    use crate::{
-        store::{
-            DecisionAction, PolicyStore,
-            prompt_queue::{MAX_UNATTRIBUTED_PROMPTS, PromptSlot, ScopeKey},
-            test_args,
-            types::{
-                MAX_PENDING_APPROVALS, MAX_WAITERS_PER_PENDING, Pending, PendingDbus, UiClient,
-                UiSessionContext,
-            },
-        },
-        wire::{PendingDecision, ScopeWire},
-    };
-
-    const UI_SESSION: &str = "ui1";
-    const SANDBOX_SESSION: &str = "sandbox-cap";
-
-    fn store(approval_timeout: Duration) -> Arc<PolicyStore> {
-        Arc::new(PolicyStore::new(test_args(
-            "/tmp/test.sock".into(),
-            "/tmp/test-sandbox.sock".into(),
-            "/tmp/declarative.json".into(),
-            "/tmp/export.json".into(),
-            approval_timeout,
-            true,
-        )))
-    }
-
-    fn ctx() -> ResolvedRequestContext {
-        ResolvedRequestContext {
-            paths: SandboxPaths::from_wire(
-                Some("/repo".into()),
-                Some("/home/user".into()),
-                Some("/repo".into()),
-            ),
-            ids: ProcessIds::from_options(None, Some(1000)),
-            sandbox_session_id: Some(SANDBOX_SESSION.into()),
-            package: None,
-        }
-    }
-
-    fn target(member: &str) -> DbusTarget {
-        DbusTarget::session(
-            "org.example.Service",
-            "/org/example/Object",
-            "org.example.Interface",
-            member,
-            DbusMessageKind::MethodCall,
-            "s",
-            Vec::new(),
-        )
-    }
-
-    /// Register a policy UI for [`ctx`]. The returned stream is the UI's end
-    /// of the connection; dropping it disconnects the UI.
-    async fn register_ui(store: &PolicyStore) -> UnixStream {
-        let (ui, policyd) = UnixStream::pair().expect("unix stream pair");
-        let (_, writer) = policyd.into_split();
-        let mut inner = store.inner.lock().await;
-
-        inner.ui_clients.insert(1, UiClient {
-            session_id: UI_SESSION.into(),
-            writer: Arc::new(Mutex::new(writer)),
-        });
-
-        inner
-            .ui_context_by_session
-            .insert(UI_SESSION.into(), UiSessionContext {
-                cwd: Some("/repo".into()),
-                home: Some("/home/user".into()),
-                project_root: Some("/repo".into()),
-                sandbox_session_id: Some(SANDBOX_SESSION.into()),
-                owner_uid: Some(1000),
-                client_id: 1,
-            });
-
-        drop(inner);
-        ui
-    }
-
-    fn request(store: &Arc<PolicyStore>, member: &str) -> JoinHandle<DbusCheckReply> {
-        let store = store.clone();
-        let target = target(member);
-
-        tokio::spawn(async move { store.request_dbus_approval(target, ctx()).await })
-    }
-
-    /// The ids of the queued pendings, once `waiters` requests wait on them.
-    async fn queued(store: &PolicyStore, waiters: usize) -> Vec<String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-
-        loop {
-            let inner = store.inner.lock().await;
-            let waiting: usize = inner.pending.dbus_futures.values().map(Vec::len).sum();
-
-            if waiting == waiters {
-                return inner.pending.pending.keys().cloned().collect();
-            }
-
-            assert!(Instant::now() < deadline, "requests never queued");
-            drop(inner);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
-    async fn approve(
-        store: &PolicyStore,
-        pending_id: &str,
-        scope: ApprovalScope,
-        target: DbusTarget,
+/// Apply a remote decision scope and clear conflicting opposite-bucket session
+/// rules.
+impl PolicyStore {
+    async fn apply_remote_scope(
+        &self,
+        ctx: &ResolvedRequestContext,
+        key: &super::remote::PromptKey,
+        mut target: RemoteTarget,
+        d: Decision,
     ) -> RpcReply {
-        store
-            .apply_pending_decision(
-                PendingDecision {
-                    pending_id: pending_id.into(),
-                    scope,
-                    target: Some(ApprovalTarget::Dbus { target }),
-                    wire: ScopeWire::from_resolved(&ctx(), Some(UI_SESSION.into())),
-                    client_id: 1,
-                    approver_uid: Some(1000),
+        let wire = self.session_scope_wire(d.wire, ctx, d.scope).await;
+        let request = &key.request;
+        if matches!(
+            d.scope,
+            ApprovalScope::Global | ApprovalScope::GlobalPackage
+        ) {
+            target.anchor_global_path(&request.access);
+        }
+        let session_rule = super::remote::RemoteSessionRule {
+            request: request.clone(),
+            entry: target.entry.clone(),
+            egress: target.egress.clone(),
+            pattern: target.pattern.clone(),
+        };
+        let mut persist = |path: &std::path::Path, home: Option<&std::path::Path>| {
+            save_remote(
+                path,
+                home,
+                wire.owner_uid,
+                request,
+                &target,
+                d.action == DecisionAction::Approve,
+                wire.comment.as_deref().unwrap_or(d.scope.as_str()),
+            )
+        };
+        match self
+            .apply_scope_ladder(
+                super::scope::ScopeRun {
+                    action: d.action,
+                    key: &session_rule,
+                    bucket: super::state::SessionState::remote_buckets,
+                    hook: super::scope::ScopeHook::None,
+                    scope: d.scope,
+                    wire: &wire,
+                    logs: super::scope::ProjectLogs {
+                        project: Some("project SSH policy saved"),
+                        package: Some("project package SSH policy saved"),
+                    },
                 },
-                DecisionAction::Approve,
+                &mut persist,
             )
             .await
-    }
-
-    #[tokio::test]
-    async fn identical_requests_share_one_prompt_and_its_verdict() {
-        let store = store(Duration::from_secs(30));
-        let _ui = register_ui(&store).await;
-        let requests = [request(&store, "Read"), request(&store, "Read")];
-        let pending_ids = queued(&store, requests.len()).await;
-
-        assert_eq!(pending_ids.len(), 1, "identical requests share one prompt");
-
-        let reply = approve(&store, &pending_ids[0], ApprovalScope::Once, target("Read")).await;
-        assert!(reply.scope_succeeded(), "got: {reply:?}");
-
-        for request in requests {
-            let reply = request.await.expect("request task");
-
-            assert_eq!(
-                reply.verdict,
-                Verdict::allowed(VerdictSource::Scope(ApprovalScope::Once))
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn waiter_cap_blocks_a_further_identical_request() {
-        let store = store(Duration::from_secs(30));
-        let _ui = register_ui(&store).await;
-
         {
-            // Waiters of one pending can come from several scopes, so the
-            // per-pending cap is reached with senders seeded directly.
-            let mut inner = store.inner.lock().await;
-            inner.pending.pending.insert(
-                "dbus:open".into(),
-                Pending::Dbus(PendingDbus {
-                    id: "dbus:open".into(),
-                    created_at: 0.0,
-                    target: target("Read"),
-                    ctx: ctx(),
-                }),
-            );
-
-            for _ in 0..MAX_WAITERS_PER_PENDING {
-                let (tx, _rx) = tokio::sync::oneshot::channel();
-                inner
-                    .pending
-                    .dbus_futures
-                    .entry("dbus:open".into())
-                    .or_default()
-                    .push(tx);
-            }
-        }
-
-        let reply = store.request_dbus_approval(target("Read"), ctx()).await;
-
-        assert_eq!(reply.verdict.source, VerdictSource::Blocked);
-
-        assert_eq!(
-            reply.error.as_deref(),
-            Some("agent-sandbox: too many waiters for one D-Bus approval")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_sandbox_at_its_in_flight_cap_is_blocked_without_queueing() {
-        let store = store(Duration::from_secs(30));
-        let _ui = register_ui(&store).await;
-
-        let waiting: Vec<_> = (0..MAX_UNATTRIBUTED_PROMPTS)
-            .map(|index| request(&store, &format!("Member{index}")))
-            .collect();
-
-        queued(&store, MAX_UNATTRIBUTED_PROMPTS).await;
-
-        let reply = store.request_dbus_approval(target("Extra"), ctx()).await;
-
-        assert_eq!(reply.verdict.source, VerdictSource::Blocked);
-        assert_eq!(reply.error.as_deref(), Some(TOO_MANY_SANDBOX_PENDING));
-
-        assert_eq!(
-            store.inner.lock().await.pending.pending.len(),
-            MAX_UNATTRIBUTED_PROMPTS,
-            "a blocked request must not queue a pending"
-        );
-
-        for request in waiting {
-            request.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn another_scopes_prompt_is_not_kept_from_the_head_by_a_backlog() {
-        let store = store(Duration::from_secs(30));
-        let turn = Duration::from_secs(30);
-        let mut inner = store.inner.lock().await;
-        let board = &mut inner.pending;
-        let rogue = board
-            .queue
-            .acquire(ScopeKey::Scope("rogue".into()), turn)
-            .expect("slot");
-        let victim = board
-            .queue
-            .acquire(ScopeKey::Scope("victim".into()), turn)
-            .expect("slot");
-
-        let mut place = |id: &str, created_at: f64, slot: &PromptSlot| {
-            board.pending.insert(
-                id.into(),
-                Pending::Dbus(PendingDbus {
-                    id: id.into(),
-                    created_at,
-                    target: target(id),
-                    ctx: ctx(),
-                }),
-            );
-            board.queue.enqueue(id, slot, created_at, &board.pending);
-        };
-
-        place("dbus:r0", 100.0, &rogue);
-        place("dbus:r1", 100.1, &rogue);
-        place("dbus:r2", 100.2, &rogue);
-        place("dbus:v0", 105.0, &victim);
-
-        drop(inner);
-
-        assert!(store.is_queue_head("dbus:r0").await);
-        assert!(
-            !store.is_queue_head("dbus:v0").await,
-            "the first prompt of an earlier scope still comes first"
-        );
-
-        store.inner.lock().await.pending.pending.remove("dbus:r0");
-
-        assert!(
-            store.is_queue_head("dbus:v0").await,
-            "the rest of the backlog queued before it does not"
-        );
-        assert!(!store.is_queue_head("dbus:r1").await);
-    }
-
-    #[tokio::test]
-    async fn pending_cap_blocks_a_new_prompt() {
-        let store = store(Duration::from_secs(30));
-
-        let mut inner = store.inner.lock().await;
-
-        for index in 0..MAX_PENDING_APPROVALS {
-            let id = format!("dbus:seed{index}");
-
-            inner.pending.pending.insert(
-                id.clone(),
-                Pending::Dbus(PendingDbus {
-                    id,
-                    created_at: 0.0,
-                    target: target(&format!("Seed{index}")),
-                    ctx: ctx(),
-                }),
-            );
-        }
-
-        drop(inner);
-
-        let reply = store.request_dbus_approval(target("Read"), ctx()).await;
-
-        assert_eq!(
-            reply.error.as_deref(),
-            Some("agent-sandbox: too many pending approvals")
-        );
-
-        assert_eq!(
-            store.inner.lock().await.pending.pending.len(),
-            MAX_PENDING_APPROVALS,
-            "a blocked request must not queue a pending"
-        );
-    }
-
-    #[tokio::test]
-    async fn request_without_a_ui_is_blocked_and_leaves_no_pending() {
-        let store = store(Duration::from_millis(100));
-        let reply = store.request_dbus_approval(target("Read"), ctx()).await;
-
-        assert_eq!(
-            reply.error.as_deref(),
-            Some(
-                "agent-sandbox: no standalone policy UI registered (agent-sandbox-ui or \
-                 auto-spawn)"
-            )
-        );
-
-        assert!(store.inner.lock().await.pending.pending.is_empty());
-    }
-
-    #[tokio::test]
-    async fn undecided_request_times_out_blocked_and_leaves_no_pending() {
-        let store = store(Duration::from_millis(100));
-        let _ui = register_ui(&store).await;
-        let reply = store.request_dbus_approval(target("Read"), ctx()).await;
-
-        assert_eq!(
-            reply.error.as_deref(),
-            Some("agent-sandbox: D-Bus approval timed out (no response from policy UI)")
-        );
-
-        assert!(store.inner.lock().await.pending.pending.is_empty());
-    }
-
-    #[tokio::test]
-    async fn session_decision_settles_the_other_pendings_it_covers() {
-        let store = store(Duration::from_secs(30));
-        let _ui = register_ui(&store).await;
-        let requests = [request(&store, "Read"), request(&store, "Write")];
-        let pending_ids = queued(&store, requests.len()).await;
-
-        assert_eq!(
-            pending_ids.len(),
-            2,
-            "different requests get their own prompts"
-        );
-
-        let reply = approve(&store, &pending_ids[0], ApprovalScope::Session, target("*")).await;
-        assert!(reply.scope_succeeded(), "got: {reply:?}");
-
-        for request in requests {
-            let reply = tokio::time::timeout(Duration::from_secs(5), request)
-                .await
-                .expect("the decision must answer every request it covers")
-                .expect("request task");
-
-            assert_eq!(
-                reply.verdict,
-                Verdict::allowed(VerdictSource::Scope(ApprovalScope::Session))
-            );
-        }
-
-        assert!(store.inner.lock().await.pending.pending.is_empty());
-    }
-
-    #[tokio::test]
-    async fn rejected_decision_leaves_the_pending_queued_and_answerable() {
-        let store = store(Duration::from_secs(30));
-        let _ui = register_ui(&store).await;
-        let request = request(&store, "Read");
-        let pending_ids = queued(&store, 1).await;
-
-        let other = target("Write");
-        let rejected = approve(&store, &pending_ids[0], ApprovalScope::Session, other).await;
-
-        assert!(
-            !rejected.scope_succeeded(),
-            "a target that does not cover the request must be rejected"
-        );
-
-        assert_eq!(queued(&store, 1).await, pending_ids);
-
-        let reply = approve(&store, &pending_ids[0], ApprovalScope::Once, target("Read")).await;
-        assert!(reply.scope_succeeded(), "got: {reply:?}");
-
-        let reply = request.await.expect("request task");
-        assert!(reply.verdict.allowed, "got: {reply:?}");
-    }
-
-    const D_BUS_TIMED_OUT: &str =
-        "agent-sandbox: D-Bus approval timed out (no response from policy UI)";
-
-    #[tokio::test]
-    async fn queued_prompt_gets_its_full_window_after_the_one_ahead_expires() {
-        let timeout = Duration::from_millis(400);
-        let store = store(timeout);
-        let _ui = register_ui(&store).await;
-
-        let first = request(&store, "Read");
-        queued(&store, 1).await;
-        let second = request(&store, "Write");
-        queued(&store, 2).await;
-
-        let first_reply = first.await.expect("request task");
-        assert_eq!(first_reply.error.as_deref(), Some(D_BUS_TIMED_OUT));
-
-        // The window the second prompt would have had from its creation is
-        // over, but it was not on screen before the first one ended.
-        tokio::time::sleep(timeout / 2).await;
-
-        assert!(
-            !second.is_finished(),
-            "a queued prompt timed out while it waited behind another"
-        );
-
-        let pending_ids = queued(&store, 1).await;
-        let reply = approve(
-            &store,
-            &pending_ids[0],
-            ApprovalScope::Once,
-            target("Write"),
-        )
-        .await;
-        assert!(reply.scope_succeeded(), "got: {reply:?}");
-
-        let reply = second.await.expect("request task");
-        assert!(reply.verdict.allowed, "got: {reply:?}");
-    }
-
-    #[tokio::test]
-    async fn one_waiter_timing_out_leaves_the_others_on_the_shared_prompt() {
-        let timeout = Duration::from_millis(400);
-        let store = store(timeout);
-        let _ui = register_ui(&store).await;
-
-        let first = request(&store, "Read");
-        queued(&store, 1).await;
-        tokio::time::sleep(timeout / 2).await;
-        let second = request(&store, "Read");
-        let pending_ids = queued(&store, 2).await;
-        assert_eq!(pending_ids.len(), 1, "identical requests share one prompt");
-
-        let first_reply = first.await.expect("request task");
-        assert_eq!(first_reply.error.as_deref(), Some(D_BUS_TIMED_OUT));
-
-        assert!(
-            !second.is_finished(),
-            "the other waiter was denied with the one that timed out"
-        );
-
-        assert_eq!(queued(&store, 1).await, pending_ids);
-
-        let reply = approve(&store, &pending_ids[0], ApprovalScope::Once, target("Read")).await;
-        assert!(reply.scope_succeeded(), "got: {reply:?}");
-
-        let reply = second.await.expect("request task");
-        assert!(reply.verdict.allowed, "got: {reply:?}");
-    }
-
-    /// With the clock paused, the time a window takes is exactly the timers
-    /// it set: a wait that only checked on a tick would start it late.
-    #[tokio::test(start_paused = true)]
-    async fn queued_prompt_window_opens_the_moment_the_one_ahead_is_answered() {
-        let timeout = Duration::from_millis(400);
-        let store = store(timeout);
-        let _ui = register_ui(&store).await;
-
-        let first = request(&store, "Read");
-        let first_id = queued(&store, 1).await.remove(0);
-        let second = request(&store, "Write");
-        queued(&store, 2).await;
-
-        let reply = approve(&store, &first_id, ApprovalScope::Once, target("Read")).await;
-        assert!(reply.scope_succeeded(), "got: {reply:?}");
-        let answered = tokio::time::Instant::now();
-
-        assert!(first.await.expect("request task").verdict.allowed);
-
-        let reply = tokio::time::timeout(Duration::from_secs(5), second)
-            .await
-            .expect("the queued prompt never reached the head")
-            .expect("request task");
-
-        let waited = answered.elapsed();
-
-        assert_eq!(reply.error.as_deref(), Some(D_BUS_TIMED_OUT));
-        assert!(waited >= timeout, "the window was cut short: {waited:?}");
-
-        assert!(
-            waited < timeout + Duration::from_millis(50),
-            "the window opened late: {waited:?}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn verdict_wait_proceeds_as_soon_as_a_ui_registers() {
-        let store = store(Duration::from_secs(30));
-        let heard = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
-        let (_verdict, rx) = tokio::sync::oneshot::channel::<()>();
-
-        let wait = tokio::spawn({
-            let store = Arc::clone(&store);
-            let heard = Arc::clone(&heard);
-
-            async move {
-                let _ = store
-                    .wait_for_verdict_or(
-                        &ctx(),
-                        "dbus:unqueued",
-                        rx,
-                        std::future::pending::<std::convert::Infallible>(),
-                        |registered| {
-                            if registered {
-                                heard
-                                    .lock()
-                                    .expect("heard")
-                                    .get_or_insert(tokio::time::Instant::now());
-                            }
+            Ok(policy_path) => {
+                if d.scope == ApprovalScope::Session
+                    && let Some(session_id) = wire.session_id.as_deref()
+                {
+                    let mut inner = self.inner.lock().await;
+                    let clearing_denies = d.action == DecisionAction::Approve;
+                    inner.session.remote_buckets().retain_opposite(
+                        d.action,
+                        session_id,
+                        |existing| {
+                            !super::remote::session_rule_matches(existing, request, clearing_denies)
                         },
-                    )
-                    .await;
+                    );
+                }
+                RpcReply::ScopeAction(ScopeActionReply::Remote {
+                    ok: true,
+                    remote: request.clone(),
+                    scope: d.scope.to_string(),
+                    path: policy_path,
+                })
             }
-        });
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(heard.lock().expect("heard").is_none());
-
-        let (_ui, writer) = UnixStream::pair().expect("unix stream pair");
-        let (_, writer) = writer.into_split();
-
-        let handle = crate::store::types::UiClientHandle {
-            id: 1,
-            writer: Arc::new(Mutex::new(writer)),
-        };
-
-        let registered = tokio::time::Instant::now();
-
-        store
-            .start_ui_session(
-                &handle,
-                crate::server::peer::ClientPeer {
-                    pid: 0,
-                    uid: 0,
-                    gid: 0,
-                },
-                UiSessionContext {
-                    cwd: Some("/repo".into()),
-                    home: Some("/home/user".into()),
-                    project_root: Some("/repo".into()),
-                    sandbox_session_id: Some(SANDBOX_SESSION.into()),
-                    ..Default::default()
-                },
-                None,
-                false,
-            )
-            .await;
-
-        // Looked at on a 1 ms tick, which says nothing of when it was heard.
-        for _ in 0..200 {
-            if heard.lock().expect("heard").is_some() {
-                break;
-            }
-
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            Err(e) => e.into(),
         }
-
-        let heard = heard
-            .lock()
-            .expect("heard")
-            .expect("the registration was never heard");
-        wait.abort();
-
-        assert!(
-            heard.duration_since(registered) < Duration::from_millis(10),
-            "the registration was heard {:?} late",
-            heard.duration_since(registered)
-        );
     }
 }

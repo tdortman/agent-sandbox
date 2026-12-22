@@ -6,16 +6,14 @@
 //! actively rejects the packet.
 
 mod args;
-
 mod attribution;
-mod decision_generation;
 mod flow;
-mod owner;
 mod packet;
 mod policy;
 mod push;
 mod queue;
 mod verdict_cache;
+
 use std::time::Duration;
 
 use clap::Parser;
@@ -41,32 +39,26 @@ fn main() {
 
     let cli = Cli::parse();
     let timeout = Duration::from_secs_f64(cli.policy_timeout.max(1.0));
-
-    let queue = match open_queue(cli.queue, cli.queue_len) {
-        Ok(queue) => queue,
-        Err(err) => {
-            eprintln!(
-                "agent-sandbox-nfq: failed to bind queue {}: {err}",
-                cli.queue
-            );
-            std::process::exit(1);
-        }
-    };
-
+    let queue = open_queue(cli.queue, cli.queue_len).unwrap_or_else(|err| {
+        eprintln!(
+            "agent-sandbox-nfq: failed to bind queue {}: {err}",
+            cli.queue
+        );
+        std::process::exit(1);
+    });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
 
     let mut state = NfqState::new(&cli);
-    if let Some(path) = &cli.network_revocation_map
-        && let Err(error) = state.enable_network_revocation(path)
-    {
-        eprintln!("agent-sandbox-nfq: cannot configure network revocation guard: {error}");
-        std::process::exit(1);
+    if let Some(path) = &cli.network_revocation_map {
+        state = state.with_network_revocation(path).unwrap_or_else(|error| {
+            eprintln!("agent-sandbox-nfq: cannot configure network revocation guard: {error}");
+            std::process::exit(1);
+        });
     }
     spawn_push_socket_listener(&cli.push_socket, cli.push_trusted_uid, &state);
-
     let _ready_marker = cli.ready_file.as_deref().map(write_ready_marker_or_exit);
     info!(queue = cli.queue, "nfqueue listening");
 

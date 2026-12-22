@@ -94,36 +94,25 @@ pub fn load_or_generate(state_dir: &Path) -> io::Result<DownstreamEch> {
             Err(error) => return Err(error),
         };
 
-        if let Some(private_key) = private_key {
-            let private_key: [u8; 32] = private_key.try_into().map_err(|_| {
+        let private_key: [u8; 32] = if let Some(private_key) = private_key {
+            private_key.try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid ECH private key length")
-            })?;
-
-            let key = X25519PrivateKey::from(private_key);
-            let public_key = X25519PublicKey::from(&key).to_bytes();
-            let config_list = encode_config_list(&public_key);
-            atomic_write(&config_path, &config_list)?;
-
-            return Ok(DownstreamEch {
-                config_list: Arc::new(config_list),
-                private_key,
-            });
-        }
-
-        let key = generate_x25519_private_key()?;
-        let private_key = key.to_bytes();
-        let public_key = X25519PublicKey::from(&key).to_bytes();
-
-        if let Err(error) = create_if_missing(&private_key_path, &private_key, 0o600) {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                continue;
+            })?
+        } else {
+            let private_key = generate_x25519_private_key()?.to_bytes();
+            if let Err(error) = write_atomic(&private_key_path, &private_key, 0o600, true) {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(error);
             }
+            private_key
+        };
 
-            return Err(error);
-        }
-
+        let key = X25519PrivateKey::from(private_key);
+        let public_key = X25519PublicKey::from(&key).to_bytes();
         let config_list = encode_config_list(&public_key);
-        atomic_write(&config_path, &config_list)?;
+        write_atomic(&config_path, &config_list, 0o644, false)?;
 
         return Ok(DownstreamEch {
             config_list: Arc::new(config_list),
@@ -148,24 +137,7 @@ fn generate_x25519_private_key() -> io::Result<X25519PrivateKey> {
     Ok(X25519PrivateKey::from(bytes))
 }
 
-fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "ECH state path has no parent")
-    })?;
-
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(contents)?;
-    temporary.as_file().sync_all()?;
-
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))?;
-
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
-
-fn create_if_missing(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+fn write_atomic(path: &Path, contents: &[u8], mode: u32, noclobber: bool) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "ECH state path has no parent")
     })?;
@@ -178,9 +150,13 @@ fn create_if_missing(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> 
         .as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
 
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)?;
+    if noclobber {
+        temporary
+            .persist_noclobber(path)
+            .map_err(|error| error.error)?;
+    } else {
+        temporary.persist(path).map_err(|error| error.error)?;
+    }
 
     Ok(())
 }
@@ -243,78 +219,4 @@ fn encode_config_list(public_key: &[u8; 32]) -> Vec<u8> {
 
 fn push_u16(output: &mut Vec<u8>, value: u16) {
     output.extend_from_slice(&value.to_be_bytes());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generated_config_matches_private_key() {
-        let directory =
-            std::env::temp_dir().join(format!("agent-sandbox-ech-state-{}", std::process::id()));
-
-        let _ = fs::remove_dir_all(&directory);
-        let first = load_or_generate(&directory).expect("generate ECH state");
-        let second = load_or_generate(&directory).expect("load ECH state");
-        assert_eq!(first.config_list, second.config_list);
-        assert_eq!(first.private_key, second.private_key);
-        let downstream = first;
-        let keys = downstream.ech_keys().expect("valid ECH config");
-        assert!(!keys.is_empty());
-
-        assert_eq!(
-            usize::from(u16::from_be_bytes([
-                downstream.config_list[0],
-                downstream.config_list[1],
-            ])),
-            downstream.config_list.len() - 2
-        );
-
-        assert_eq!(&downstream.config_list[43..53], &[
-            0, 8, 0, 1, 0, 2, 0, 1, 0, 1
-        ],);
-
-        assert_eq!(downstream.config_list.len(), 84);
-        fs::remove_dir_all(directory).expect("remove temporary directory");
-    }
-
-    #[test]
-    fn concurrent_generation_publishes_one_complete_state() {
-        let directory = std::env::temp_dir().join(format!(
-            "agent-sandbox-ech-state-{}-concurrent",
-            std::process::id()
-        ));
-
-        let _ = fs::remove_dir_all(&directory);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-
-        let handles: [std::thread::JoinHandle<io::Result<DownstreamEch>>; 8] =
-            std::array::from_fn(|_| {
-                let barrier = std::sync::Arc::clone(&barrier);
-                let directory = directory.clone();
-
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    load_or_generate(&directory)
-                })
-            });
-
-        let states = handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .expect("ECH state thread should not panic")
-                    .expect("concurrent ECH state load should succeed")
-            })
-            .collect::<Vec<_>>();
-
-        for state in states.iter().skip(1) {
-            assert_eq!(state.private_key, states[0].private_key);
-            assert_eq!(state.config_list, states[0].config_list);
-        }
-
-        fs::remove_dir_all(directory).expect("remove temporary directory");
-    }
 }

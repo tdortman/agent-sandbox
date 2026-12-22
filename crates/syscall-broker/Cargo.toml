@@ -15,14 +15,11 @@ agent-sandbox-sysutil.workspace = true
 
 clap = { workspace = true, features = ["env"] }
 libc.workspace = true
-nix = { workspace = true, features = ["fs", "process", "resource", "signal", "socket"] }
+nix = { workspace = true, features = ["fs", "process", "resource", "sched", "signal", "socket"] }
 rustix.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-
-[dev-dependencies]
-nix = { workspace = true, features = ["sched", "term"] }
 
 [lints]
 workspace = true

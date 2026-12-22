@@ -40,14 +40,13 @@ struct verdict_value {
 /* Byte-identical to `NamespaceState`. */
 struct namespace_state {
     __u32 generation;
-    __u32 blocked;
     __u32 proxy_uid;
     __u32 reserved;
 };
 
 _Static_assert(sizeof(struct dest_key) == 40, "dest_key must match the DestKey encoding");
 _Static_assert(sizeof(struct verdict_value) == 8, "verdict_value must match VerdictValue");
-_Static_assert(sizeof(struct namespace_state) == 16, "namespace_state must match NamespaceState");
+_Static_assert(sizeof(struct namespace_state) == 12, "namespace_state must match NamespaceState");
 
 /* LRU: a sandbox that floods the map with distinct destinations can only
  * evict entries, and a missing entry sends the flow to the userspace policy
@@ -76,9 +75,6 @@ static __always_inline int gate_decision(struct bpf_sock_addr* ctx, int is_v6) {
      * outside a gated sandbox. */
     state = bpf_map_lookup_elem(&namespace_state, &cookie);
     if (!state) return 1;
-
-    /* Revocation flag: while set, no new flows leave this namespace. */
-    if (state->blocked) return 0;
 
     /* The trusted proxy connects from inside the same namespace, so its own
      * upstream sockets are exempt from its sandbox's denials. */

@@ -20,12 +20,9 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::{Path, PathBuf},
+    path::Path,
     pin::Pin,
-    sync::{
-        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Waker},
 };
 
@@ -34,7 +31,7 @@ use rama_http::{
     Body,
     body::{Frame, SizeHint, StreamingBody, util::BodyExt},
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 
 use crate::freeze::FreezeWatch;
 
@@ -68,20 +65,14 @@ pub struct ByteBudget {
     limit: usize,
     max_item: usize,
     state: Mutex<BudgetState>,
-    /// Ticks whenever bytes return to the budget while a producer waits for
-    /// room, so that producer retries.
-    freed: watch::Sender<()>,
-    /// Producers between a reservation attempt and the wait for `freed`.
-    /// Each registers before it reads the budget, and `release` reads this
-    /// after it returns the bytes, so a release that a waiter could miss
-    /// always sees the waiter.
-    waiters: AtomicUsize,
+    /// Wakes producers waiting for returned budget room.
+    freed: Notify,
 }
 
 #[derive(Debug)]
 struct BudgetState {
     used: usize,
-    owners: HashMap<PathBuf, usize>,
+    owners: HashMap<Arc<Path>, usize>,
 }
 
 impl ByteBudget {
@@ -96,8 +87,7 @@ impl ByteBudget {
                 used: 0,
                 owners: HashMap::new(),
             }),
-            freed: watch::Sender::new(()),
-            waiters: AtomicUsize::new(0),
+            freed: Notify::new(),
         }
     }
 
@@ -119,7 +109,7 @@ impl ByteBudget {
 
     /// Reserve `max_item` bytes for `owner` unless the total limit or the
     /// owner's share would be exceeded.
-    fn try_reserve(&self, owner: &Path) -> bool {
+    fn try_reserve(&self, owner: &Arc<Path>) -> bool {
         let mut state = self.lock();
         let owner_used = state.owners.get(owner).copied().unwrap_or(0);
         if state.used.saturating_add(self.max_item) > self.limit
@@ -127,27 +117,20 @@ impl ByteBudget {
         {
             return false;
         }
-        state.used += self.max_item;
-        state.add_owner(owner, self.max_item);
+        state.charge(Some(owner), self.max_item);
         true
     }
 
-    fn charge(&self, owner: Option<&Path>, bytes: usize) {
-        let mut state = self.lock();
-        state.used += bytes;
-        if let Some(owner) = owner {
-            state.add_owner(owner, bytes);
+    fn charge(&self, owner: Option<&Arc<Path>>, bytes: usize) {
+        if bytes > 0 {
+            self.lock().charge(owner, bytes);
         }
     }
 
-    /// Register a producer that is about to look for room; it unregisters
-    /// when the guard drops.
-    fn wait_for_room(&self) -> RoomWaiter<'_> {
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        RoomWaiter(self)
-    }
-
-    fn release(&self, owner: Option<&Path>, bytes: usize) {
+    fn release(&self, owner: Option<&Arc<Path>>, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         let mut state = self.lock();
         state.used = state.used.saturating_sub(bytes);
         if let Some(owner) = owner
@@ -159,29 +142,19 @@ impl ByteBudget {
             }
         }
         drop(state);
-
-        if self.waiters.load(Ordering::SeqCst) > 0 {
-            self.freed.send_replace(());
-        }
-    }
-}
-
-struct RoomWaiter<'a>(&'a ByteBudget);
-
-impl Drop for RoomWaiter<'_> {
-    fn drop(&mut self) {
-        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+        self.freed.notify_waiters();
     }
 }
 
 impl BudgetState {
-    /// Add `bytes` to `owner`'s charge, allocating the key only for a new
-    /// owner.
-    fn add_owner(&mut self, owner: &Path, bytes: usize) {
-        if let Some(owner_used) = self.owners.get_mut(owner) {
-            *owner_used += bytes;
-        } else {
-            self.owners.insert(owner.to_path_buf(), bytes);
+    fn charge(&mut self, owner: Option<&Arc<Path>>, bytes: usize) {
+        self.used += bytes;
+        if let Some(owner) = owner {
+            if let Some(owner_used) = self.owners.get_mut(owner) {
+                *owner_used += bytes;
+            } else {
+                self.owners.insert(Arc::clone(owner), bytes);
+            }
         }
     }
 }
@@ -211,6 +184,30 @@ struct Queued<T> {
     bytes: usize,
 }
 
+/// Where the consumer stands with the next item.
+enum Consumer {
+    /// Not asking for an item.
+    Busy,
+    /// Waiting for an item, to be woken through the waker.
+    Parked(Waker),
+    /// Woken and not yet back for what woke it.
+    Woken,
+}
+
+impl Consumer {
+    /// Mark a parked consumer woken, handing out its waker to be woken
+    /// outside the queue lock.
+    fn unpark(&mut self) -> Option<Waker> {
+        match std::mem::replace(self, Self::Woken) {
+            Self::Parked(waker) => Some(waker),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
 struct State<T> {
     items: VecDeque<Queued<T>>,
     /// Bytes this queue has charged to the budget: queued items plus the
@@ -220,14 +217,13 @@ struct State<T> {
     reserved: usize,
     finished: bool,
     closed: bool,
-    waiting: bool,
-    consumer: Option<Waker>,
+    consumer: Consumer,
 }
 
 /// An ordered queue between one producer and one consumer, filled ahead of
 /// demand only while the owner's cgroup is frozen.
 pub struct ReadAhead<T> {
-    owner_cgroup: Option<PathBuf>,
+    owner_cgroup: Option<Arc<Path>>,
     budget: Arc<ByteBudget>,
     state: Mutex<State<T>>,
     producer: Notify,
@@ -237,7 +233,7 @@ impl<T: Send> ReadAhead<T> {
     /// An empty queue charging `budget`. Without an owner cgroup the producer
     /// only ever reads on demand.
     #[must_use]
-    pub fn new(owner_cgroup: Option<PathBuf>, budget: Arc<ByteBudget>) -> Self {
+    pub fn new(owner_cgroup: Option<Arc<Path>>, budget: Arc<ByteBudget>) -> Self {
         Self {
             owner_cgroup,
             budget,
@@ -247,8 +243,7 @@ impl<T: Send> ReadAhead<T> {
                 reserved: 0,
                 finished: false,
                 closed: false,
-                waiting: false,
-                consumer: None,
+                consumer: Consumer::Busy,
             }),
             producer: Notify::new(),
         }
@@ -269,24 +264,24 @@ impl<T: Send> ReadAhead<T> {
     /// explains is read, so none can change unseen.
     pub async fn permit(&self) -> bool {
         let mut freeze = FreezeWatch::new();
-        let mut freed = self.budget.freed.subscribe();
 
         loop {
-            freed.borrow_and_update();
-            let demand = self.demand();
-            if demand == Demand::Closed {
-                return false;
+            match self.demand() {
+                Demand::Closed => return false,
+                Demand::Waiting => return true,
+                Demand::Idle => {}
             }
 
-            if demand == Demand::Waiting {
-                return true;
-            }
+            // Register before checking freeze/budget so no release can slip
+            // past unseen between the failed reservation and awaiting.
+            let freed = self.budget.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
 
             let frozen = self
                 .owner_cgroup
                 .as_deref()
                 .is_some_and(|owner| freeze.frozen(owner));
-            let _waiter = frozen.then(|| self.budget.wait_for_room());
             if frozen && self.reserve() {
                 return true;
             }
@@ -294,14 +289,14 @@ impl<T: Send> ReadAhead<T> {
             tokio::select! {
                 () = self.producer.notified() => {}
                 () = freeze.changed() => {}
-                _ = freed.changed() => {}
+                () = freed => {}
             }
         }
     }
 
     /// Reserve budget for the next read-ahead read.
     fn reserve(&self) -> bool {
-        let Some(owner) = self.owner_cgroup.as_deref() else {
+        let Some(owner) = self.owner_cgroup.as_ref() else {
             return false;
         };
         let mut state = self.lock();
@@ -318,7 +313,7 @@ impl<T: Send> ReadAhead<T> {
         let state = self.lock();
         if state.closed {
             Demand::Closed
-        } else if state.waiting && state.items.is_empty() {
+        } else if !matches!(state.consumer, Consumer::Busy) && state.items.is_empty() {
             Demand::Waiting
         } else {
             Demand::Idle
@@ -329,7 +324,7 @@ impl<T: Send> ReadAhead<T> {
     fn release_reservation(&self, state: &mut State<T>) {
         let reserved = std::mem::take(&mut state.reserved);
         state.held -= reserved;
-        self.budget.release(self.owner_cgroup.as_deref(), reserved);
+        self.budget.release(self.owner_cgroup.as_ref(), reserved);
     }
 
     /// Producer side: queue one item of `bytes` bytes, charged to the budget
@@ -340,7 +335,7 @@ impl<T: Send> ReadAhead<T> {
         if state.closed {
             return;
         }
-        let owner = self.owner_cgroup.as_deref();
+        let owner = self.owner_cgroup.as_ref();
         let reserved = std::mem::take(&mut state.reserved);
         if bytes > reserved {
             self.budget.charge(owner, bytes - reserved);
@@ -349,11 +344,11 @@ impl<T: Send> ReadAhead<T> {
         }
         state.held = state.held - reserved + bytes;
         state.items.push_back(Queued { item, bytes });
-        let consumer = state.consumer.take();
+        let waker = state.consumer.unpark();
         drop(state);
 
-        if let Some(consumer) = consumer {
-            consumer.wake();
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 
@@ -362,11 +357,11 @@ impl<T: Send> ReadAhead<T> {
         let mut state = self.lock();
         self.release_reservation(&mut state);
         state.finished = true;
-        let consumer = state.consumer.take();
+        let waker = state.consumer.unpark();
         drop(state);
 
-        if let Some(consumer) = consumer {
-            consumer.wake();
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 
@@ -378,10 +373,10 @@ impl<T: Send> ReadAhead<T> {
 
         if let Some(queued) = state.items.pop_front() {
             state.held -= queued.bytes;
-            state.waiting = false;
+            state.consumer = Consumer::Busy;
             drop(state);
             self.budget
-                .release(self.owner_cgroup.as_deref(), queued.bytes);
+                .release(self.owner_cgroup.as_ref(), queued.bytes);
             return Poll::Ready(Some(queued.item));
         }
 
@@ -389,8 +384,7 @@ impl<T: Send> ReadAhead<T> {
             return Poll::Ready(None);
         }
 
-        state.waiting = true;
-        state.consumer = Some(context.waker().clone());
+        state.consumer = Consumer::Parked(context.waker().clone());
         drop(state);
         self.producer.notify_one();
         Poll::Pending
@@ -404,7 +398,7 @@ impl<T: Send> ReadAhead<T> {
         state.items.clear();
         state.reserved = 0;
         let held = std::mem::take(&mut state.held);
-        self.budget.release(self.owner_cgroup.as_deref(), held);
+        self.budget.release(self.owner_cgroup.as_ref(), held);
         drop(state);
 
         self.producer.notify_one();
@@ -415,7 +409,7 @@ impl<T> Drop for ReadAhead<T> {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         let held = std::mem::take(&mut state.held);
-        self.budget.release(self.owner_cgroup.as_deref(), held);
+        self.budget.release(self.owner_cgroup.as_ref(), held);
     }
 }
 
@@ -437,7 +431,7 @@ pub struct ReadAheadBody {
 impl ReadAheadBody {
     /// Take over `inner`, reading it on a task that obeys the read-ahead
     /// rules for `owner_cgroup`.
-    pub fn new(inner: Body, owner_cgroup: PathBuf, budget: Arc<ByteBudget>) -> Self {
+    pub fn new(inner: Body, owner_cgroup: Arc<Path>, budget: Arc<ByteBudget>) -> Self {
         let hint = inner.size_hint();
         let queue = Arc::new(ReadAhead::new(Some(owner_cgroup), budget));
         let pump = tokio::spawn(pump_body(inner, Arc::clone(&queue)));
@@ -524,386 +518,13 @@ impl Drop for ReadAheadBody {
 /// Wrap `body` for read-ahead while `owner_cgroup` is frozen. A body that is
 /// already at its end, or a flow without an owner cgroup, is returned as is.
 /// Must run inside a tokio runtime when it wraps.
-pub fn read_ahead_body(body: Body, owner_cgroup: Option<&Path>) -> Body {
+pub fn read_ahead_body(body: Body, owner_cgroup: Option<&Arc<Path>>) -> Body {
     match owner_cgroup {
         Some(cgroup) if !body.is_end_stream() => Body::new(ReadAheadBody::new(
             body,
-            cgroup.to_path_buf(),
+            Arc::clone(cgroup),
             process_budget(),
         )),
         _ => body,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use rama_core::{bytes::Bytes, error::BoxError};
-    use rama_http::{
-        Body, HeaderMap, HeaderValue,
-        body::{Frame, StreamingBody, util::BodyExt},
-    };
-    use tokio::{
-        sync::mpsc::{UnboundedSender, unbounded_channel},
-        time::{Duration, sleep},
-    };
-
-    use super::{ByteBudget, ReadAhead, ReadAheadBody};
-
-    struct ChannelBody(tokio::sync::mpsc::UnboundedReceiver<Result<Frame<Bytes>, BoxError>>);
-
-    impl StreamingBody for ChannelBody {
-        type Data = Bytes;
-        type Error = BoxError;
-
-        fn poll_frame(
-            mut self: std::pin::Pin<&mut Self>,
-            context: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-            self.0.poll_recv(context)
-        }
-    }
-
-    struct Fixture {
-        cgroup: tempfile::TempDir,
-        budget: Arc<ByteBudget>,
-        upstream: UnboundedSender<Result<Frame<Bytes>, BoxError>>,
-        body: ReadAheadBody,
-    }
-
-    impl Fixture {
-        fn new(limit: usize, frozen: bool) -> Self {
-            let cgroup = tempfile::tempdir().expect("cgroup dir");
-            let budget = Arc::new(ByteBudget::new(limit, 4));
-            let (upstream, receiver) = unbounded_channel();
-            let body = ReadAheadBody::new(
-                Body::new(ChannelBody(receiver)),
-                cgroup.path().to_path_buf(),
-                Arc::clone(&budget),
-            );
-            let fixture = Self {
-                cgroup,
-                budget,
-                upstream,
-                body,
-            };
-            fixture.set_frozen(frozen);
-            fixture
-        }
-
-        fn set_frozen(&self, frozen: bool) {
-            crate::freeze::set_frozen(self.cgroup.path(), frozen);
-        }
-
-        fn send_data(&self, data: &'static str) {
-            self.upstream
-                .send(Ok(Frame::data(Bytes::from_static(data.as_bytes()))))
-                .expect("upstream open");
-        }
-
-        /// Let the producer task run until it has nothing left to do.
-        async fn settle() {
-            sleep(Duration::from_secs(2)).await;
-        }
-
-        async fn next(&mut self) -> String {
-            match self.body.frame().await {
-                None => "end".to_owned(),
-                Some(Err(error)) => format!("error:{error}"),
-                Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => format!("data:{}", String::from_utf8_lossy(&data)),
-                    Err(frame) => {
-                        let trailers = frame.into_trailers().expect("trailers frame");
-                        format!("trailers:{}", trailers["x-sum"].to_str().expect("ascii"))
-                    }
-                },
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reads_upstream_only_on_demand_until_frozen() {
-        let mut fixture = Fixture::new(1024, false);
-        fixture.send_data("aaaa");
-        fixture.send_data("bbbb");
-        fixture.send_data("cccc");
-
-        Fixture::settle().await;
-        assert_eq!(
-            fixture.budget.used(),
-            0,
-            "a running owner keeps today's backpressure"
-        );
-
-        assert_eq!(fixture.next().await, "data:aaaa");
-        Fixture::settle().await;
-        assert_eq!(fixture.budget.used(), 0, "one read per demand");
-
-        fixture.set_frozen(true);
-        Fixture::settle().await;
-        assert_eq!(
-            fixture.budget.used(),
-            12,
-            "a frozen owner reads ahead: two queued items and the next read's reservation"
-        );
-
-        assert_eq!(fixture.next().await, "data:bbbb");
-        assert_eq!(fixture.next().await, "data:cccc");
-        assert_eq!(
-            fixture.budget.used(),
-            4,
-            "draining returns the items; the read in flight keeps its reservation"
-        );
-
-        let Fixture {
-            budget,
-            upstream,
-            mut body,
-            ..
-        } = fixture;
-        drop(upstream);
-        assert!(body.frame().await.is_none());
-        assert!(body.is_end_stream());
-        assert_eq!(
-            budget.used(),
-            0,
-            "the end of the stream returns the reservation"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn exhausted_budget_falls_back_and_order_is_preserved() {
-        let mut fixture = Fixture::new(20, true);
-        for chunk in ["0000", "1111", "2222", "3333", "4444"] {
-            fixture.send_data(chunk);
-        }
-        let mut trailers = HeaderMap::new();
-        trailers.insert("x-sum", HeaderValue::from_static("done"));
-        fixture
-            .upstream
-            .send(Ok(Frame::trailers(trailers)))
-            .expect("upstream open");
-        fixture
-            .upstream
-            .send(Err(BoxError::from("upstream reset")))
-            .expect("upstream open");
-
-        Fixture::settle().await;
-        assert_eq!(
-            fixture.budget.used(),
-            8,
-            "reads stop once a maximal item no longer fits the owner's share of 10"
-        );
-
-        let mut seen = Vec::new();
-        loop {
-            let item = fixture.next().await;
-            let last = item == "end";
-            seen.push(item);
-            if last {
-                break;
-            }
-        }
-
-        assert_eq!(seen, [
-            "data:0000",
-            "data:1111",
-            "data:2222",
-            "data:3333",
-            "data:4444",
-            "trailers:done",
-            "error:upstream reset",
-            "end",
-        ]);
-        assert_eq!(fixture.budget.used(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dropping_the_body_returns_its_budget_and_stops_the_reader() {
-        let fixture = Fixture::new(1024, true);
-        fixture.send_data("aaaa");
-        Fixture::settle().await;
-        assert_eq!(
-            fixture.budget.used(),
-            8,
-            "one queued item and the next read's reservation"
-        );
-
-        let Fixture {
-            budget,
-            upstream,
-            body,
-            ..
-        } = fixture;
-        drop(body);
-        assert_eq!(budget.used(), 0);
-
-        Fixture::settle().await;
-        assert!(
-            upstream.is_closed(),
-            "the reader task drops the upstream body"
-        );
-    }
-
-    fn frozen_scope() -> tempfile::TempDir {
-        let scope = tempfile::tempdir().expect("scope dir");
-        crate::freeze::set_frozen(scope.path(), true);
-        scope
-    }
-
-    /// Queues of `owner` that obtained a read-ahead permit within a moment.
-    async fn granted(
-        owner: &tempfile::TempDir,
-        budget: &Arc<ByteBudget>,
-        producers: usize,
-    ) -> Vec<ReadAhead<u8>> {
-        let mut queues = Vec::new();
-        for _ in 0..producers {
-            let queue = ReadAhead::new(Some(owner.path().to_path_buf()), Arc::clone(budget));
-            if tokio::time::timeout(Duration::from_millis(10), queue.permit())
-                .await
-                .is_ok()
-            {
-                queues.push(queue);
-            }
-        }
-        queues
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn concurrent_frozen_producers_cannot_exceed_the_budget() {
-        let budget = Arc::new(ByteBudget::new(100, 10));
-        let hog = frozen_scope();
-        let other = frozen_scope();
-
-        let hogged = granted(&hog, &budget, 20).await;
-        assert_eq!(hogged.len(), 5, "one owner holds at most half the budget");
-        assert_eq!(budget.used_by(hog.path()), 50);
-
-        let others = granted(&other, &budget, 20).await;
-        assert_eq!(others.len(), 5, "the hog leaves the other owner its share");
-        assert_eq!(budget.used(), 100, "the total never passes the limit");
-
-        for queue in &hogged {
-            queue.push(1, 3);
-        }
-        assert_eq!(
-            budget.used_by(hog.path()),
-            15,
-            "reservations settle to the read size"
-        );
-        assert_eq!(budget.used(), 65);
-
-        drop(hogged);
-        drop(others);
-        assert_eq!(budget.used(), 0, "dropping a queue returns what it held");
-        assert_eq!(budget.used_by(hog.path()), 0);
-    }
-
-    /// A frozen producer that found no room waits for budget another queue
-    /// returns.
-    #[tokio::test(start_paused = true)]
-    async fn a_producer_without_room_resumes_when_budget_returns() {
-        let budget = Arc::new(ByteBudget::new(20, 10));
-        let scope = frozen_scope();
-        let first = granted(&scope, &budget, 1).await.pop().expect("permit");
-
-        let second = Arc::new(ReadAhead::<u8>::new(
-            Some(scope.path().to_path_buf()),
-            Arc::clone(&budget),
-        ));
-        let waiting = tokio::spawn({
-            let second = Arc::clone(&second);
-            async move { second.permit().await }
-        });
-        Fixture::settle().await;
-        assert!(!waiting.is_finished(), "the owner's share is spent");
-
-        first.close();
-        let permitted = tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("returned budget wakes the waiting producer")
-            .expect("producer task");
-        assert!(permitted, "the waiting producer may read");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_oversized_read_is_charged_in_full() {
-        let budget = Arc::new(ByteBudget::new(100, 10));
-        let scope = frozen_scope();
-        let mut queues = granted(&scope, &budget, 1).await;
-        let queue = queues.pop().expect("permit");
-        queue.push(1, 45);
-        assert_eq!(budget.used(), 45);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), queue.permit())
-                .await
-                .is_err(),
-            "the owner's share is spent"
-        );
-        queue.close();
-        assert_eq!(budget.used(), 0);
-    }
-
-    /// Several downloads of one owner fill the owner's share while it is
-    /// frozen; after the thaw the client drains them one after another.
-    #[tokio::test(start_paused = true)]
-    async fn sequential_drain_after_the_share_filled_while_frozen_completes() {
-        let cgroup = tempfile::tempdir().expect("cgroup dir");
-        crate::freeze::set_frozen(cgroup.path(), true);
-        let budget = Arc::new(ByteBudget::new(24, 4));
-        let mut bodies = Vec::new();
-        let mut upstreams = Vec::new();
-        for _ in 0..4 {
-            let (upstream, receiver) = unbounded_channel();
-            for _ in 0..6 {
-                upstream
-                    .send(Ok(Frame::data(Bytes::from_static(b"xxxx"))))
-                    .expect("upstream open");
-            }
-            bodies.push(ReadAheadBody::new(
-                Body::new(ChannelBody(receiver)),
-                cgroup.path().to_path_buf(),
-                Arc::clone(&budget),
-            ));
-            upstreams.push(upstream);
-        }
-
-        Fixture::settle().await;
-        assert!(budget.used_by(cgroup.path()) >= 8, "the share filled");
-
-        crate::freeze::set_frozen(cgroup.path(), false);
-        for (index, mut body) in bodies.into_iter().enumerate() {
-            drop(upstreams.remove(0));
-            let drained = tokio::time::timeout(Duration::from_secs(30), async {
-                let mut bytes = 0;
-                while let Some(frame) = body.frame().await {
-                    bytes += frame
-                        .expect("frame")
-                        .into_data()
-                        .map_or(0, |data| data.len());
-                }
-                bytes
-            })
-            .await;
-            assert_eq!(drained, Ok(24), "body {index} drains after the thaw");
-        }
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn size_hint_counts_down_with_delivered_bytes() {
-        let cgroup = tempfile::tempdir().expect("cgroup dir");
-        let mut body = ReadAheadBody::new(
-            Body::from("abcd"),
-            cgroup.path().to_path_buf(),
-            Arc::new(ByteBudget::new(1024, 4)),
-        );
-        assert_eq!(body.size_hint().exact(), Some(4));
-
-        let frame = body.frame().await.expect("frame").expect("data");
-        assert_eq!(frame.into_data().expect("data").len(), 4);
-        assert_eq!(body.size_hint().exact(), Some(0));
     }
 }

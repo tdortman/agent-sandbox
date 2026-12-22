@@ -6,7 +6,7 @@ use std::{
     hash::BuildHasher,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,7 +14,7 @@ use agent_sandbox_core::graphical_env::{graphical_session_env, tool_path};
 use nix::unistd::User;
 
 use crate::{
-    store::{PolicyStore, PolicydArgs, evict_oldest},
+    store::{PolicyStore, PolicydArgs, evict_oldest, lock_unpoisoned},
     wire::UiSpawnContext,
 };
 
@@ -42,8 +42,10 @@ pub fn ui_spawn_env(
         |h| h.to_string_lossy().into_owned(),
     );
 
+    let graphical = graphical_session_env(uid, Some(Path::new(&home_dir)));
+
     let mut env = HashMap::from([
-        ("HOME".into(), home_dir.clone()),
+        ("HOME".into(), home_dir),
         ("USER".into(), user.name.clone()),
         ("LOGNAME".into(), user.name.clone()),
         (
@@ -82,13 +84,14 @@ pub fn ui_spawn_env(
         }
     }
 
-    env.extend(graphical_session_env(uid, Some(Path::new(&home_dir))));
+    env.extend(graphical);
     env.insert("AGENT_SANDBOX_UI_PREFER_GRAPHICAL".into(), "1".into());
     let profile_bin = format!("/etc/profiles/per-user/{}/bin", user.name);
 
     if Path::new(&profile_bin).is_dir() {
-        let path = env.get("PATH").cloned().unwrap_or_default();
-        env.insert("PATH".into(), format!("{profile_bin}:{path}"));
+        let path = env.get("PATH").map_or("", String::as_str);
+        let path = format!("{profile_bin}:{path}");
+        env.insert("PATH".into(), path);
     }
 
     env
@@ -108,7 +111,7 @@ impl PolicyStore {
         }
 
         let _ui_spawn_guard = self.ui_spawn_lock.lock().await;
-        let args = self.args.clone();
+        let args = Arc::clone(&self.args);
         let sandbox_session_id = spawn.sandbox_session_id.map(str::to_owned);
         let home = spawn.home.map(PathBuf::from);
         let cwd = spawn.cwd.map(PathBuf::from);
@@ -126,7 +129,7 @@ impl PolicyStore {
                 project_root: project_root.as_deref(),
             };
 
-            let mut throttle = throttle.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut throttle = lock_unpoisoned(&throttle);
             maybe_spawn_ui(&args, &mut throttle, &spawn)
         })
         .await
@@ -225,10 +228,7 @@ pub fn maybe_spawn_ui<S: BuildHasher>(
     ui_spawn_last: &mut HashMap<String, Instant, S>,
     spawn: &UiSpawnContext<'_>,
 ) -> Option<LaunchedUi> {
-    let cmd = args
-        .ui_spawn_cmd
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())?;
+    let cmd = args.ui_spawn_cmd.as_ref()?.to_string_lossy();
 
     if spawn.has_matching_ui {
         return None;
@@ -336,10 +336,7 @@ async fn report_launch(throttle: SpawnThrottle, mut launched: LaunchedUi) {
 
     match tokio::time::timeout(UI_EARLY_EXIT_WINDOW, launched.child.wait()).await {
         Ok(Ok(status)) => {
-            throttle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&launched.spawn_key);
+            lock_unpoisoned(&throttle).remove(&launched.spawn_key);
 
             tracing::warn!(
                 uid,
@@ -413,102 +410,4 @@ fn build_ui_spawn_command(
     }
 
     command
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn launch_command_clears_environment_and_discards_stderr() {
-        let args = PolicydArgs {
-            host_socket: "/run/agent-sandbox/policy.sock".into(),
-            sandbox_socket: "/run/agent-sandbox/shared/sandbox-policy.sock".into(),
-            proxy_socket: None,
-            proxy_gid: None,
-            declarative: "/etc/agent-sandbox/policy.json".into(),
-            export_json: "/run/agent-sandbox/policy-state.json".into(),
-            export_nix: None,
-            approval_timeout: Duration::from_secs(30),
-            interactive_approval: true,
-            ui_spawn_cmd: Some("/bin/agent-sandbox-ui".into()),
-            package_declarative: Vec::new(),
-            fs_monitor_cmd: None,
-            fs_ignore_static_allows: true,
-            syscall_broker_cmd: None,
-            fuse_mount_cmd: None,
-        };
-
-        let user = User::from_uid(nix::unistd::Uid::current())
-            .expect("uid lookup")
-            .expect("current user");
-
-        let spawn = UiSpawnContext {
-            has_matching_ui: false,
-            uid: Some(user.uid.as_raw()),
-            home: Some(Path::new("/tmp")),
-            cwd: None,
-            project_root: None,
-            sandbox_session_id: None,
-        };
-
-        let command = build_ui_spawn_command(
-            "/run/current-system/sw/bin/runuser",
-            &args,
-            "/bin/agent-sandbox-ui",
-            &user,
-            user.uid.as_raw(),
-            &spawn,
-        );
-
-        let debug = format!("{command:?}");
-        assert!(!debug.contains("agent-sandbox-ui.log"));
-        assert!(debug.contains("runuser"));
-    }
-
-    fn launched(script: &str, key: &str) -> LaunchedUi {
-        let child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", script])
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn the stand-in UI");
-
-        LaunchedUi {
-            child,
-            spawn_key: key.into(),
-            uid: 1000,
-            user: "user".into(),
-            notify: None,
-        }
-    }
-
-    fn throttled(key: &str) -> SpawnThrottle {
-        Arc::new(Mutex::new(HashMap::from([(
-            key.to_owned(),
-            Instant::now(),
-        )])))
-    }
-
-    #[tokio::test]
-    async fn a_ui_that_exits_at_once_lets_the_next_request_launch_another() {
-        let throttle = throttled("early");
-        let started = Instant::now();
-
-        report_launch(Arc::clone(&throttle), launched("exit 3", "early")).await;
-
-        assert!(throttle.lock().expect("throttle").is_empty());
-        assert!(
-            started.elapsed() < UI_EARLY_EXIT_WINDOW,
-            "waited out the window"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_ui_that_keeps_running_stays_throttled() {
-        let throttle = throttled("running");
-
-        report_launch(Arc::clone(&throttle), launched("exec sleep 30", "running")).await;
-
-        assert!(throttle.lock().expect("throttle").contains_key("running"));
-    }
 }

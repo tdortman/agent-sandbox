@@ -8,7 +8,8 @@
 use std::{
     env,
     ffi::{CStr, CString, OsString},
-    io::{Read, Write},
+    fmt,
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::ffi::OsStrExt,
@@ -16,7 +17,11 @@ use std::{
     process,
 };
 
-use agent_sandbox_syscall::{build_filter, default_syscalls, syscalls_without_filesystem};
+use agent_sandbox_syscall::{
+    build_filter, default_syscalls,
+    floor::{FileCreation, restrict_self},
+    syscalls_without_filesystem,
+};
 use agent_sandbox_sysutil::{install_seccomp_notify, pidfd_getfd, pidfd_open, pre_exec_fork};
 use nix::{
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
@@ -39,20 +44,20 @@ Everything after the flags is forwarded verbatim to COMMAND.
 The broker uses AGENT_SANDBOX_POLICY_SOCKET when set.
 ";
 
-fn die(msg: &str) -> ! {
-    eprintln!(
-        "agent-sandbox-syscall-arm: {msg}: {}",
-        std::io::Error::last_os_error()
-    );
+/// Exit with a diagnostic. Stderr's reader may be gone, so a failed write is
+/// ignored and the exit code still reports the failure.
+fn fail(message: fmt::Arguments<'_>, code: i32) -> ! {
+    let _ = writeln!(io::stderr(), "agent-sandbox-syscall-arm: {message}");
+    process::exit(code);
+}
 
-    process::exit(1);
+fn die(msg: &str) -> ! {
+    let error = io::Error::last_os_error();
+    fail(format_args!("{msg}: {error}"), 1);
 }
 
 fn cstring(bytes: &[u8]) -> CString {
-    CString::new(bytes).unwrap_or_else(|_| {
-        eprintln!("agent-sandbox-syscall-arm: argument contains interior NUL");
-        process::exit(1);
-    })
+    CString::new(bytes).unwrap_or_else(|_| fail(format_args!("argument contains interior NUL"), 1))
 }
 
 fn policy_socket() -> String {
@@ -66,9 +71,13 @@ fn install_filter(include_filesystem: bool) -> OwnedFd {
 
     // The broker continues syscalls whose pointer arguments the tracee can
     // rewrite afterwards; the floor keeps those away from gated targets.
-    if let Err(err) = agent_sandbox_syscall::floor::restrict_self(policy_socket().as_ref()) {
-        eprintln!("agent-sandbox-syscall-arm: Landlock floor failed: {err}");
-        process::exit(1);
+    let creation = if include_filesystem {
+        FileCreation::Broker
+    } else {
+        FileCreation::Tracee
+    };
+    if let Err(err) = restrict_self(policy_socket().as_ref(), creation) {
+        fail(format_args!("Landlock floor failed: {err}"), 1);
     }
 
     let syscalls = if include_filesystem {
@@ -77,7 +86,7 @@ fn install_filter(include_filesystem: bool) -> OwnedFd {
         syscalls_without_filesystem()
     };
 
-    let filter = build_filter(&syscalls);
+    let filter = build_filter(&syscalls, creation);
 
     // `seccompiler::BpfProgram` is `Vec<seccompiler::sock_filter>`. The
     // seccomp syscall takes a `*mut libc::sock_filter`, both struct types
@@ -108,7 +117,7 @@ fn exec_command(os_args: &[OsString]) -> ! {
     die("execvp command failed");
 }
 
-fn exec_broker(listener_fd: &impl AsRawFd, child_pid: Pid) -> ! {
+fn exec_broker(listener_fd: &impl AsRawFd, child_pid: Pid, include_filesystem: bool) -> ! {
     let broker = cstring(b"agent-sandbox-syscall-broker");
     let fd_arg = listener_fd.as_raw_fd().to_string();
     let child_arg = child_pid.as_raw().to_string();
@@ -128,6 +137,10 @@ fn exec_broker(listener_fd: &impl AsRawFd, child_pid: Pid) -> ! {
     if let Ok(session) = env::var("AGENT_SANDBOX_SESSION_ID") {
         broker_args.push(cstring(b"--sandbox-session-id"));
         broker_args.push(cstring(session.as_bytes()));
+    }
+
+    if include_filesystem {
+        broker_args.push(cstring(b"--filesystem"));
     }
 
     let cstr_refs: Vec<&CStr> = broker_args.iter().map(CString::as_c_str).collect();
@@ -159,12 +172,12 @@ fn main() {
     }
 
     if command.is_empty() {
-        eprintln!(
-            "agent-sandbox-syscall-arm: missing command\n\nUSAGE:\nagent-sandbox-syscall-arm [--] \
-             <command> [args...]"
+        fail(
+            format_args!(
+                "missing command\n\nUSAGE:\nagent-sandbox-syscall-arm [--] <command> [args...]"
+            ),
+            2,
         );
-
-        process::exit(2);
     }
 
     let (read_end, write_end) = pipe2(OFlag::O_CLOEXEC).unwrap_or_else(|_| die("pipe2 failed"));
@@ -189,83 +202,38 @@ fn main() {
 
         ForkResult::Parent { child } => {
             drop(write_end);
-            StoppedChild { child, read_end }
-                .read_listener_ref()
-                .extract_listener()
-                .exec_broker();
-        }
-    }
-}
-
-struct StoppedChild {
-    child: Pid,
-    read_end: std::os::fd::OwnedFd,
-}
-
-struct ListenerRef {
-    child: Pid,
-    listener_fd_number: i32,
-}
-
-struct ExtractedListener {
-    child: Pid,
-    listener_fd: std::os::fd::OwnedFd,
-}
-
-impl StoppedChild {
-    fn read_listener_ref(self) -> ListenerRef {
-        let mut pipe = std::fs::File::from(self.read_end);
-        let mut text = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            pipe.read_exact(&mut byte)
-                .unwrap_or_else(|_| die("reading listener fd from handoff pipe failed"));
-            if byte[0] == b'\n' {
-                break;
+            let mut pipe = std::fs::File::from(read_end);
+            let mut text = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                pipe.read_exact(&mut byte)
+                    .unwrap_or_else(|_| die("reading listener fd from handoff pipe failed"));
+                if byte[0] == b'\n' {
+                    break;
+                }
+                text.push(byte[0]);
+                if text.len() > 11 {
+                    die("listener fd on handoff pipe was not a decimal integer");
+                }
             }
-            text.push(byte[0]);
-            if text.len() > 11 {
-                die("listener fd on handoff pipe was not a decimal integer");
+            let listener_fd_number: i32 = std::str::from_utf8(&text)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or_else(|| die("listener fd on handoff pipe was not a decimal integer"));
+            let child_pid = u32::try_from(child.as_raw())
+                .unwrap_or_else(|_| fail(format_args!("child pid out of range"), 1));
+            let pidfd = pidfd_open(child_pid).unwrap_or_else(|_| die("pidfd_open child failed"));
+            let listener_fd = pidfd_getfd(&pidfd, listener_fd_number)
+                .unwrap_or_else(|_| die("pidfd_getfd listener fd failed"));
+            if let Ok(flags) = fcntl(&listener_fd, FcntlArg::F_GETFD) {
+                let _ = fcntl(
+                    &listener_fd,
+                    FcntlArg::F_SETFD(FdFlag::from_bits_truncate(flags) & !FdFlag::FD_CLOEXEC),
+                );
             }
+            // Do NOT SIGCONT the child here; the broker SIGCONTs on its first
+            // notification loop iteration so no early syscall hits ENOSYS.
+            exec_broker(&listener_fd, child, include_filesystem);
         }
-        let listener_fd_number: i32 = std::str::from_utf8(&text)
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| die("listener fd on handoff pipe was not a decimal integer"));
-        ListenerRef {
-            child: self.child,
-            listener_fd_number,
-        }
-    }
-}
-
-impl ListenerRef {
-    fn extract_listener(self) -> ExtractedListener {
-        let child_pid = u32::try_from(self.child.as_raw()).unwrap_or_else(|_| {
-            eprintln!("agent-sandbox-syscall-arm: child pid out of range");
-            process::exit(1);
-        });
-        let pidfd = pidfd_open(child_pid).unwrap_or_else(|_| die("pidfd_open child failed"));
-        let listener_fd = pidfd_getfd(&pidfd, self.listener_fd_number)
-            .unwrap_or_else(|_| die("pidfd_getfd listener fd failed"));
-
-        if let Ok(flags) = fcntl(&listener_fd, FcntlArg::F_GETFD) {
-            let _ = fcntl(
-                &listener_fd,
-                FcntlArg::F_SETFD(FdFlag::from_bits_truncate(flags) & !FdFlag::FD_CLOEXEC),
-            );
-        }
-        ExtractedListener {
-            child: self.child,
-            listener_fd,
-        }
-    }
-}
-
-impl ExtractedListener {
-    fn exec_broker(self) -> ! {
-        // Do NOT SIGCONT the child here; the broker SIGCONTs on its first
-        // notification loop iteration so no early syscall hits ENOSYS.
-        exec_broker(&self.listener_fd, self.child);
     }
 }

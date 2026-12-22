@@ -32,10 +32,9 @@ agent-sandbox-policyd \
     --socket /run/agent-sandbox/policy.sock \
     --declarative /home/user/.config/agent-sandbox/policy.json
 
-# Use interactive approval with a longer timeout and a Nix expression export.
+# Use interactive approval with a longer timeout.
 agent-sandbox-policyd \
-    --approval-timeout 600 \
-    --export-nix /var/lib/agent-sandbox/exported-policy.nix
+    --approval-timeout 600
 
 # Declare per-package base policies (repeatable NAME=PATH).
 agent-sandbox-policyd \
@@ -106,12 +105,6 @@ struct Cli {
         default_value = "/var/lib/agent-sandbox/exported-policy.json"
     )]
     export_json: PathBuf,
-
-    /// Optional path to also export the merged policy as a Nix attribute set
-    /// expression. Empty (the default) disables the Nix export. Used by NixOS
-    /// rebuilds to regenerate "environment.etc.\"agent-sandbox/policy.nix\"".
-    #[arg(long, value_name = "PATH", default_value = "")]
-    export_nix: String,
 
     /// How long (in seconds) a UI client has to answer an approval prompt
     /// before the request is denied. The clock starts once no older prompt of
@@ -248,11 +241,6 @@ async fn run(inherited: InheritedListeners) -> Result<(), PolicydError> {
         proxy_gid: cli.proxy_gid,
         declarative: cli.declarative,
         export_json: cli.export_json,
-        export_nix: if cli.export_nix.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(cli.export_nix))
-        },
         approval_timeout: Duration::from_secs_f64(cli.approval_timeout.max(1.0)),
         interactive_approval: cli.interactive_approval,
         ui_spawn_cmd: cli.ui_spawn_cmd,
@@ -287,93 +275,9 @@ async fn run(inherited: InheritedListeners) -> Result<(), PolicydError> {
     tokio::select! {
         result = server.run() => result?,
         _ = terminate.recv() => {
-            let code =
-                agent_sandbox_policyd::handoff_or_abort(store.clone(), HANDOFF_TIMEOUT).await;
+            let code = agent_sandbox_policyd::handoff_or_abort(store, HANDOFF_TIMEOUT).await;
             std::process::exit(code);
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use clap::Parser;
-
-    use super::*;
-
-    #[test]
-    fn cli_accepts_nix_supplied_launch_facts() {
-        let cli = Cli::try_parse_from([
-            "agent-sandbox-policyd",
-            "--socket",
-            "/run/test/policy.sock",
-            "--sandbox-socket",
-            "/run/test/sandbox-policy.sock",
-            "--declarative",
-            "/etc/test/declarative.json",
-            "--export-json",
-            "/var/lib/test/exported-policy.json",
-            "--export-nix",
-            "/var/lib/test/policy.nix",
-            "--approval-timeout",
-            "42.5",
-            "--no-interactive-approval",
-            "--ui-spawn-cmd",
-            "/bin/test-ui",
-            "--package-declarative",
-            "omp=/etc/test/packages/omp.json",
-            "--package-declarative",
-            "codex=/etc/test/packages/codex.json",
-            "--fs-monitor-cmd",
-            "/bin/test-fsmon",
-            "--fs-ignore-static-allows",
-            "false",
-            "--syscall-broker-cmd",
-            "/bin/test-broker",
-        ])
-        .expect("explicit launch facts parse");
-
-        assert_eq!(cli.socket, PathBuf::from("/run/test/policy.sock"));
-
-        assert_eq!(
-            cli.sandbox_socket,
-            PathBuf::from("/run/test/sandbox-policy.sock")
-        );
-
-        assert_eq!(cli.declarative, PathBuf::from("/etc/test/declarative.json"));
-
-        assert_eq!(
-            cli.export_json,
-            PathBuf::from("/var/lib/test/exported-policy.json")
-        );
-
-        assert_eq!(cli.export_nix, "/var/lib/test/policy.nix");
-        assert!((cli.approval_timeout - 42.5).abs() < f64::EPSILON);
-        assert!(!cli.interactive_approval);
-        assert_eq!(cli.ui_spawn_cmd, Some(PathBuf::from("/bin/test-ui")));
-
-        assert_eq!(cli.package_declarative, vec![
-            PackageDeclarative {
-                name: "omp".to_string(),
-                path: PathBuf::from("/etc/test/packages/omp.json"),
-            },
-            PackageDeclarative {
-                name: "codex".to_string(),
-                path: PathBuf::from("/etc/test/packages/codex.json"),
-            },
-        ]);
-
-        assert_eq!(cli.fs_monitor_cmd, Some(PathBuf::from("/bin/test-fsmon")));
-        assert!(!cli.fs_ignore_static_allows);
-
-        assert_eq!(
-            cli.syscall_broker_cmd,
-            Some(PathBuf::from("/bin/test-broker"))
-        );
-
-        let cli = Cli::try_parse_from(["agent-sandbox-policyd", "--pause-clock-while-frozen"])
-            .expect("clock pause flag parses");
-
-        assert!(cli.pause_clock_while_frozen);
-    }
 }

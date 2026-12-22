@@ -64,13 +64,10 @@ struct Target {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-
-    let (action, target) = match cli.action {
+    let (action, target) = match Cli::parse().action {
         Command::Mount { target, options } => (Action::Mount { options }, target),
         Command::Unmount { target, lazy } => (Action::Unmount { lazy }, target),
     };
-
     let request = HelperRequest {
         action,
         uid: target.uid,
@@ -78,16 +75,13 @@ fn main() -> ExitCode {
         mountpoint: target.mountpoint,
         refused: RefusedPaths::new(target.refused),
     };
-
     let reply = run(&request, std::io::stdin().as_fd())
         .unwrap_or_else(|err| HelperReply::Refused(err.to_string()));
-
-    match send_reply(std::io::stdout(), &reply) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
+    send_reply(std::io::stdout(), &reply).map_or_else(
+        |err| {
             eprintln!("agent-sandbox-fuse-mount: cannot send reply: {err}");
-
             ExitCode::FAILURE
-        }
-    }
+        },
+        |()| ExitCode::SUCCESS,
+    )
 }

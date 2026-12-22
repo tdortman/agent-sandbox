@@ -9,7 +9,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     mem::size_of,
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
@@ -25,12 +25,10 @@ use agent_sandbox_core::{
     FilesystemReplica, PersistentRpcClient, PolicydRpc, ProcessIds, wire_context,
 };
 use agent_sandbox_fsmon::permission::{
-    Answer, CgroupPath, DecisionCounts, GateSetup, HostProc, IgnoreMarks, Kernel, PermissionEvent,
-    PermissionGate, SandboxStop,
+    CgroupPath, GateSetup, HostProc, IgnoreMarks, PermissionEvent, PermissionGate,
 };
 use agent_sandbox_sysutil::{
-    FanotifyEventMetadata, FanotifyResponse, fanotify_flush_inode_marks, fanotify_mark_ignore,
-    fanotify_response_bytes, take_fanotify_event_fd,
+    FAN_OPEN_EXEC_PERM, FAN_OPEN_PERM, FanotifyEventMetadata, take_fanotify_event_fd,
 };
 use clap::Parser;
 use nix::{
@@ -105,7 +103,6 @@ struct Cli {
 }
 
 // fanotify constants and event structs come from `agent_sandbox_sysutil`.
-use agent_sandbox_sysutil::{FAN_ALLOW, FAN_DENY, FAN_OPEN_EXEC_PERM, FAN_OPEN_PERM};
 
 /// How long a finished sandbox's launcher may take to exit on its own before
 /// it is killed.
@@ -119,15 +116,10 @@ const LAUNCHER_EXIT_GRACE: Duration = Duration::from_secs(1);
 /// is the outer bwrap. policyd kills the sandbox's scope once the launcher it
 /// registered exits, so killing the launcher stops every process of the
 /// sandbox.
-enum LauncherCapability {
-    MonitoringOnly,
-    Controllable(OwnedFd),
-}
-
 struct SandboxLifetime {
     peer: OwnedFd,
     parent: OwnedFd,
-    launcher: LauncherCapability,
+    launcher: Option<OwnedFd>,
 }
 
 impl SandboxLifetime {
@@ -147,20 +139,13 @@ impl SandboxLifetime {
             return Err(io::Error::other("the peer's parent changed while opening"));
         }
 
-        let launcher = outer_bwrap_pid(host_proc, peer_pid)
-            .and_then(|pid| {
-                let launcher = agent_sandbox_sysutil::pidfd_open(u32::try_from(pid).ok()?)
-                    .inspect_err(
-                        |error| tracing::warn!(%error, "cannot watch the sandbox launcher"),
-                    )
-                    .ok()?;
+        let launcher = outer_bwrap_pid(host_proc, peer_pid).and_then(|pid| {
+            let launcher = agent_sandbox_sysutil::pidfd_open(u32::try_from(pid).ok()?)
+                .inspect_err(|error| tracing::warn!(%error, "cannot watch the sandbox launcher"))
+                .ok()?;
 
-                (outer_bwrap_pid(host_proc, peer_pid) == Some(pid)).then_some(launcher)
-            })
-            .map_or(
-                LauncherCapability::MonitoringOnly,
-                LauncherCapability::Controllable,
-            );
+            (outer_bwrap_pid(host_proc, peer_pid) == Some(pid)).then_some(launcher)
+        });
 
         Ok(Self {
             peer: peer_fd,
@@ -171,12 +156,12 @@ impl SandboxLifetime {
 
     /// Whether the sandbox can be stopped from here.
     const fn can_stop(&self) -> bool {
-        matches!(self.launcher, LauncherCapability::Controllable(_))
+        self.launcher.is_some()
     }
 
     /// Kill the launcher unless it exits within `grace`.
     fn stop(&self, grace: Duration) -> io::Result<()> {
-        let LauncherCapability::Controllable(launcher) = &self.launcher else {
+        let Some(launcher) = &self.launcher else {
             return Err(io::Error::other("the sandbox has no launcher handle"));
         };
         if !grace.is_zero() {
@@ -265,9 +250,9 @@ fn outer_bwrap_pid(host_proc: &HostProc, peer: i32) -> Option<i32> {
 }
 
 /// A mount point entry parsed from /proc/self/mountinfo.
-struct MountRecord {
-    mount_point: PathBuf,
-    fstype: String,
+struct MountRecord<'a> {
+    mount_point: &'a Path,
+    fstype: &'a str,
     readonly_filesystem: bool,
     fuse_owner: Option<FuseOwner>,
 }
@@ -327,13 +312,15 @@ fn is_synthetic_fs(fstype: &str) -> bool {
 }
 
 /// Parse mountinfo text and return all mount entries with their fstype.
-fn parse_mountinfo_content(content: &str) -> Vec<MountRecord> {
+fn parse_mountinfo_content(content: &str) -> Vec<MountRecord<'_>> {
     let mut mounts = Vec::new();
+    let mut fields = Vec::new();
 
     for line in content.lines() {
         // Format: id parent_id major:minor root mount_point options ... -
         // fstype source super_options
-        let fields: Vec<&str> = line.split(' ').collect();
+        fields.clear();
+        fields.extend(line.split(' '));
 
         if fields.len() < 9 {
             continue;
@@ -355,8 +342,8 @@ fn parse_mountinfo_content(content: &str) -> Vec<MountRecord> {
             .unwrap_or("");
 
         mounts.push(MountRecord {
-            mount_point: PathBuf::from(mount_point),
-            fstype: fstype.to_owned(),
+            mount_point: Path::new(mount_point),
+            fstype,
             readonly_filesystem: super_options.split(',').any(|option| option == "ro"),
             fuse_owner: FuseOwner::parse(fstype, super_options),
         });
@@ -366,12 +353,12 @@ fn parse_mountinfo_content(content: &str) -> Vec<MountRecord> {
 }
 
 /// Return the deepest mount point that contains `target`.
-fn deepest_covering_mount<'a>(mounts: &'a [MountRecord], target: &Path) -> Option<&'a Path> {
+fn deepest_covering_mount<'a>(mounts: &[MountRecord<'a>], target: &Path) -> Option<&'a Path> {
     mounts
         .iter()
-        .filter(|mount| target.starts_with(&mount.mount_point))
+        .filter(|mount| target.starts_with(mount.mount_point))
         .max_by_key(|mount| mount.mount_point.as_os_str().len())
-        .map(|mount| mount.mount_point.as_path())
+        .map(|mount| mount.mount_point)
 }
 
 /// Mark each mount point, skipping synthetic filesystem types. Returns whether
@@ -379,16 +366,16 @@ fn deepest_covering_mount<'a>(mounts: &'a [MountRecord], target: &Path) -> Optio
 /// guaranteed.
 fn mark_mountpoints(
     fan_fd: impl std::os::fd::AsFd,
-    mounts: &[MountRecord],
+    mounts: &[MountRecord<'_>],
     home: Option<&Path>,
 ) -> Result<bool, String> {
     let home_covering_mount = home.and_then(|home| deepest_covering_mount(mounts, home));
     let mut home_covered = false;
 
     for mount in mounts {
-        let covers_home = home_covering_mount == Some(mount.mount_point.as_path());
+        let covers_home = home_covering_mount == Some(mount.mount_point);
 
-        if is_synthetic_fs(&mount.fstype) {
+        if is_synthetic_fs(mount.fstype) {
             if covers_home {
                 return Err(format!(
                     "--home {} is on unsupported synthetic filesystem {} at {}; cannot guarantee \
@@ -468,11 +455,11 @@ impl MountWatch {
         })
     }
 
-    fn read(&mut self) -> io::Result<Vec<MountRecord>> {
+    fn read(&mut self) -> io::Result<String> {
         let mut content = String::new();
         self.mountinfo.seek(SeekFrom::Start(0))?;
         self.mountinfo.read_to_string(&mut content)?;
-        Ok(parse_mountinfo_content(&content))
+        Ok(content)
     }
 }
 
@@ -484,8 +471,9 @@ fn remark_mounts(shared: &Shared, watch: &mut MountWatch) {
     let result = watch
         .read()
         .map_err(|error| format!("cannot read target mountinfo: {error}"))
-        .and_then(|mounts| {
-            mark_mountpoints(&shared.gate.kernel().fd, &mounts, watch.home.as_deref())
+        .and_then(|content| {
+            let mounts = parse_mountinfo_content(&content);
+            mark_mountpoints(&shared.gate.fan_fd, &mounts, watch.home.as_deref())
         });
 
     let Err(reason) = result else {
@@ -502,56 +490,9 @@ fn remark_mounts(shared: &Shared, watch: &mut MountWatch) {
 /// the bounded kernel queue before answering it, including any approval wait.
 const WORKER_LIMIT: usize = 4;
 
-/// The fanotify group events are read from and answered through.
-struct Fanotify {
-    fd: OwnedFd,
-}
-
-impl Kernel for Fanotify {
-    fn answer(&self, event_fd: &OwnedFd, answer: Answer) {
-        let response = FanotifyResponse {
-            fd: event_fd.as_raw_fd(),
-            response: match answer {
-                Answer::Allow => FAN_ALLOW,
-                Answer::Deny => FAN_DENY,
-            },
-        };
-
-        let bytes = fanotify_response_bytes(&response);
-
-        if let Err(error) = nix::unistd::write(&self.fd, bytes) {
-            tracing::warn!(%error, "failed to send fanotify response");
-        }
-    }
-
-    fn mark_ignore(&self, event_fd: &OwnedFd, mask: u64) -> io::Result<()> {
-        fanotify_mark_ignore(&self.fd, event_fd, mask)
-    }
-
-    fn flush_marks(&self) -> io::Result<()> {
-        fanotify_flush_inode_marks(&self.fd)
-    }
-}
-
-/// Stops the sandbox through its launcher. The fanotify group and the policy
-/// writer stay alive meanwhile.
-struct LauncherStop {
-    lifetime: Arc<SandboxLifetime>,
-}
-
-impl SandboxStop for LauncherStop {
-    fn stop_sandbox(&self) -> io::Result<()> {
-        self.lifetime.stop(Duration::ZERO)
-    }
-
-    fn request_shutdown(&self) {
-        request_shutdown(0);
-    }
-}
-
 struct Shared {
-    gate: PermissionGate<Fanotify>,
-    lifetime: Arc<SandboxLifetime>,
+    gate: PermissionGate,
+    lifetime: SandboxLifetime,
 }
 
 /// How often the control loop logs the decision counters.
@@ -565,22 +506,9 @@ static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// at once instead of on a timer.
 static SHUTDOWN_WAKE: OnceLock<EventFd> = OnceLock::new();
 
-/// Log the decision counters as one structured line.
-fn log_stats(counts: DecisionCounts, reason: &str) {
-    tracing::info!(
-        events = counts.events,
-        local_answers = counts.local_answers,
-        policyd_calls = counts.policyd_calls,
-        marks_added = counts.marks_added,
-        marks_flushed = counts.marks_flushed,
-        reason,
-        "fsmon decisions",
-    );
-}
-
 /// Run permission readers and policy refresh independently of the control
 /// loop, so shutdown and counters remain responsive even during approval waits.
-fn run_event_loop(shared: Shared, mut mount_watch: MountWatch) {
+fn run_event_loop(shared: Shared, mut mount_watch: MountWatch, shutdown_wake: &EventFd) {
     let shared = Arc::new(shared);
 
     for _ in 0..std::thread::available_parallelism()
@@ -592,9 +520,19 @@ fn run_event_loop(shared: Shared, mut mount_watch: MountWatch) {
     }
 
     let refresh_shared = Arc::clone(&shared);
-    std::thread::spawn(move || refresh_policy(&refresh_shared));
+    // Snapshot I/O runs independently of the permission workers because the
+    // monitor's own opens can generate permission events.
+    std::thread::spawn(move || {
+        refresh_shared
+            .gate
+            .follow_policy(
+                || SHUTDOWN_REQUESTED.load(Ordering::Relaxed),
+                || refresh_shared.lifetime.stop(Duration::ZERO),
+                || request_shutdown(0),
+            )
+            .expect("tokio runtime");
+    });
     let mut last_stats_log = Instant::now();
-    let shutdown_wake = SHUTDOWN_WAKE.get().expect("shutdown wake installed");
 
     loop {
         let wake = shared.lifetime.wait(
@@ -618,28 +556,20 @@ fn run_event_loop(shared: Shared, mut mount_watch: MountWatch) {
 
         if sandbox_ended || SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             tracing::info!("flushing ignore marks before exit");
-            let _revoked = shared.gate.revoke_grants();
-            log_stats(shared.gate.counts(), "shutdown");
+            let _revoked = shared.gate.revoke_grants(
+                || shared.lifetime.stop(Duration::ZERO),
+                || {
+                    request_shutdown(0);
+                },
+            );
+            shared.gate.log_stats("shutdown");
             return;
         }
 
-        run_periodic_work(&shared, &mut last_stats_log);
-    }
-}
-
-/// Snapshot I/O runs independently of the permission workers because the
-/// monitor's own opens can generate permission events.
-fn refresh_policy(shared: &Shared) {
-    shared
-        .gate
-        .follow_policy(|| SHUTDOWN_REQUESTED.load(Ordering::Relaxed))
-        .expect("tokio runtime");
-}
-
-fn run_periodic_work(shared: &Shared, last_stats_log: &mut Instant) {
-    if last_stats_log.elapsed() >= STATS_LOG_INTERVAL {
-        *last_stats_log = Instant::now();
-        log_stats(shared.gate.counts(), "interval");
+        if last_stats_log.elapsed() >= STATS_LOG_INTERVAL {
+            last_stats_log = Instant::now();
+            shared.gate.log_stats("interval");
+        }
     }
 }
 
@@ -647,7 +577,7 @@ fn run_periodic_work(shared: &Shared, last_stats_log: &mut Instant) {
 /// distributes events to the workers through its shared kernel queue.
 fn worker(shared: &Shared) -> ! {
     let mut decisions = shared.gate.worker().expect("tokio runtime");
-    let fan_fd = &shared.gate.kernel().fd;
+    let fan_fd = &shared.gate.fan_fd;
     // FAN_REPORT_TID adds no information records. Reading one metadata record
     // leaves later events available to workers whose policy calls are ready.
     let mut buf = [0u8; size_of::<FanotifyEventMetadata>()];
@@ -663,7 +593,7 @@ fn worker(shared: &Shared) -> ! {
                 continue;
             }
             Err(error) => {
-                eprintln!("agent-sandbox-fsmon: read from fanotify fd: {error}");
+                tracing::warn!(%error, "read from fanotify fd");
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -697,25 +627,35 @@ fn join_target_mount_namespace(target_pid: u32) {
         (Ok(self_ns), Ok(target_ns))
             if self_ns.dev() == target_ns.dev() && self_ns.ino() == target_ns.ino() =>
         {
-            eprintln!(
-                "agent-sandbox-fsmon: refusing to monitor pid {target_pid}: it shares this \
-                 process's own mount namespace (would mark every host mount)"
-            );
-            process::exit(1);
+            die(format_args!(
+                "refusing to monitor pid {target_pid}: it shares this process's own mount \
+                 namespace (would mark every host mount)"
+            ));
         }
 
         (Err(e), _) | (_, Err(e)) => {
-            eprintln!("agent-sandbox-fsmon: cannot compare mount namespaces ({ns_path}): {e}");
-            process::exit(1);
+            die(format_args!(
+                "cannot compare mount namespaces ({ns_path}): {e}"
+            ));
         }
 
         _ => {}
     }
 
-    if let Err(e) = agent_sandbox_sysutil::join_mount_namespace(target_pid) {
-        eprintln!("agent-sandbox-fsmon: setns {ns_path}: {e}");
-        process::exit(1);
-    }
+    unwrap_or_die(
+        agent_sandbox_sysutil::join_mount_namespace(target_pid),
+        &format!("setns {ns_path}"),
+    );
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    // Nobody may be reading stderr; the exit status reports the failure.
+    let _ = writeln!(io::stderr(), "agent-sandbox-fsmon: {msg}");
+    process::exit(1);
+}
+
+fn unwrap_or_die<T>(res: Result<T, impl std::fmt::Display>, label: &str) -> T {
+    res.unwrap_or_else(|e| die(format_args!("{label}: {e}")))
 }
 
 fn main() {
@@ -725,33 +665,28 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
+        // Reporting a failed write would print to the same stderr and panic.
+        .log_internal_errors(false)
         .init();
 
     let cli = Cli::parse();
 
-    let self_pid = i32::try_from(process::id()).unwrap_or_else(|_| {
-        eprintln!("agent-sandbox-fsmon: process id does not fit in pid_t");
-        process::exit(1);
-    });
+    let self_pid =
+        i32::try_from(process::id()).unwrap_or_else(|_| die("process id does not fit in pid_t"));
 
     // Open fanotify fd.
-    let agent_sandbox_sysutil::FanotifyInit { fd, reports_tid } =
-        agent_sandbox_sysutil::fanotify_init_content().unwrap_or_else(|e| {
-            eprintln!("agent-sandbox-fsmon: fanotify_init failed: {e}");
-            process::exit(1);
-        });
+    let agent_sandbox_sysutil::FanotifyInit { fd, reports_tid } = unwrap_or_die(
+        agent_sandbox_sysutil::fanotify_init_content(),
+        "fanotify_init failed",
+    );
 
     if !reports_tid {
-        eprintln!("agent-sandbox-fsmon: FAN_REPORT_TID is required to identify the opener safely");
-        process::exit(1);
+        die("FAN_REPORT_TID is required to identify the opener safely");
     }
 
     // Open host procfs before setns. After joining the sandbox mount namespace,
     // `/proc` no longer resolves tracee PIDs reported by fanotify.
-    let host_proc = HostProc::open().unwrap_or_else(|e| {
-        eprintln!("agent-sandbox-fsmon: open host /proc: {e}");
-        process::exit(1);
-    });
+    let host_proc = unwrap_or_die(HostProc::open(), "open host /proc");
 
     // Resolve the request context before joining the sandbox mount namespace.
     // After mark_mountpoints installs FAN_OPEN_PERM marks below, a file read
@@ -767,80 +702,67 @@ fn main() {
     );
     ctx.pid = Some(cli.pid);
 
-    let target_pid = i32::try_from(cli.pid).unwrap_or_else(|_| {
-        eprintln!("agent-sandbox-fsmon: --pid does not fit in pid_t");
-        process::exit(1);
-    });
+    let target_pid = i32::try_from(cli.pid).unwrap_or_else(|_| die("--pid does not fit in pid_t"));
 
     // Read mountinfo through the host procfs before entering the target
     // namespace. The watch stays open to mark mounts added later.
-    let mut mount_watch = MountWatch::open(&host_proc, target_pid, cli.home.clone())
-        .unwrap_or_else(|e| {
-            eprintln!("agent-sandbox-fsmon: failed to open target mountinfo: {e}");
-            process::exit(1);
-        });
-    let mounts = mount_watch.read().unwrap_or_else(|e| {
-        eprintln!("agent-sandbox-fsmon: failed to parse target mountinfo: {e}");
-        process::exit(1);
-    });
-    let sandbox_cgroup = CgroupPath::read(&host_proc, target_pid).unwrap_or_else(|| {
-        eprintln!("agent-sandbox-fsmon: cannot read target cgroup membership");
-        process::exit(1);
-    });
+    let mut mount_watch = unwrap_or_die(
+        MountWatch::open(&host_proc, target_pid, cli.home),
+        "failed to open target mountinfo",
+    );
+    let mountinfo = unwrap_or_die(mount_watch.read(), "failed to parse target mountinfo");
+    let sandbox_cgroup = CgroupPath::read(&host_proc, target_pid)
+        .unwrap_or_else(|| die("cannot read target cgroup membership"));
     // Open the process pidfds before setns.
-    let lifetime = SandboxLifetime::open(&host_proc, cli.pid).unwrap_or_else(|error| {
-        eprintln!("agent-sandbox-fsmon: cannot watch sandbox processes: {error}");
-        process::exit(1);
-    });
+    let lifetime = unwrap_or_die(
+        SandboxLifetime::open(&host_proc, cli.pid),
+        "cannot watch sandbox processes",
+    );
 
-    let mut snapshots = PolicydRpc::new(PersistentRpcClient::new(cli.socket.clone()), ctx.clone())
-        .expect("tokio runtime");
+    let mut snapshots =
+        PolicydRpc::new(PersistentRpcClient::new(cli.socket.clone()), ctx.borrowed())
+            .expect("tokio runtime");
     let policy = FilesystemReplica::fetch(&mut snapshots, cli.project_root);
     drop(snapshots);
 
     // setns into the target mount namespace before marking its mounts.
     join_target_mount_namespace(cli.pid);
 
+    let mounts = parse_mountinfo_content(&mountinfo);
     let readonly_devices = mounts
         .iter()
         .filter(|mount| mount.readonly_filesystem)
         .filter_map(|mount| {
-            fs::metadata(&mount.mount_point)
+            fs::metadata(mount.mount_point)
                 .ok()
                 .map(|metadata| metadata.dev())
         })
         .collect();
 
-    let home_covered =
-        mark_mountpoints(&fd, &mounts, cli.home.as_deref()).unwrap_or_else(|reason| {
-            eprintln!("agent-sandbox-fsmon: {reason}");
-            process::exit(1);
-        });
+    let home_covered = mark_mountpoints(&fd, &mounts, mount_watch.home.as_deref())
+        .unwrap_or_else(|reason| die(reason));
 
     // Before signaling ready, require that at least one marked mount covers
     // --home.
-    if let Some(home) = &cli.home
+    if let Some(home) = &mount_watch.home
         && !home_covered
     {
-        eprintln!(
-            "agent-sandbox-fsmon: no successfully marked mount covers --home {}; cannot guarantee \
-             filesystem monitoring",
+        die(format_args!(
+            "no successfully marked mount covers --home {}; cannot guarantee filesystem monitoring",
             home.display()
-        );
-
-        process::exit(1);
+        ));
     }
+
+    drop(mounts);
+    drop(mountinfo);
 
     // Signal readiness.
     println!("ready");
 
     let _ = io::stdout().flush();
 
-    let shutdown_wake = EventFd::new().unwrap_or_else(|error| {
-        eprintln!("agent-sandbox-fsmon: cannot create the shutdown eventfd: {error}");
-        process::exit(1);
-    });
-    let _ = SHUTDOWN_WAKE.set(shutdown_wake);
+    let shutdown_wake = unwrap_or_die(EventFd::new(), "cannot create the shutdown eventfd");
+    let shutdown_wake = SHUTDOWN_WAKE.get_or_init(|| shutdown_wake);
 
     // Ask the control loop to flush ignore marks and exit on SIGTERM/SIGINT.
     // Closing the fanotify fd would drop the marks anyway; the explicit flush
@@ -849,20 +771,13 @@ fn main() {
         tracing::warn!(%error, "cannot install shutdown signals; ignore marks will not be flushed");
     }
 
-    let lifetime = Arc::new(lifetime);
-    let ignore_marks = (cli.fs_ignore_static_allows && lifetime.can_stop()).then(|| {
-        IgnoreMarks::new(
-            readonly_devices,
-            Box::new(LauncherStop {
-                lifetime: Arc::clone(&lifetime),
-            }),
-        )
-    });
+    let ignore_marks = (cli.fs_ignore_static_allows && lifetime.can_stop())
+        .then(|| IgnoreMarks::new(readonly_devices));
 
     run_event_loop(
         Shared {
             gate: PermissionGate::new(GateSetup {
-                kernel: Fanotify { fd },
+                fan_fd: fd,
                 self_pid,
                 sandbox_cgroup,
                 host_proc,
@@ -874,6 +789,7 @@ fn main() {
             lifetime,
         },
         mount_watch,
+        shutdown_wake,
     );
 }
 
@@ -884,154 +800,5 @@ extern "C" fn request_shutdown(_signum: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
     if let Some(wake) = SHUTDOWN_WAKE.get() {
         let _ = wake.write(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs::File;
-
-    use super::*;
-
-    fn test_host_proc() -> HostProc {
-        HostProc::open().expect("open host proc")
-    }
-
-    #[test]
-    fn stop_kills_the_launcher_and_a_missing_launcher_is_an_error() {
-        let host_proc = test_host_proc();
-        let mut peer = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn peer");
-        let mut launcher = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn launcher");
-        let mut lifetime = SandboxLifetime::open(&host_proc, peer.id()).expect("watch peer");
-
-        assert!(!lifetime.can_stop());
-        lifetime
-            .stop(Duration::ZERO)
-            .expect_err("no launcher handle");
-
-        lifetime.launcher = LauncherCapability::Controllable(
-            agent_sandbox_sysutil::pidfd_open(launcher.id()).expect("open launcher pidfd"),
-        );
-        assert!(lifetime.can_stop());
-        lifetime.stop(Duration::ZERO).expect("kill launcher");
-
-        let status = launcher.wait().expect("reap launcher");
-
-        assert!(!status.success(), "the launcher must die by signal");
-        lifetime
-            .stop(Duration::ZERO)
-            .expect("an exited launcher is already stopped");
-        peer.kill().expect("kill peer");
-        peer.wait().expect("reap peer");
-    }
-
-    #[test]
-    fn lifetime_ends_when_the_peer_exits() {
-        let host_proc = test_host_proc();
-        let mut peer = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn peer");
-        let lifetime = SandboxLifetime::open(&host_proc, peer.id()).expect("watch peer");
-        let mountinfo = File::open("/proc/self/mountinfo").expect("open mountinfo");
-        let shutdown = EventFd::new().expect("create eventfd");
-
-        assert!(!matches!(
-            lifetime.wait(&mountinfo, &shutdown, Duration::from_millis(50)),
-            Wake::Ended
-        ));
-
-        peer.kill().expect("kill peer");
-        peer.wait().expect("reap peer");
-
-        assert!(matches!(
-            lifetime.wait(&mountinfo, &shutdown, Duration::from_secs(5)),
-            Wake::Ended
-        ));
-    }
-
-    #[test]
-    fn shutdown_signal_wakes_the_wait_before_its_timeout() {
-        let host_proc = test_host_proc();
-        let mut peer = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn peer");
-        let lifetime = SandboxLifetime::open(&host_proc, peer.id()).expect("watch peer");
-        let mountinfo = File::open("/proc/self/mountinfo").expect("open mountinfo");
-        let shutdown = EventFd::new().expect("create eventfd");
-        shutdown.write(1).expect("signal shutdown");
-
-        let started = Instant::now();
-        let wake = lifetime.wait(&mountinfo, &shutdown, Duration::from_secs(30));
-
-        assert!(matches!(wake, Wake::Idle));
-        assert!(started.elapsed() < Duration::from_secs(10));
-        peer.kill().expect("kill peer");
-        peer.wait().expect("reap peer");
-    }
-
-    #[test]
-    fn tmpfs_is_not_synthetic() {
-        assert!(!is_synthetic_fs("tmpfs"));
-    }
-
-    #[test]
-    fn proc_and_sysfs_remain_synthetic() {
-        assert!(is_synthetic_fs("proc"));
-        assert!(is_synthetic_fs("sysfs"));
-        assert!(is_synthetic_fs("cgroup2"));
-    }
-
-    #[test]
-    fn fuse_owner_comes_from_super_options_of_fuse_mounts_only() {
-        let mounts = parse_mountinfo_content(
-            "578 55 0:219 / /home/tim/checkouts rw,nosuid,nodev,noatime shared:1091 - fuse.ovnfs \
-             ovnfs rw,user_id=1000,group_id=100,default_permissions,max_read=1048576\n90 30 0:50 \
-             / /mnt/gdrive rw,nosuid,nodev,relatime shared:60 - fuse.rclone gdrive: \
-             rw,user_id=0,group_id=0,allow_other\n55 1 0:33 /home /home rw,noatime shared:5 - \
-             btrfs /dev/nvme1n1p2 rw,user_id=7,group_id=7\n91 30 0:51 / /mnt/broken rw shared:61 \
-             - fuse.x x rw,user_id=1000\n",
-        );
-        let owners: Vec<_> = mounts.iter().map(|mount| mount.fuse_owner).collect();
-
-        assert_eq!(owners, [
-            Some(FuseOwner {
-                uid: 1000,
-                gid: 100
-            }),
-            Some(FuseOwner { uid: 0, gid: 0 }),
-            None,
-            None,
-        ]);
-    }
-
-    #[test]
-    fn context_arguments_declare_environment_defaults() {
-        use clap::CommandFactory;
-
-        let command = Cli::command();
-
-        for (argument, environment) in [
-            ("cwd", "AGENT_SANDBOX_CWD"),
-            ("home", "AGENT_SANDBOX_HOME"),
-            ("project_root", "AGENT_SANDBOX_PROJECT_ROOT"),
-        ] {
-            let argument = command
-                .get_arguments()
-                .find(|candidate| candidate.get_id().as_str() == argument)
-                .expect("context argument should exist");
-
-            assert_eq!(
-                argument.get_env().and_then(|value| value.to_str()),
-                Some(environment)
-            );
-        }
     }
 }

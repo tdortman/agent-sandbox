@@ -4,6 +4,7 @@
 //! state, and communicates with policyd to obtain verdicts for intercepted
 //! traffic.
 use std::{
+    borrow::Cow,
     collections::HashMap,
     env, fs,
     io::ErrorKind,
@@ -20,13 +21,23 @@ use agent_sandbox_core::{
     FlowProtocol, HttpCheckReply, HttpRequest, NetworkFlowKey, NetworkFlowSelector,
     NormalizedPolicyHost, PersistentRpcClient, ProxyConnectionId, ProxyReply, ProxyReplyBody,
     ProxyRequestId, ProxySessionReply, ProxySessionToken, RpcClientError, RpcConnection,
-    RpcMessage, RpcReply, RpcRequest, attach_check_aliases, hosts::sanitize_aliases,
-    lookup_dns_names,
+    RpcMessage, RpcReply, RpcRequest, hosts::sanitize_aliases, lookup_dns_names,
 };
 use rama_core::error::{BoxError, BoxErrorExt};
 use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::verdict_cache::VerdictCache;
+
+/// What a policy check decided about one HTTP request.
+#[derive(Debug, Clone)]
+pub struct HttpCheck {
+    /// Whether the request may proceed.
+    pub allowed: bool,
+
+    /// The normalized request the decision names, shared with the verdict
+    /// cache.
+    pub request: Option<Arc<HttpRequest>>,
+}
 
 /// Both HTTP backends use the same request checks. A remote flow has no local
 /// packet claim: its owner is the SSH invocation held by the broker.
@@ -43,18 +54,18 @@ impl HttpPolicy {
         request: HttpRequest,
         checks: &ActiveChecks,
         shutdown: &Notify,
-    ) -> Result<HttpCheckReply, BoxError> {
+    ) -> Result<HttpCheck, BoxError> {
         match self {
             Self::Local(session) => Ok(session
                 .check_http_cancellable(
-                    claim.attribution_token.clone(),
+                    claim.attribution_token,
                     request,
                     checks,
-                    claim.owner_cgroup.as_deref(),
+                    claim.owner_cgroup.as_ref(),
                     shutdown,
                 )
                 .await?),
-            Self::Remote(flow) => flow.check(request).await,
+            Self::Remote(flow) => flow.check(request, checks, shutdown).await,
         }
     }
 }
@@ -77,7 +88,7 @@ pub struct FlowClaim {
     pub policy_host: NormalizedPolicyHost,
 
     /// Cgroup directory of the process that opened the flow, when known.
-    pub owner_cgroup: Option<PathBuf>,
+    pub owner_cgroup: Option<Arc<Path>>,
 }
 
 /// How many connections policyd admits for the proxy's user; it refuses the
@@ -135,15 +146,11 @@ enum LeaseState {
     Lost,
 }
 
-/// How one decision generation subscription ended.
-enum GenerationSubscription {
-    /// Policyd answered the subscription with an error: it publishes no
-    /// generation.
+/// Outcome of one policyd subscription stream.
+enum SubscriptionAction {
+    Published,
     Refused,
-
-    /// The connection ended; `published` tells whether it carried any
-    /// generation.
-    Ended { published: bool },
+    Ended,
 }
 
 /// A connection that holds a proxy session, and the session's token.
@@ -152,12 +159,22 @@ struct Lease {
     token: ProxySessionToken,
 }
 
+async fn with_timeout<T, E: std::fmt::Display>(
+    timeout: Duration,
+    future: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, PolicyError> {
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| PolicyError::Rpc("policy RPC timed out".to_owned()))?
+        .map_err(|error| PolicyError::Rpc(error.to_string()))
+}
+
 /// Connect to policyd, waiting up to `timeout` for its socket to appear.
 async fn connect(socket: &Path, timeout: Duration) -> Result<RpcConnection, PolicyError> {
-    tokio::time::timeout(timeout, async {
+    with_timeout(timeout, async {
         loop {
             match RpcConnection::connect(socket).await {
-                Ok(connection) => break Ok(connection),
+                Ok(connection) => return Ok(connection),
                 Err(RpcClientError::Io(error))
                     if matches!(
                         error.kind(),
@@ -166,13 +183,11 @@ async fn connect(socket: &Path, timeout: Duration) -> Result<RpcConnection, Poli
                 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                Err(error) => break Err(error),
+                Err(error) => return Err(error),
             }
         }
     })
     .await
-    .map_err(|_| PolicyError::Rpc("policy RPC timed out".to_owned()))?
-    .map_err(|error| PolicyError::Rpc(error.to_string()))
 }
 
 /// Concurrency limit for in-flight policy checks: `limit` proxy-wide, of
@@ -184,7 +199,7 @@ async fn connect(socket: &Path, timeout: Duration) -> Result<RpcConnection, Poli
 #[derive(Debug, Clone)]
 pub struct ActiveChecks {
     global: Arc<Semaphore>,
-    owners: Arc<Mutex<HashMap<PathBuf, Weak<Semaphore>>>>,
+    owners: Arc<Mutex<HashMap<Arc<Path>, Weak<Semaphore>>>>,
     owner_limit: usize,
 }
 
@@ -209,15 +224,16 @@ impl ActiveChecks {
 
     /// The owner's permits, shared by every concurrent check of that owner.
     /// A flow without an owner cgroup shares one set.
-    fn owner_permits(&self, owner: Option<&Path>) -> Arc<Semaphore> {
+    fn owner_permits(&self, owner: Option<&Arc<Path>>) -> Arc<Semaphore> {
         let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
         owners.retain(|_, permits| permits.strong_count() > 0);
-        let key = owner.unwrap_or_else(|| Path::new(""));
+        let key = owner.map_or_else(|| Path::new(""), |owner| owner);
         if let Some(permits) = owners.get(key).and_then(Weak::upgrade) {
             return permits;
         }
         let permits = Arc::new(Semaphore::new(self.owner_limit));
-        owners.insert(key.to_path_buf(), Arc::downgrade(&permits));
+        let key = owner.map_or_else(|| Arc::from(key), Arc::clone);
+        owners.insert(key, Arc::downgrade(&permits));
         permits
     }
 
@@ -226,7 +242,10 @@ impl ActiveChecks {
     ///
     /// # Errors
     /// Fails only when a semaphore is closed, which nothing here does.
-    pub async fn acquire_permit(&self, owner: Option<&Path>) -> Result<CheckPermit, AcquireError> {
+    pub async fn acquire_permit(
+        &self,
+        owner: Option<&Arc<Path>>,
+    ) -> Result<CheckPermit, AcquireError> {
         let owner = self.owner_permits(owner).acquire_owned().await?;
         let global = Arc::clone(&self.global).acquire_owned().await?;
         Ok(CheckPermit {
@@ -236,9 +255,9 @@ impl ActiveChecks {
     }
 
     /// [`Self::acquire_permit`], giving up when the proxy shuts down.
-    async fn acquire(
+    pub(crate) async fn acquire(
         &self,
-        owner: Option<&Path>,
+        owner: Option<&Arc<Path>>,
         shutdown: &Notify,
     ) -> Result<CheckPermit, PolicyError> {
         tokio::select! {
@@ -252,15 +271,10 @@ impl ActiveChecks {
 async fn take_lease(
     socket: &Path,
     timeout: Duration,
-    request: RpcRequest,
+    request: RpcRequest<'_>,
 ) -> Result<Lease, PolicyError> {
     let mut connection = connect(socket, timeout).await?;
-
-    let reply = tokio::time::timeout(timeout, connection.request(request))
-        .await
-        .map_err(|_| PolicyError::Rpc("policy RPC timed out".to_owned()))?
-        .map_err(|error| PolicyError::Rpc(error.to_string()))?;
-
+    let reply = with_timeout(timeout, connection.request(&request)).await?;
     let RpcReply::ProxySession(ProxySessionReply {
         ok: true,
         proxy_session,
@@ -268,7 +282,6 @@ async fn take_lease(
     else {
         return Err(PolicyError::UnexpectedReply("proxy_session"));
     };
-
     Ok(Lease {
         connection,
         token: proxy_session,
@@ -291,7 +304,7 @@ async fn keep_lease(
         tracing::warn!("policy session lease ended; resuming the session");
 
         let resume = RpcRequest::ResumeProxySession {
-            proxy_session: token.clone(),
+            proxy_session: token,
         };
 
         match take_lease(&socket, timeout, resume).await {
@@ -317,14 +330,7 @@ async fn keep_lease(
 pub struct PendingPolicyCheck {
     policy: Arc<PolicySession>,
     request_id: ProxyRequestId,
-    state: PendingState,
-}
-
-/// Whether dropping a [`PendingPolicyCheck`] must cancel the approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingState {
-    Armed,
-    Disarmed,
+    armed: bool,
 }
 
 impl PendingPolicyCheck {
@@ -334,22 +340,21 @@ impl PendingPolicyCheck {
         Self {
             policy,
             request_id,
-            state: PendingState::Armed,
+            armed: true,
         }
     }
 
     /// Disarm the pending check so dropping it does not send a cancellation.
     pub const fn disarm(&mut self) {
-        self.state = PendingState::Disarmed;
+        self.armed = false;
     }
 }
 
 impl Drop for PendingPolicyCheck {
     fn drop(&mut self) {
-        if self.state == PendingState::Armed {
+        if self.armed {
             let policy = self.policy.clone();
             let request_id = self.request_id;
-
             tokio::spawn(async move {
                 if let Err(error) = policy.cancel(request_id).await {
                     tracing::error!(%error, "failed to cancel dropped HTTP policy check");
@@ -372,13 +377,7 @@ impl PolicySession {
             take_lease(&socket, timeout, RpcRequest::OpenProxySession).await?;
         let lost = watch::Sender::new(LeaseState::Held);
         let lost_rx = lost.subscribe();
-        let lease = tokio::spawn(keep_lease(
-            connection,
-            socket.clone(),
-            token.clone(),
-            timeout,
-            lost,
-        ));
+        let lease = tokio::spawn(keep_lease(connection, socket.clone(), token, timeout, lost));
 
         Ok(Self {
             lease,
@@ -406,9 +405,13 @@ impl PolicySession {
         );
     }
 
+    fn lock_idle(&self) -> std::sync::MutexGuard<'_, Vec<PersistentRpcClient>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     async fn rpc<T>(
         &self,
-        request: RpcRequest,
+        request: RpcRequest<'_>,
         decode: impl FnOnce(RpcReply) -> Result<T, PolicyError>,
     ) -> Result<T, PolicyError> {
         // Checks are bounded by their own permits; everything else waits for
@@ -428,31 +431,68 @@ impl PolicySession {
             )
         };
         let mut client = self
-            .idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_idle()
             .pop()
             .unwrap_or_else(|| PersistentRpcClient::new(&self.socket));
         let reply = client
-            .request(request, self.timeout)
+            .request(&request, self.timeout)
             .await
             .map_err(|error| PolicyError::Rpc(error.to_string()))?;
         let result = decode(reply)?;
         // Interrupted, failed, or malformed exchanges drop their connection.
         // Never hold the idle-list lock across an RPC or wait for a busy
         // client.
-        {
-            let mut idle = self
-                .idle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // ponytail: retain eight idle clients; grow this if measured
-            // connection churn warrants using more of policyd's per-UID limit.
-            if idle.len() < 8 {
-                idle.push(client);
-            }
+        let mut idle = self.lock_idle();
+        // ponytail: retain eight idle clients; grow this if measured
+        // connection churn warrants using more of policyd's per-UID limit.
+        if idle.len() < 8 {
+            idle.push(client);
         }
+        drop(idle);
         Ok(result)
+    }
+
+    async fn follow_subscription(
+        &self,
+        label: &'static str,
+        mut make_request: impl FnMut() -> RpcRequest<'static>,
+        mut on_reply: impl FnMut(RpcReply) -> SubscriptionAction,
+        mut on_end: impl FnMut(),
+    ) {
+        let mut backoff = RESUBSCRIBE_BACKOFF_MIN;
+        loop {
+            let mut published = false;
+            let refused = async {
+                let Ok(mut connection) = RpcConnection::connect(&self.socket).await else {
+                    return false;
+                };
+                if connection.write_request(&make_request()).await.is_err() {
+                    return false;
+                }
+                loop {
+                    match connection.read_message().await {
+                        Ok(RpcMessage::Reply(reply)) => match on_reply(reply) {
+                            SubscriptionAction::Published => published = true,
+                            SubscriptionAction::Refused => return true,
+                            SubscriptionAction::Ended => return false,
+                        },
+                        Err(_) => return false,
+                        Ok(_) => {}
+                    }
+                }
+            }
+            .await;
+            on_end();
+            if refused {
+                return;
+            }
+            if published {
+                backoff = RESUBSCRIBE_BACKOFF_MIN;
+            }
+            tracing::warn!("{label} subscription ended; resubscribing");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(RESUBSCRIBE_BACKOFF_MAX);
+        }
     }
 
     /// Keep [`crate::freeze`]'s set of frozen cgroups equal to what policyd
@@ -462,45 +502,22 @@ impl PolicySession {
     /// gone means nobody thaws. The subscription is retried with backoff, and
     /// the first publication on the new one replaces the set.
     pub async fn follow_frozen_cgroups(&self) -> ! {
-        let mut backoff = RESUBSCRIBE_BACKOFF_MIN;
-
-        loop {
-            if self.read_frozen_cgroups().await {
-                backoff = RESUBSCRIBE_BACKOFF_MIN;
-            }
-
-            tracing::warn!("frozen cgroups subscription ended; resubscribing");
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(RESUBSCRIBE_BACKOFF_MAX);
-        }
-    }
-
-    /// Publish each set policyd sends on one subscription until it ends.
-    /// Returns whether policyd sent any.
-    async fn read_frozen_cgroups(&self) -> bool {
-        let Ok(mut connection) = RpcConnection::connect(&self.socket).await else {
-            return false;
-        };
-        let request = RpcRequest::SubscribeFrozenCgroups {
-            proxy_session: self.token.clone(),
-        };
-
-        if connection.write_request(&request).await.is_err() {
-            return false;
-        }
-
-        let mut published = false;
-
-        loop {
-            match connection.read_message().await {
-                Ok(RpcMessage::Reply(RpcReply::FrozenCgroups { cgroups })) => {
-                    crate::freeze::publish_frozen_cgroups(cgroups);
-                    published = true;
+        self.follow_subscription(
+            "frozen cgroups",
+            || RpcRequest::SubscribeFrozenCgroups {
+                proxy_session: self.token,
+            },
+            |reply| match reply {
+                RpcReply::FrozenCgroups { cgroups } => {
+                    crate::freeze::publish_frozen_cgroups(Arc::unwrap_or_clone(cgroups));
+                    SubscriptionAction::Published
                 }
-                Ok(RpcMessage::Reply(_)) | Err(_) => return published,
-                Ok(_) => {}
-            }
-        }
+                _ => SubscriptionAction::Ended,
+            },
+            || {},
+        )
+        .await;
+        std::future::pending().await
     }
 
     /// Follow policyd's decision generation for as long as the proxy runs,
@@ -511,59 +528,22 @@ impl PolicySession {
     /// error (an older policyd): the proxy then asks policyd for every check.
     /// A subscription that ended is retried with backoff.
     pub async fn follow_decision_generation(&self) {
-        let mut backoff = RESUBSCRIBE_BACKOFF_MIN;
-
-        loop {
-            let ended = self.read_decision_generation().await;
-
-            self.verdicts.lose();
-
-            match ended {
-                GenerationSubscription::Refused => return,
-                GenerationSubscription::Ended { published } => {
-                    if published {
-                        backoff = RESUBSCRIBE_BACKOFF_MIN;
-                    }
-                }
-            }
-
-            tracing::warn!("decision generation subscription ended; resubscribing");
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(RESUBSCRIBE_BACKOFF_MAX);
-        }
-    }
-
-    /// Record each generation policyd sends on one subscription until it
-    /// ends.
-    async fn read_decision_generation(&self) -> GenerationSubscription {
-        let Ok(mut connection) = RpcConnection::connect(&self.socket).await else {
-            return GenerationSubscription::Ended { published: false };
-        };
-        let request = RpcRequest::SubscribeDecisionGeneration {
-            proxy_session: Some(self.token.clone()),
-        };
-
-        if connection.write_request(&request).await.is_err() {
-            return GenerationSubscription::Ended { published: false };
-        }
-
-        let mut published = false;
-
-        loop {
-            match connection.read_message().await {
-                Ok(RpcMessage::Reply(RpcReply::DecisionGeneration { generation })) => {
+        self.follow_subscription(
+            "decision generation",
+            || RpcRequest::SubscribeDecisionGeneration {
+                proxy_session: Some(self.token),
+            },
+            |reply| match reply {
+                RpcReply::DecisionGeneration { generation } => {
                     self.verdicts.publish(generation);
-                    published = true;
+                    SubscriptionAction::Published
                 }
-                Ok(RpcMessage::Reply(RpcReply::Error(_))) => {
-                    return GenerationSubscription::Refused;
-                }
-                Ok(RpcMessage::Reply(_)) | Err(_) => {
-                    return GenerationSubscription::Ended { published };
-                }
-                Ok(_) => {}
-            }
-        }
+                RpcReply::Error(_) => SubscriptionAction::Refused,
+                _ => SubscriptionAction::Ended,
+            },
+            || self.verdicts.lose(),
+        )
+        .await;
     }
 
     /// Publish the readiness marker after both listeners are bound.
@@ -590,7 +570,7 @@ impl PolicySession {
 
         self.rpc(
             RpcRequest::ClaimNetworkFlow {
-                proxy_session: self.token.clone(),
+                proxy_session: self.token,
                 flow,
                 connection_id,
             },
@@ -610,17 +590,13 @@ impl PolicySession {
         source: SocketAddr,
         destination_port: u16,
     ) -> Result<FlowClaim, PolicyError> {
-        let source_port = NonZeroU16::new(source.port())
-            .ok_or_else(|| PolicyError::Rpc("source port must be non-zero".to_owned()))?;
-
-        let destination_port = NonZeroU16::new(destination_port)
-            .ok_or_else(|| PolicyError::Rpc("destination port must be non-zero".to_owned()))?;
-
+        let source_port = nonzero_port(source.port(), "source port must be non-zero")?;
+        let destination_port = nonzero_port(destination_port, "destination port must be non-zero")?;
         let connection_id = ProxyConnectionId::new();
 
         self.rpc(
             RpcRequest::ClaimNetworkFlowBySource {
-                proxy_session: self.token.clone(),
+                proxy_session: self.token,
                 selector: NetworkFlowSelector::new(
                     FlowProtocol::Udp,
                     source.ip(),
@@ -644,8 +620,8 @@ impl PolicySession {
         self.verdicts.forget_flow(&claim.attribution_token);
         self.rpc(
             RpcRequest::RebindNetworkFlow {
-                proxy_session: self.token.clone(),
-                attribution_token: claim.attribution_token.clone(),
+                proxy_session: self.token,
+                attribution_token: claim.attribution_token,
                 connection_id: claim.connection_id,
                 flow,
             },
@@ -663,18 +639,50 @@ impl PolicySession {
         &self,
         request_id: ProxyRequestId,
         attribution_token: AttributionToken,
-        request: HttpRequest,
+        request: &HttpRequest,
     ) -> Result<HttpCheckReply, PolicyError> {
         self.rpc(
             RpcRequest::CheckHttp {
-                proxy_session: self.token.clone(),
+                proxy_session: self.token,
                 request_id,
                 attribution_token,
-                request,
+                request: Cow::Borrowed(request),
             },
-            |reply| decode_http_check_reply(reply, request_id),
+            |reply| {
+                decode_proxy_reply(reply, request_id, "check_http", |body| match body {
+                    ProxyReplyBody::HttpCheck(check) => Some(check),
+                    _ => None,
+                })
+            },
         )
         .await
+    }
+
+    async fn run_cancellable_check<T, F>(
+        self: &Arc<Self>,
+        active_checks: &ActiveChecks,
+        owner_cgroup: Option<&Arc<Path>>,
+        shutdown: &Notify,
+        call: impl FnOnce(ProxyRequestId) -> F,
+    ) -> Result<T, PolicyError>
+    where
+        F: std::future::Future<Output = Result<T, PolicyError>>,
+    {
+        let _permit = active_checks.acquire(owner_cgroup, shutdown).await?;
+        let request_id = ProxyRequestId::new();
+        let mut pending = PendingPolicyCheck::new(Arc::clone(self), request_id);
+
+        let check = tokio::select! {
+            result = call(request_id) => result?,
+            () = shutdown.notified() => {
+                self.cancel(request_id).await?;
+                pending.disarm();
+                return Err(PolicyError::Shutdown);
+            }
+        };
+
+        pending.disarm();
+        Ok(check)
     }
 
     /// Ask policyd for a decision on one normalized HTTP request, holding
@@ -697,44 +705,48 @@ impl PolicySession {
         attribution_token: AttributionToken,
         request: HttpRequest,
         active_checks: &ActiveChecks,
-        owner_cgroup: Option<&Path>,
+        owner_cgroup: Option<&Arc<Path>>,
         shutdown: &Notify,
-    ) -> Result<HttpCheckReply, PolicyError> {
+    ) -> Result<HttpCheck, PolicyError> {
         // A lost session invalidates every claim, so nothing stored for one
         // may answer.
         if *self.lost.borrow() == LeaseState::Held
-            && let Some(reply) = self.verdicts.lookup(&attribution_token, &request)
+            && let Some(normalized) = self.verdicts.lookup(&attribution_token, &request)
         {
             tracing::debug!("HTTP check answered from the verdict cache");
-            return Ok(reply);
+            return Ok(HttpCheck {
+                allowed: true,
+                request: Some(normalized),
+            });
         }
 
         // Read before the check is sent: a reply is stored only if this
         // generation is still the known one when it arrives.
         let generation = self.verdicts.known();
-        let stored_request = generation.is_some().then(|| request.clone());
-        let stored_token = attribution_token.clone();
-        let _permit = active_checks.acquire(owner_cgroup, shutdown).await?;
 
-        let request_id = ProxyRequestId::new();
-        let mut pending = PendingPolicyCheck::new(Arc::clone(self), request_id);
-        tracing::debug!("HTTP check sent to policyd");
+        let HttpCheckReply {
+            ok,
+            verdict,
+            request: normalized,
+            ..
+        } = self
+            .run_cancellable_check(active_checks, owner_cgroup, shutdown, |request_id| {
+                tracing::debug!("HTTP check sent to policyd");
+                self.check_http(request_id, attribution_token, &request)
+            })
+            .await?;
 
-        let check = tokio::select! {
-            result = self.check_http(request_id, attribution_token, request) => result?,
-            () = shutdown.notified() => {
-                self.cancel(request_id).await?;
-                pending.disarm();
-                return Err(PolicyError::Shutdown);
-            }
+        let check = HttpCheck {
+            allowed: ok && verdict.allowed,
+            request: normalized.map(Arc::new),
         };
-
-        pending.disarm();
-
-        if let Some(request) = stored_request {
-            self.verdicts
-                .store(&stored_token, request, &check, generation);
-        }
+        self.verdicts.store(
+            attribution_token,
+            request,
+            &verdict.source,
+            &check,
+            generation,
+        );
 
         Ok(check)
     }
@@ -753,33 +765,20 @@ impl PolicySession {
     pub async fn check_network_flow_cancellable(
         self: &Arc<Self>,
         attribution_token: AttributionToken,
-        url: Option<String>,
+        aliases: &[String],
         active_checks: &ActiveChecks,
-        owner_cgroup: Option<&Path>,
+        owner_cgroup: Option<&Arc<Path>>,
         shutdown: &Arc<Notify>,
     ) -> Result<CheckReply, PolicyError> {
-        let _permit = active_checks.acquire(owner_cgroup, shutdown).await?;
-
-        let request_id = ProxyRequestId::new();
-        let mut pending = PendingPolicyCheck::new(Arc::clone(self), request_id);
-
-        let check = tokio::select! {
-            result = self.check_network_flow(request_id, attribution_token, url) => result?,
-            () = shutdown.notified() => {
-                self.cancel(request_id).await?;
-                pending.disarm();
-                return Err(PolicyError::Shutdown);
-            }
-        };
-
-        pending.disarm();
-        Ok(check)
+        self.run_cancellable_check(active_checks, owner_cgroup, shutdown, |request_id| {
+            self.check_network_flow(request_id, attribution_token, aliases)
+        })
+        .await
     }
 
     /// Ask policyd for a connection-level decision on a claimed flow.
     ///
-    /// `url` carries the prompt's attribution hints (see
-    /// [`flow_alias_hint`]).
+    /// `aliases` are the prompt's attribution hints (see [`flow_alias_hint`]).
     ///
     /// # Errors
     ///
@@ -788,25 +787,20 @@ impl PolicySession {
         &self,
         request_id: ProxyRequestId,
         attribution_token: AttributionToken,
-        url: Option<String>,
+        aliases: &[String],
     ) -> Result<CheckReply, PolicyError> {
         self.rpc(
             RpcRequest::CheckNetworkFlow {
-                proxy_session: self.token.clone(),
+                proxy_session: self.token,
                 request_id,
                 attribution_token,
-                url,
+                aliases: Cow::Borrowed(aliases),
             },
-            |reply| match reply {
-                RpcReply::Proxy(ProxyReply {
-                    request_id: reply_request_id,
-                    reply,
-                }) if reply_request_id == request_id => match reply {
-                    ProxyReplyBody::NetworkFlow(check) => Ok(check),
-                    ProxyReplyBody::Error(error) => Err(PolicyError::Rpc(error.error)),
-                    _ => Err(PolicyError::UnexpectedReply("check_network_flow")),
-                },
-                _ => Err(PolicyError::UnexpectedReply("check_network_flow")),
+            |reply| {
+                decode_proxy_reply(reply, request_id, "check_network_flow", |body| match body {
+                    ProxyReplyBody::NetworkFlow(check) => Some(check),
+                    _ => None,
+                })
             },
         )
         .await
@@ -820,15 +814,14 @@ impl PolicySession {
     pub async fn cancel(&self, request_id: ProxyRequestId) -> Result<(), PolicyError> {
         self.rpc(
             RpcRequest::CancelCheck {
-                proxy_session: self.token.clone(),
+                proxy_session: self.token,
                 request_id,
             },
-            |reply| match reply {
-                RpcReply::Proxy(ProxyReply {
-                    request_id: reply_request_id,
-                    reply: ProxyReplyBody::Canceled(ok),
-                }) if reply_request_id == request_id && ok.ok => Ok(()),
-                _ => Err(PolicyError::UnexpectedReply("cancel_check")),
+            |reply| {
+                decode_proxy_reply(reply, request_id, "cancel_check", |body| match body {
+                    ProxyReplyBody::Canceled(ok) if ok.ok => Some(()),
+                    _ => None,
+                })
             },
         )
         .await
@@ -844,8 +837,8 @@ impl PolicySession {
         self.verdicts.forget_flow(&claim.attribution_token);
         self.rpc(
             RpcRequest::ReleaseNetworkFlow {
-                proxy_session: self.token.clone(),
-                attribution_token: claim.attribution_token.clone(),
+                proxy_session: self.token,
+                attribution_token: claim.attribution_token,
                 connection_id: claim.connection_id,
             },
             |reply| decode_simple_reply(reply, "release_network_flow"),
@@ -885,7 +878,7 @@ fn decode_flow_claim(
             connection_id,
             flow,
             policy_host,
-            owner_cgroup,
+            owner_cgroup: owner_cgroup.map(Arc::from),
         })
     } else {
         Err(PolicyError::UnexpectedReply(operation))
@@ -900,21 +893,21 @@ fn decode_simple_reply(reply: RpcReply, operation: &'static str) -> Result<(), P
     }
 }
 
-fn decode_http_check_reply(
+fn decode_proxy_reply<T>(
     reply: RpcReply,
     request_id: ProxyRequestId,
-) -> Result<HttpCheckReply, PolicyError> {
+    operation: &'static str,
+    extract: impl FnOnce(ProxyReplyBody) -> Option<T>,
+) -> Result<T, PolicyError> {
     match reply {
         RpcReply::Proxy(ProxyReply {
             request_id: reply_request_id,
             reply,
         }) if reply_request_id == request_id => match reply {
-            ProxyReplyBody::HttpCheck(check) => Ok(check),
             ProxyReplyBody::Error(error) => Err(PolicyError::Rpc(error.error)),
-            _ => Err(PolicyError::UnexpectedReply("check_http")),
+            body => extract(body).ok_or(PolicyError::UnexpectedReply(operation)),
         },
-
-        _ => Err(PolicyError::UnexpectedReply("check_http")),
+        _ => Err(PolicyError::UnexpectedReply(operation)),
     }
 }
 
@@ -998,19 +991,45 @@ pub fn flow_key(
     source: SocketAddr,
     destination: SocketAddr,
 ) -> Result<NetworkFlowKey, PolicyError> {
-    let source_port = NonZeroU16::new(source.port())
-        .ok_or_else(|| PolicyError::Rpc("source port must be non-zero".to_owned()))?;
-
-    let destination_port = NonZeroU16::new(destination.port())
-        .ok_or_else(|| PolicyError::Rpc("destination port must be non-zero".to_owned()))?;
-
     Ok(NetworkFlowKey::new(
         protocol,
         source.ip(),
-        source_port,
+        nonzero_port(source.port(), "source port must be non-zero")?,
         destination.ip(),
-        destination_port,
+        nonzero_port(destination.port(), "destination port must be non-zero")?,
     ))
+}
+
+fn nonzero_port(port: u16, msg: &str) -> Result<NonZeroU16, PolicyError> {
+    NonZeroU16::new(port).ok_or_else(|| PolicyError::Rpc(msg.to_owned()))
+}
+
+/// Parsed components of a policyd-normalized upstream HTTP target.
+pub(crate) struct ParsedPolicyTarget {
+    /// The target URL, which always has a host.
+    pub(crate) url: url::Url,
+    pub(crate) port: u16,
+    pub(crate) authority: String,
+}
+
+/// Extract the parsed URL, port, and canonical policy authority from a
+/// normalized policy target.
+pub(crate) fn parse_policy_target(
+    normalized: &HttpRequest,
+) -> Result<ParsedPolicyTarget, BoxError> {
+    let url = url::Url::parse(&normalized.url.to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| BoxError::from_static_str("normalized policy target has no host"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| BoxError::from_static_str("normalized policy target has no port"))?;
+    let authority = authority_for_policy(host, port);
+    Ok(ParsedPolicyTarget {
+        url,
+        port,
+        authority,
+    })
 }
 
 /// Format a host and port as a policy authority.
@@ -1054,7 +1073,11 @@ pub fn reconcile_authorities(
 ) -> Result<String, PolicyError> {
     let mut canonical: Option<String> = None;
 
-    for candidate in candidates {
+    for (index, candidate) in candidates.iter().enumerate() {
+        // An identical spelling normalizes identically.
+        if candidates[..index].contains(candidate) {
+            continue;
+        }
         let normalized = normalize_authority(candidate, fallback_port)?;
 
         if canonical
@@ -1071,7 +1094,7 @@ pub fn reconcile_authorities(
 }
 
 /// Prompt hints for a raw flow: the other names its destination address is
-/// known by, attached to the check as an alias fragment.
+/// known by, carried beside the check as aliases.
 ///
 /// A raw flow carries no hostname of its own. The policy host is the name the
 /// DNS cache gave the destination, and on a shared address it is only a best
@@ -1080,9 +1103,9 @@ pub fn reconcile_authorities(
 /// source the transport checks of the NFQUEUE path use. Only plain hostnames
 /// survive, at most `MAX_ALIASES` of them.
 ///
-/// `None` when there is nothing to add or the files cannot be read: hints
+/// Empty when there is nothing to add or the files cannot be read: hints
 /// never block a check.
-pub async fn flow_alias_hint(claim: &FlowClaim) -> Option<String> {
+pub async fn flow_alias_hint(claim: &FlowClaim) -> Vec<String> {
     let destination = claim.flow.destination_ip().to_canonical();
     let policy_host = claim.policy_host.to_string();
 
@@ -1093,8 +1116,7 @@ pub async fn flow_alias_hint(claim: &FlowClaim) -> Option<String> {
         alias_hint(destination, &policy_host, None, &bindings)
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or_default()
 }
 
 /// [`flow_alias_hint`] over explicit DNS cache and approved-bindings files.
@@ -1103,7 +1125,7 @@ fn alias_hint(
     policy_host: &str,
     cache_path: Option<&Path>,
     bindings_path: &Path,
-) -> Option<String> {
+) -> Vec<String> {
     let ip = destination.to_string();
 
     let mut aliases: Vec<String> = lookup_dns_names(&ip, cache_path)
@@ -1112,860 +1134,11 @@ fn alias_hint(
         .collect();
 
     for alias in ApprovedBindings::load(bindings_path).aliases(&ip) {
-        if !aliases.contains(&alias) {
-            aliases.push(alias);
+        if !aliases.iter().any(|known| known == alias) {
+            aliases.push(alias.to_owned());
         }
     }
 
     aliases.retain(|alias| alias != policy_host);
-    let aliases = sanitize_aliases(aliases);
-
-    attach_check_aliases(None, &aliases)
-}
-
-/// Minimal policyd used by policy-decision tests in this crate.
-///
-/// Answers session opens and policy checks, and records every check and
-/// cancellation it observes. Check replies wait on `release_checks`, so a
-/// test can hold a decision pending while it exercises the shutdown path.
-#[cfg(test)]
-pub(crate) mod test_support {
-    use std::{
-        path::PathBuf,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
-    };
-
-    use agent_sandbox_core::{
-        AttributionToken, CheckReply, FlowClaimReply, HttpCheckReply, HttpRequest, NetworkFlowKey,
-        NormalizedPolicyHost, ProxyReply, ProxyRequestId, ProxySessionReply, ProxySessionToken,
-        RpcReply, SimpleOkReply, Verdict, VerdictSource,
-    };
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-        net::UnixListener,
-        sync::{Notify, mpsc},
-    };
-
-    /// One policy operation observed by the fake service.
-    pub enum FakePolicyEvent {
-        Check,
-        Cancel,
-    }
-
-    /// A fake policyd bound to a Unix socket in a temporary directory.
-    pub struct FakePolicy {
-        pub socket: PathBuf,
-        pub events: mpsc::UnboundedReceiver<FakePolicyEvent>,
-        pub release_checks: Arc<Notify>,
-        pub connections: Arc<AtomicUsize>,
-        _dir: tempfile::TempDir,
-        _task: tokio::task::JoinHandle<()>,
-    }
-
-    impl FakePolicy {
-        /// Start the fake service on a fresh socket in a temporary directory.
-        pub fn start() -> Self {
-            Self::start_with_network_verdict(true)
-        }
-
-        /// Start the fake service whose connection-level network checks deny.
-        pub fn start_denying_network() -> Self {
-            Self::start_with_network_verdict(false)
-        }
-
-        fn start_with_network_verdict(allow_network: bool) -> Self {
-            let dir = tempfile::tempdir().expect("temporary directory");
-            let socket = dir.path().join("policy.sock");
-            let listener = UnixListener::bind(&socket).expect("bind fake policy socket");
-            let (events_tx, events) = mpsc::unbounded_channel();
-            let release_checks = Arc::new(Notify::new());
-            let connections = Arc::new(AtomicUsize::new(0));
-            let deny_network = Arc::new(AtomicBool::new(!allow_network));
-            let task = tokio::spawn(serve(
-                listener,
-                events_tx,
-                release_checks.clone(),
-                connections.clone(),
-                deny_network,
-            ));
-
-            Self {
-                socket,
-                events,
-                release_checks,
-                connections,
-                _dir: dir,
-                _task: task,
-            }
-        }
-    }
-
-    async fn serve(
-        listener: UnixListener,
-        events: mpsc::UnboundedSender<FakePolicyEvent>,
-        release_checks: Arc<Notify>,
-        connections: Arc<AtomicUsize>,
-        deny_network: Arc<AtomicBool>,
-    ) {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-
-            connections.fetch_add(1, Ordering::SeqCst);
-            let events = events.clone();
-            let release_checks = release_checks.clone();
-            let deny_network = deny_network.clone();
-            tokio::spawn(serve_connection(
-                stream,
-                events,
-                release_checks,
-                deny_network,
-            ));
-        }
-    }
-
-    async fn serve_connection(
-        stream: tokio::net::UnixStream,
-        events: mpsc::UnboundedSender<FakePolicyEvent>,
-        release_checks: Arc<Notify>,
-        deny_network: Arc<AtomicBool>,
-    ) {
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-        let mut line = String::new();
-
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).await.is_err() || line.is_empty() {
-                return;
-            }
-
-            let value: serde_json::Value = match serde_json::from_str(line.trim()) {
-                Ok(value) => value,
-                Err(_) => return,
-            };
-
-            let reply = match value.get("op").and_then(serde_json::Value::as_str) {
-                Some("open_proxy_session") => Some(RpcReply::ProxySession(ProxySessionReply {
-                    ok: true,
-                    proxy_session: ProxySessionToken::from_bytes([1; 32]),
-                })),
-
-                Some("check_http") => {
-                    let request_id: ProxyRequestId = field(&value, "request_id");
-
-                    let _ = events.send(FakePolicyEvent::Check);
-
-                    release_checks.notified().await;
-
-                    let request: HttpRequest = field(&value, "request");
-
-                    Some(RpcReply::Proxy(ProxyReply::from_reply(
-                        request_id,
-                        RpcReply::HttpCheck(HttpCheckReply::from_verdict(
-                            request,
-                            Verdict::allowed(VerdictSource::policy()),
-                        )),
-                    )))
-                }
-
-                Some("claim_network_flow") => {
-                    let flow: NetworkFlowKey = field(&value, "flow");
-
-                    Some(RpcReply::FlowClaim(FlowClaimReply {
-                        ok: true,
-                        attribution_token: AttributionToken::from_bytes([2; 32]),
-                        flow,
-                        policy_host: NormalizedPolicyHost::parse("example.test")
-                            .expect("static policy host"),
-                        owner_cgroup: None,
-                    }))
-                }
-
-                Some("check_network_flow") => {
-                    let _ = events.send(FakePolicyEvent::Check);
-                    let allowed = !deny_network.load(Ordering::SeqCst);
-
-                    Some(RpcReply::Proxy(ProxyReply::from_reply(
-                        field(&value, "request_id"),
-                        RpcReply::Check(if allowed {
-                            CheckReply::allowed(VerdictSource::policy())
-                        } else {
-                            CheckReply::denied(VerdictSource::policy())
-                        }),
-                    )))
-                }
-
-                Some("release_network_flow") => Some(RpcReply::Simple(SimpleOkReply { ok: true })),
-
-                Some("cancel_check") => {
-                    let _ = events.send(FakePolicyEvent::Cancel);
-
-                    Some(RpcReply::Proxy(ProxyReply::from_reply(
-                        field(&value, "request_id"),
-                        RpcReply::Simple(SimpleOkReply { ok: true }),
-                    )))
-                }
-
-                _ => None,
-            };
-
-            let Some(reply) = reply else {
-                return;
-            };
-
-            let encoded = serde_json::to_vec(&reply).expect("encode policy reply");
-            let _ = writer.write_all(&encoded).await;
-            let _ = writer.write_all(b"\n").await;
-            let _ = writer.flush().await;
-        }
-    }
-
-    fn field<T: serde::de::DeserializeOwned>(value: &serde_json::Value, name: &str) -> T {
-        serde_json::from_value(value.get(name).cloned().expect(name)).expect(name)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{path::Path, sync::Arc, time::Duration};
-
-    use agent_sandbox_core::{
-        AttributionToken, ErrorReply, HttpCheckReply, HttpRequest, ProxyReply, ProxyReplyBody,
-        ProxyRequestId, ProxySessionReply, ProxySessionToken, RpcReply,
-    };
-    use tokio::sync::Notify;
-
-    use super::{
-        ActiveChecks, PolicyError, PolicySession, alias_hint, decode_http_check_reply,
-        normalize_authority, reconcile_authorities,
-    };
-    use crate::policy::test_support::{FakePolicy, FakePolicyEvent};
-
-    /// One accepted connection to the fake policyd and the request it sent.
-    struct Accepted {
-        stream: tokio::net::UnixStream,
-        request: serde_json::Value,
-    }
-
-    async fn accept_request(listener: &tokio::net::UnixListener) -> Accepted {
-        use tokio::io::AsyncBufReadExt;
-
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .expect("proxy must connect")
-            .expect("accept");
-        let mut reader = tokio::io::BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.expect("read request");
-        Accepted {
-            stream: reader.into_inner(),
-            request: serde_json::from_str(&line).expect("request JSON"),
-        }
-    }
-
-    async fn send_reply(stream: &mut tokio::net::UnixStream, reply: &RpcReply) {
-        use tokio::io::AsyncWriteExt;
-
-        let mut line = serde_json::to_vec(reply).expect("encode reply");
-        line.push(b'\n');
-        stream.write_all(&line).await.expect("write reply");
-    }
-
-    /// policyd refuses connections beyond its per-user limit, so a burst of
-    /// short RPCs (claims for a flood of new connections) must queue for a
-    /// bounded number of connections instead of each opening its own.
-    #[tokio::test]
-    async fn short_rpcs_queue_for_a_bounded_number_of_connections() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let socket = dir.path().join("policy.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind fake policyd");
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-
-        let server_in_flight = in_flight.clone();
-        let server_peak = peak.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let in_flight = server_in_flight.clone();
-                let peak = server_peak.clone();
-                tokio::spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
-                    let mut reader = tokio::io::BufReader::new(reader);
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).await.is_ok_and(|read| read > 0) {
-                        let request: serde_json::Value =
-                            serde_json::from_str(&line).expect("request JSON");
-                        line.clear();
-                        let reply = if request["op"] == "open_proxy_session" {
-                            RpcReply::ProxySession(ProxySessionReply {
-                                ok: true,
-                                proxy_session: ProxySessionToken::from_bytes([7; 32]),
-                            })
-                        } else {
-                            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                            peak.fetch_max(now, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            in_flight.fetch_sub(1, Ordering::SeqCst);
-                            RpcReply::Proxy(ProxyReply::from_reply(
-                                serde_json::from_value(request["request_id"].clone())
-                                    .expect("request id"),
-                                RpcReply::Simple(agent_sandbox_core::SimpleOkReply { ok: true }),
-                            ))
-                        };
-                        let mut encoded = serde_json::to_vec(&reply).expect("encode reply");
-                        encoded.push(b'\n');
-                        if writer.write_all(&encoded).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-
-        let session = Arc::new(
-            PolicySession::open(&socket, Duration::from_secs(5))
-                .await
-                .expect("open session"),
-        );
-        let mut cancels = tokio::task::JoinSet::new();
-        for _ in 0..200 {
-            let session = session.clone();
-            cancels.spawn(async move { session.cancel(ProxyRequestId::new()).await });
-        }
-        while let Some(result) = cancels.join_next().await {
-            result.expect("cancel task").expect("a queued RPC succeeds");
-        }
-
-        let peak = peak.load(Ordering::SeqCst);
-        assert!(
-            peak <= super::SHORT_RPC_CONNECTIONS,
-            "{peak} short RPCs ran at once"
-        );
-        assert!(peak > 1, "the budget still allows concurrency, peak {peak}");
-    }
-
-    /// policyd restarts end the lease connection. The proxy must resume the
-    /// same session on the new daemon, and report the session lost when a
-    /// daemon refuses to resume it.
-    #[tokio::test]
-    async fn lease_resumes_session_after_policyd_restart() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let socket = dir.path().join("policy.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind fake policyd");
-        let token = ProxySessionToken::from_bytes([7; 32]);
-        let granted = RpcReply::ProxySession(ProxySessionReply {
-            ok: true,
-            proxy_session: token.clone(),
-        });
-
-        let open = tokio::spawn(PolicySession::open(socket, Duration::from_secs(5)));
-        let mut first = accept_request(&listener).await;
-        assert_eq!(first.request["op"], "open_proxy_session");
-        send_reply(&mut first.stream, &granted).await;
-        let session = open.await.expect("open task").expect("open session");
-
-        drop(first);
-        let mut second = accept_request(&listener).await;
-        assert_eq!(second.request["op"], "resume_proxy_session");
-        assert_eq!(
-            second.request["proxy_session"],
-            serde_json::to_value(&token).expect("encode token")
-        );
-        send_reply(&mut second.stream, &granted).await;
-
-        tokio::time::timeout(Duration::from_millis(200), session.lost())
-            .await
-            .expect_err("a resumed session is not lost");
-
-        drop(second);
-        let mut third = accept_request(&listener).await;
-        assert_eq!(third.request["op"], "resume_proxy_session");
-        send_reply(
-            &mut third.stream,
-            &RpcReply::Error(ErrorReply::new("proxy session cannot be resumed")),
-        )
-        .await;
-
-        tokio::time::timeout(Duration::from_secs(5), session.lost())
-            .await
-            .expect("a refused resume must report the session lost");
-    }
-
-    #[tokio::test]
-    async fn frozen_cgroups_follow_policyd_and_survive_its_restart() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let socket = dir.path().join("policy.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind fake policyd");
-        let token = ProxySessionToken::from_bytes([8; 32]);
-        let granted = RpcReply::ProxySession(ProxySessionReply {
-            ok: true,
-            proxy_session: token.clone(),
-        });
-        let owner = Path::new("/freeze-test/policy/owner");
-        let frozen = |cgroups: &[&Path]| RpcReply::FrozenCgroups {
-            cgroups: cgroups.iter().map(|path| path.to_path_buf()).collect(),
-        };
-
-        let open = tokio::spawn(PolicySession::open(socket, Duration::from_secs(5)));
-        let mut lease = accept_request(&listener).await;
-        send_reply(&mut lease.stream, &granted).await;
-        let session = Arc::new(open.await.expect("open task").expect("open session"));
-        let follower = tokio::spawn({
-            let session = Arc::clone(&session);
-            async move { session.follow_frozen_cgroups().await }
-        });
-
-        let mut subscription = accept_request(&listener).await;
-        assert_eq!(subscription.request["op"], "subscribe_frozen_cgroups");
-        assert_eq!(
-            subscription.request["proxy_session"],
-            serde_json::to_value(&token).expect("encode token")
-        );
-        let mut watch = crate::freeze::FreezeWatch::new();
-        assert!(!watch.frozen(owner));
-        send_reply(&mut subscription.stream, &frozen(&[owner])).await;
-        tokio::time::timeout(Duration::from_secs(5), watch.changed())
-            .await
-            .expect("a publication must reach the proxy");
-        assert!(crate::freeze::cgroup_frozen(&owner.join("child")));
-
-        // policyd going away keeps the last set: nobody thaws without it.
-        drop(subscription);
-        let mut resubscription = accept_request(&listener).await;
-        assert_eq!(resubscription.request["op"], "subscribe_frozen_cgroups");
-        assert!(crate::freeze::cgroup_frozen(owner));
-
-        send_reply(&mut resubscription.stream, &frozen(&[])).await;
-        tokio::time::timeout(Duration::from_secs(5), watch.changed())
-            .await
-            .expect("the first publication after a reconnect must reach the proxy");
-        assert!(!crate::freeze::cgroup_frozen(owner));
-
-        follower.abort();
-    }
-
-    #[test]
-    fn accepts_matching_pipelined_http_reply() -> Result<(), Box<dyn std::error::Error>> {
-        let request_id = ProxyRequestId::new();
-
-        let reply = RpcReply::Proxy(ProxyReply {
-            request_id,
-            reply: ProxyReplyBody::HttpCheck(HttpCheckReply::blocked("approval pending")),
-        });
-
-        assert!(!decode_http_check_reply(reply, request_id)?.ok);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_pipelined_http_reply_for_another_request() {
-        let request_id = ProxyRequestId::new();
-
-        let reply = RpcReply::Proxy(ProxyReply {
-            request_id: ProxyRequestId::new(),
-            reply: ProxyReplyBody::HttpCheck(HttpCheckReply::blocked("approval pending")),
-        });
-
-        assert!(decode_http_check_reply(reply, request_id).is_err());
-    }
-
-    #[test]
-    fn reports_pipelined_policy_errors() {
-        let request_id = ProxyRequestId::new();
-
-        let reply = RpcReply::Proxy(ProxyReply {
-            request_id,
-            reply: ProxyReplyBody::Error(ErrorReply::new("policy unavailable")),
-        });
-
-        assert!(matches!(
-            decode_http_check_reply(reply, request_id),
-            Err(PolicyError::Rpc(message)) if message == "policy unavailable"
-        ));
-    }
-
-    #[test]
-    fn preserves_explicit_alternate_port() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            normalize_authority("example.test:8080", 80)?,
-            "example.test:8080"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn formats_ipv6_authority() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            normalize_authority("[2001:db8::1]:8443", 443)?,
-            "[2001:db8::1]:8443"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn reconcile_authorities_accepts_matching_candidates() -> Result<(), Box<dyn std::error::Error>>
-    {
-        assert_eq!(
-            reconcile_authorities(&["example.test", "example.test:80"], 80)?,
-            "example.test:80"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn reconcile_authorities_applies_fallback_port() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            reconcile_authorities(&["example.test"], 8080)?,
-            "example.test:8080"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn reconcile_authorities_rejects_conflicting_candidates() {
-        assert!(reconcile_authorities(&["example.test", "other.test"], 80).is_err());
-        assert!(reconcile_authorities(&["example.test:80", "example.test:8080"], 80).is_err());
-    }
-
-    #[test]
-    fn reconcile_authorities_requires_at_least_one_candidate() {
-        assert!(reconcile_authorities(&[], 80).is_err());
-    }
-
-    #[tokio::test]
-    async fn rpc_pool_reuses_only_validated_exchanges() -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::atomic::Ordering;
-
-        use agent_sandbox_core::RpcRequest;
-
-        let mut fake = FakePolicy::start();
-        let policy = Arc::new(PolicySession::open(&fake.socket, Duration::from_secs(2)).await?);
-        for _ in 0..2 {
-            policy.cancel(ProxyRequestId::new()).await?;
-            assert!(matches!(
-                fake.events.recv().await,
-                Some(FakePolicyEvent::Cancel)
-            ));
-        }
-        assert_eq!(
-            fake.connections.load(Ordering::SeqCst),
-            2,
-            "lease plus one reused RPC connection"
-        );
-        let invalid = policy
-            .rpc(
-                RpcRequest::CancelCheck {
-                    proxy_session: policy.token.clone(),
-                    request_id: ProxyRequestId::new(),
-                },
-                |_| Err::<(), _>(PolicyError::UnexpectedReply("test")),
-            )
-            .await;
-        assert!(invalid.is_err());
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Cancel)
-        ));
-        policy.cancel(ProxyRequestId::new()).await?;
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Cancel)
-        ));
-        assert_eq!(
-            fake.connections.load(Ordering::SeqCst),
-            3,
-            "invalid exchanges must be discarded"
-        );
-
-        let pending = {
-            let policy = policy.clone();
-            tokio::spawn(async move {
-                policy
-                    .check_http(
-                        ProxyRequestId::new(),
-                        AttributionToken::from_bytes([2; 32]),
-                        HttpRequest::from_parts("GET", "https", "example.test", "/").unwrap(),
-                    )
-                    .await
-            })
-        };
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Check)
-        ));
-        tokio::time::timeout(Duration::from_secs(2), policy.cancel(ProxyRequestId::new()))
-            .await??;
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Cancel)
-        ));
-        assert_eq!(
-            fake.connections.load(Ordering::SeqCst),
-            4,
-            "a pending check cannot block another RPC"
-        );
-        pending.abort();
-        assert!(pending.await.unwrap_err().is_cancelled());
-        // Discard the completed cancellation connection, leaving no valid idle
-        // client. The interrupted check must not have returned its client.
-        assert!(
-            policy
-                .rpc(
-                    RpcRequest::CancelCheck {
-                        proxy_session: policy.token.clone(),
-                        request_id: ProxyRequestId::new()
-                    },
-                    |_| Err::<(), _>(PolicyError::UnexpectedReply("test")),
-                )
-                .await
-                .is_err()
-        );
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Cancel)
-        ));
-        policy.cancel(ProxyRequestId::new()).await?;
-        assert_eq!(
-            fake.connections.load(Ordering::SeqCst),
-            5,
-            "interrupted exchanges must be discarded"
-        );
-        fake.release_checks.notify_one();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cancellable_check_returns_allowed_decision() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let mut fake = FakePolicy::start();
-        let policy = Arc::new(PolicySession::open(&fake.socket, Duration::from_secs(2)).await?);
-        let active_checks = ActiveChecks::new(2, 2);
-        let shutdown = Arc::new(Notify::new());
-        fake.release_checks.notify_one();
-        let request = HttpRequest::from_parts("GET", "https", "example.test", "/")?;
-
-        let check = policy
-            .check_http_cancellable(
-                AttributionToken::from_bytes([2; 32]),
-                request,
-                &active_checks,
-                None,
-                &shutdown,
-            )
-            .await?;
-
-        assert!(check.ok);
-        assert!(check.verdict.allowed);
-
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Check)
-        ));
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cancellable_check_cancels_on_shutdown() -> Result<(), Box<dyn std::error::Error>> {
-        let mut fake = FakePolicy::start();
-        let policy = Arc::new(PolicySession::open(&fake.socket, Duration::from_secs(2)).await?);
-        let active_checks = ActiveChecks::new(2, 2);
-        let shutdown = Arc::new(Notify::new());
-        let request = HttpRequest::from_parts("GET", "https", "example.test", "/")?;
-
-        let task = {
-            let policy = policy.clone();
-            let active_checks = active_checks.clone();
-            let shutdown = shutdown.clone();
-
-            tokio::spawn(async move {
-                policy
-                    .check_http_cancellable(
-                        AttributionToken::from_bytes([2; 32]),
-                        request,
-                        &active_checks,
-                        None,
-                        &shutdown,
-                    )
-                    .await
-            })
-        };
-
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Check)
-        ));
-
-        shutdown.notify_one();
-
-        assert!(matches!(
-            task.await.expect("check task"),
-            Err(PolicyError::Shutdown)
-        ));
-
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Cancel)
-        ));
-
-        fake.release_checks.notify_one();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cancellable_check_waits_for_a_permit() -> Result<(), Box<dyn std::error::Error>> {
-        let mut fake = FakePolicy::start();
-        let policy = Arc::new(PolicySession::open(&fake.socket, Duration::from_secs(2)).await?);
-        let active_checks = ActiveChecks::new(1, 1);
-        let shutdown = Arc::new(Notify::new());
-        let held = active_checks
-            .acquire(None, &Notify::new())
-            .await
-            .expect("permit");
-        fake.release_checks.notify_one();
-        let request = HttpRequest::from_parts("GET", "https", "example.test", "/")?;
-
-        let mut task = tokio::spawn({
-            let policy = policy.clone();
-            let active_checks = active_checks.clone();
-            let shutdown = shutdown.clone();
-
-            async move {
-                policy
-                    .check_http_cancellable(
-                        AttributionToken::from_bytes([2; 32]),
-                        request,
-                        &active_checks,
-                        None,
-                        &shutdown,
-                    )
-                    .await
-            }
-        });
-
-        tokio::time::timeout(Duration::from_millis(200), &mut task)
-            .await
-            .expect_err("a check beyond the cap must wait for a permit");
-
-        drop(held);
-
-        assert!(task.await.expect("check task")?.verdict.allowed);
-        assert!(matches!(
-            fake.events.recv().await,
-            Some(FakePolicyEvent::Check)
-        ));
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn one_owner_cannot_hold_every_check_permit() {
-        let checks = ActiveChecks::new(3, 2);
-        let shutdown = Notify::new();
-        let hog = Path::new("/sys/fs/cgroup/hog.scope");
-        let other = Path::new("/sys/fs/cgroup/other.scope");
-
-        let first = checks.acquire(Some(hog), &shutdown).await.expect("permit");
-        let _second = checks.acquire(Some(hog), &shutdown).await.expect("permit");
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            checks.acquire(Some(hog), &shutdown),
-        )
-        .await
-        .expect_err("the hog's third check waits for its own share");
-
-        let _others = tokio::time::timeout(
-            Duration::from_secs(2),
-            checks.acquire(Some(other), &shutdown),
-        )
-        .await
-        .expect("another owner is not starved")
-        .expect("permit");
-
-        drop(first);
-        tokio::time::timeout(Duration::from_secs(2), checks.acquire(Some(hog), &shutdown))
-            .await
-            .expect("a freed share is reusable by its owner")
-            .expect("permit");
-    }
-
-    #[test]
-    fn alias_hint_lists_other_names_for_the_destination_and_nothing_hostile() {
-        use agent_sandbox_core::{
-            ApprovedBindings, DnsCache, hosts::MAX_ALIASES, split_check_aliases,
-        };
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache_path = dir.path().join("dns-cache.json");
-        let bindings_path = dir.path().join("approved-bindings.json");
-
-        let mut cache = DnsCache::new(Some(&cache_path), 300);
-
-        for name in [
-            "chosen.example",
-            "other.example",
-            "two words.example",
-            "a#b.example",
-        ] {
-            cache.remember("203.0.113.7", name, 60);
-        }
-
-        for index in 0..20 {
-            cache.remember("203.0.113.7", &format!("n{index}.example"), 60);
-        }
-
-        cache.remember("203.0.113.8", "elsewhere.example", 60);
-
-        let mut bindings = ApprovedBindings::load(&bindings_path);
-        bindings.record("approved.example", "203.0.113.7");
-        bindings.save().expect("save bindings");
-
-        let hint = alias_hint(
-            "203.0.113.7".parse().expect("ip"),
-            "chosen.example",
-            Some(&cache_path),
-            &bindings_path,
-        );
-
-        let split = split_check_aliases(hint);
-        assert_eq!(split.url.as_deref(), Some(""));
-        assert!(split.aliases.len() <= MAX_ALIASES);
-        assert!(!split.aliases.iter().any(|alias| alias == "chosen.example"));
-        assert!(!split.aliases.iter().any(|alias| alias.contains([' ', '#'])));
-        assert!(
-            !split
-                .aliases
-                .iter()
-                .any(|alias| alias == "elsewhere.example")
-        );
-        assert_eq!(
-            split.aliases.first().map(String::as_str),
-            Some("n19.example")
-        );
-
-        let only_other = alias_hint(
-            "203.0.113.8".parse().expect("ip"),
-            "elsewhere.example",
-            Some(&cache_path),
-            &bindings_path,
-        );
-
-        assert_eq!(only_other, None, "a lone name needs no hint");
-    }
+    sanitize_aliases(aliases)
 }

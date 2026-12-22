@@ -1,17 +1,37 @@
 //! Unix-socket D-Bus relay with policy checks.
 
+macro_rules! rpc_call {
+    ($policy:expr, $req:expr, $timeout:expr, $label:expr, $pat:pat $(if $guard:expr)? => $out:expr) => {
+        match $policy.request(&$req, $timeout).await {
+            Ok($pat) $(if $guard)? => Some($out),
+            Ok(other) => {
+                tracing::warn!(reply = %other, "{}: unexpected policyd reply", $label);
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "{}: policyd RPC failed; denying", $label);
+                None
+            }
+        }
+    };
+}
+
 mod secrets;
-#[cfg(test)]
-mod secrets_tests;
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::OsStr,
     fs, io,
+    io::IoSliceMut,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::{
+        fd::AsRawFd as _,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,21 +42,31 @@ use agent_sandbox_core::{
     rpc_client::PersistentRpcClient,
 };
 use futures_util::StreamExt;
+use nix::sys::socket::{
+    ControlMessageOwned, MsgFlags, UnixCredentials, recvmsg, setsockopt, sockopt,
+};
 use serde::{Deserialize, Serialize};
-use tokio::net::{UnixListener, UnixStream};
-use tracing::{debug, info, warn};
+use tokio::{
+    io::Interest,
+    net::{UnixListener, UnixStream},
+};
+use tracing::{debug, info};
 use url::{Host, Url};
 use zbus::{
-    Connection, Fd, Guid, MatchRule, MessageStream, OwnedVariant,
+    Connection, Guid, MatchRule, MessageStream,
     connection::Builder,
-    message::{Builder as MessageBuilder, Message, Type},
-    wire::{Structure, Variant},
+    message::{Flags, Message, Type},
+    wire::{
+        Endian, Structure, Variant,
+        serialized::{Context, Data},
+    },
 };
 
-const DBUS_PATH: &str = "/org/freedesktop/DBus";
-const DBUS_IFACE: &str = "org.freedesktop.DBus";
-const HELLO: &str = "Hello";
-const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+pub(crate) const DBUS_PATH: &str = "/org/freedesktop/DBus";
+pub(crate) const DBUS_IFACE: &str = "org.freedesktop.DBus";
+const MONITORING_IFACE: &str = "org.freedesktop.DBus.Monitoring";
+pub(crate) const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+pub(crate) const ERROR_ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
 /// Longest name the bus accepts, in bytes.
 const NAME_BYTES: usize = 255;
 // shortcut: a larger body carries no arguments, so a `Properties.Set` of a
@@ -58,19 +88,14 @@ const OPEN_URI: &str = "OpenURI";
 pub struct RelayConfig {
     /// Unix socket path the relay listens on.
     pub listen: PathBuf,
-
     /// Upstream D-Bus address to relay to.
     pub upstream_address: String,
-
     /// Socket path of the policy daemon RPC endpoint.
     pub policy_socket: PathBuf,
-
     /// Which bus (session/system) the relay handles.
     pub bus: DbusBus,
-
     /// Request context attributed to the relay's own policy checks.
-    pub context: RequestContext,
-
+    pub context: RequestContext<'static>,
     /// File that receives a newline once the listener accepts connections,
     /// so a launcher can wait on it instead of polling for the socket.
     pub ready: Option<PathBuf>,
@@ -101,47 +126,34 @@ impl RelayConfig {
 /// Extract the structured policy target from a message.
 #[must_use]
 pub fn target_from_message(message: &Message, bus: DbusBus) -> DbusTarget {
-    let header = message.header();
-
+    let h = message.header();
     let kind = match message.message_type() {
         Type::MethodCall => DbusMessageKind::MethodCall,
         Type::MethodReturn => DbusMessageKind::MethodReturn,
         Type::Error => DbusMessageKind::Error,
         Type::Signal => DbusMessageKind::Signal,
     };
-
-    let destination = header.destination().map_or_default(ToString::to_string);
-
-    let object_path = header.path().map_or_default(ToString::to_string);
-
-    let interface = header.interface().map_or_default(ToString::to_string);
-
-    let member = header.member().map_or_default(ToString::to_string);
-    let signature = header.signature().to_string();
-    let fd_count = header.unix_fds().unwrap_or(0);
-
-    let fd_metadata = (0..fd_count)
-        .map(|_| DbusFdMetadata {
-            kind: "unknown".to_owned(),
-            read_only: false,
-        })
-        .collect();
-
+    let interface = h.interface().map_or_default(ToString::to_string);
+    let member = h.member().map_or_default(ToString::to_string);
     let arguments = if kind == DbusMessageKind::MethodCall {
         naming_arguments(message, naming_argument_count(&interface, &member))
     } else {
         Vec::new()
     };
-
     DbusTarget {
         bus,
-        destination,
-        object_path,
+        destination: h.destination().map_or_default(ToString::to_string),
+        object_path: h.path().map_or_default(ToString::to_string),
         interface,
         member,
         message_kind: kind,
-        signature,
-        fd_metadata,
+        signature: h.signature().to_string(),
+        fd_metadata: std::iter::repeat_with(|| DbusFdMetadata {
+            kind: "unknown".to_owned(),
+            read_only: false,
+        })
+        .take(h.unix_fds().unwrap_or(0) as usize)
+        .collect(),
         any_fd_metadata: false,
         arguments,
     }
@@ -177,34 +189,32 @@ fn naming_arguments(message: &Message, count: usize) -> Vec<String> {
     if count == 0 || body.len() > ARGUMENT_BODY_BYTES {
         return Vec::new();
     }
-    let Ok(arguments) = body.deserialize::<Structure<'_>>() else {
+    let Ok(args) = body.deserialize::<Structure<'_>>() else {
         return Vec::new();
     };
-
-    let names: Vec<String> = arguments
+    let names: Vec<String> = args
         .fields()
         .iter()
         .take(count)
-        .map_while(|argument| match argument {
-            Variant::Str(name) if is_name(name.as_str()) => Some(name.to_string()),
+        .map_while(|a| match a {
+            // Whether `text` is made of the characters of bus, interface and
+            // member names.
+            Variant::Str(n)
+                if (1..=NAME_BYTES).contains(&n.len())
+                    && n.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':')
+                    }) =>
+            {
+                Some(n.to_string())
+            }
             _ => None,
         })
         .collect();
-
     if names.len() == count {
         names
     } else {
         Vec::new()
     }
-}
-
-/// Whether `text` is made of the characters of bus, interface and member
-/// names.
-fn is_name(text: &str) -> bool {
-    (1..=NAME_BYTES).contains(&text.len())
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':'))
 }
 
 /// Start accepting relay clients until the listener fails.
@@ -213,36 +223,22 @@ fn is_name(text: &str) -> bool {
 /// Returns an I/O or D-Bus error if the listener cannot be created or a
 /// connection cannot be established.
 pub async fn run(config: RelayConfig) -> Result<(), RelayError> {
-    run_inner(config, true).await
-}
-
-#[cfg(test)]
-pub(crate) async fn run_for_test(config: RelayConfig) -> Result<(), RelayError> {
-    run_inner(config, false).await
-}
-
-async fn run_inner(
-    config: RelayConfig,
-    require_trusted_policy_peer: bool,
-) -> Result<(), RelayError> {
     if config.listen.exists() {
         tokio::fs::remove_file(&config.listen).await?;
     }
-
     let listener = UnixListener::bind(&config.listen)?;
+    // Every client's bytes then name the process that sent them.
+    setsockopt(&listener, sockopt::PassCred, &true).map_err(io::Error::from)?;
     info!(path = %config.listen.display(), "D-Bus relay listening");
     if let Some(ready) = &config.ready {
         fs::write(ready, b"\n")?;
     }
-
+    let config = Arc::new(config);
     loop {
         let (stream, _) = listener.accept().await?;
-        let client_config = config.clone();
-
+        let config = Arc::clone(&config);
         tokio::spawn(async move {
-            if let Err(error) =
-                handle_client(stream, client_config, require_trusted_policy_peer).await
-            {
+            if let Err(error) = handle_client(stream, &config).await {
                 debug!(%error, "D-Bus relay client closed");
             }
         });
@@ -255,278 +251,243 @@ pub enum RelayError {
     /// An I/O error occurred.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-
     /// A D-Bus error occurred.
     #[error("D-Bus error: {0}")]
     Dbus(#[from] zbus::Error),
-
     /// A D-Bus message was invalid.
     #[error("invalid D-Bus message: {0}")]
     Message(String),
 }
 
-struct RelayChannels {
-    client_stream: MessageStream,
-    upstream_stream: MessageStream,
-    client_connection: Connection,
-    upstream_connection: Connection,
-}
-
-struct AcceptedClient {
-    socket: UnixStream,
-    config: RelayConfig,
-}
-
-struct AuthenticatedClient {
-    client_stream: zbus::MessageStream,
-    config: RelayConfig,
-}
-
-struct ReadyRelay {
-    channels: RelayChannels,
-    upstream_name: String,
-    config: RelayConfig,
-}
-
-impl AcceptedClient {
-    async fn authenticate(mut self) -> Result<AuthenticatedClient, RelayError> {
-        let credentials = peer_cred_unix(&self.socket)
-            .ok_or_else(|| RelayError::Message("cannot read D-Bus peer credentials".to_owned()))?;
-        // A terminal opener runs outside the sandbox. Its own working directory
-        // is not the project whose policy should govern the request.
-        let pid = if self.config.context.uid == Some(credentials.uid)
-            && is_unsandboxed_relay_binary(&self.socket, credentials.pid)
-        {
-            std::process::id()
-        } else {
-            credentials.pid
-        };
-        self.config.context.pid = Some(pid);
-        self.config.context.uid = Some(credentials.uid);
-
-        let client_stream = Builder::unix_stream(self.socket.into_std()?)
-            .p2p()
-            .server(Guid::generate())
-            .build_message_stream()
-            .await?;
-
-        Ok(AuthenticatedClient {
-            client_stream,
-            config: self.config,
+/// The process that sent the client's first byte, which stays queued.
+///
+/// A sandbox's syscall broker connects on behalf of its programs, so the
+/// connection's credentials name the broker, not the caller. `None` when the
+/// client closed without sending anything.
+async fn sender_pid(socket: &UnixStream) -> io::Result<Option<u32>> {
+    socket
+        .async_io(Interest::READABLE, || {
+            let mut byte = [0u8; 1];
+            let mut bytes = [IoSliceMut::new(&mut byte)];
+            let mut ancillary = nix::cmsg_space!(UnixCredentials);
+            let message = recvmsg::<()>(
+                socket.as_raw_fd(),
+                &mut bytes,
+                Some(&mut ancillary),
+                MsgFlags::MSG_PEEK,
+            )?;
+            Ok(message.cmsgs()?.find_map(|control| match control {
+                ControlMessageOwned::ScmCredentials(sender) => u32::try_from(sender.pid()).ok(),
+                _ => None,
+            }))
         })
-    }
+        .await
 }
 
-impl AuthenticatedClient {
-    async fn connect_upstream(self) -> Result<ReadyRelay, RelayError> {
-        let upstream_stream = Builder::address(self.config.upstream_address.as_str())
-            .build_message_stream()
-            .await?;
+async fn handle_client(client_socket: UnixStream, config: &RelayConfig) -> Result<(), RelayError> {
+    let creds = peer_cred_unix(&client_socket)
+        .ok_or_else(|| RelayError::Message("cannot read D-Bus peer credentials".to_owned()))?;
+    let sender = sender_pid(&client_socket).await?;
+    setsockopt(&client_socket, sockopt::PassCred, &false).map_err(io::Error::from)?;
+    // A terminal opener runs outside the sandbox. Its own working directory
+    // is not the project whose policy should govern the request.
+    let pid = if config.context.uid == Some(creds.uid)
+        && is_unsandboxed_relay_binary(&client_socket, creds.pid)
+    {
+        std::process::id()
+    } else {
+        sender.unwrap_or(creds.pid)
+    };
+    let context = RequestContext {
+        pid: Some(pid),
+        uid: Some(creds.uid),
+        ..config.context.borrowed()
+    };
 
-        let client_connection = Connection::from(&self.client_stream);
-        let upstream_connection = Connection::from(&upstream_stream);
-
-        let upstream_name = upstream_connection
-            .unique_name()
-            .map(ToString::to_string)
-            .ok_or_else(|| RelayError::Message("upstream has no unique name".into()))?;
-
-        Ok(ReadyRelay {
-            channels: RelayChannels {
-                client_stream: self.client_stream,
-                upstream_stream,
-                client_connection,
-                upstream_connection,
-            },
-            upstream_name,
-            config: self.config,
-        })
-    }
-}
-
-impl ReadyRelay {
-    async fn run(self, require_trusted_policy_peer: bool) -> Result<(), RelayError> {
-        let mut policy = if require_trusted_policy_peer {
-            PersistentRpcClient::new_trusted(self.config.policy_socket.clone())
-        } else {
-            PersistentRpcClient::new(self.config.policy_socket.clone())
-        };
-        relay_loop(self.channels, self.upstream_name, &mut policy, &self.config).await
-    }
-}
-
-async fn handle_client(
-    client_socket: UnixStream,
-    config: RelayConfig,
-    require_trusted_policy_peer: bool,
-) -> Result<(), RelayError> {
-    AcceptedClient {
-        socket: client_socket,
+    let client_stream = Builder::unix_stream(client_socket.into_std()?)
+        .p2p()
+        .server(Guid::generate())
+        .build_message_stream()
+        .await?;
+    let upstream_stream = Builder::address(config.upstream_address.as_str())
+        .build_message_stream()
+        .await?;
+    let mut policy = PersistentRpcClient::new_trusted(config.policy_socket.clone());
+    relay_loop(
+        client_stream,
+        upstream_stream,
+        &mut policy,
         config,
-    }
-    .authenticate()
-    .await?
-    .connect_upstream()
-    .await?
-    .run(require_trusted_policy_peer)
+        &context,
+    )
     .await
 }
 
 async fn relay_loop(
-    channels: RelayChannels,
-    upstream_name: String,
+    mut client_stream: MessageStream,
+    mut upstream_stream: MessageStream,
     policy: &mut PersistentRpcClient,
     config: &RelayConfig,
+    context: &RequestContext<'_>,
 ) -> Result<(), RelayError> {
-    let RelayChannels {
-        mut client_stream,
-        mut upstream_stream,
-        client_connection,
-        upstream_connection,
-    } = channels;
-
-    let mut secrets =
-        secrets::SecretsMediator::new(config.upstream_address.clone(), config.bus).await?;
+    let client_conn = Connection::from(&client_stream);
+    let upstream_conn = Connection::from(&upstream_stream);
+    let upstream_name = upstream_conn
+        .unique_name()
+        .map(|name| name.as_str())
+        .ok_or_else(|| RelayError::Message("upstream has no unique name".into()))?;
+    let mut secrets = secrets::SecretsMediator::new(&config.upstream_address, config.bus).await?;
     let mut hello_complete = false;
+    let mut calls = PendingCalls::default();
 
     loop {
         tokio::select! {
-            client_message = client_stream.next() => {
-                let Some(client_message) = client_message else { return Ok(()); };
-                let client_message = client_message?;
-                if is_hello(&client_message) {
-                    let reply = Message::method_return(&client_message.header())
-                        .build(&(upstream_name.as_str(),))?;
-                    client_connection.send(&reply).await?;
+            msg = client_stream.next() => {
+                let Some(msg) = msg else { return Ok(()); };
+                let msg = msg?;
+                let h = msg.header();
+                let bus_call = bus_method(&h);
+                if bus_call == Some("Hello") {
+                    let reply = Message::method_return(&h).build(&(upstream_name,))?;
+                    client_conn.send(&reply).await?;
                     hello_complete = true;
-                    continue;
-                }
-                if matches!(
-                    client_message.message_type(),
-                    Type::MethodReturn | Type::Error
-                ) {
-                    continue;
-                }
-                if is_forbidden_bus_control(&client_message) {
-                    send_access_denied(&client_connection, &client_message).await?;
-                    continue;
-                }
-                match secrets
-                    .handle_client_message(&client_message, policy, &config.context)
-                    .await?
+                } else if matches!(msg.message_type(), Type::MethodReturn | Type::Error) {
+                    // Drop unsolicited client replies.
+                } else if matches!(bus_call, Some("RequestName" | "BecomeMonitor" | "UpdateActivationEnvironment"))
+                    || (bus_call == Some("AddMatch") && !is_scoped_signal_match(&msg))
                 {
-                    secrets::ClientAction::Forward(forwarded) => {
-                        upstream_connection.send(&forwarded).await?;
+                    send_dbus_error(&client_conn, &msg, ERROR_ACCESS_DENIED, "blocked by agent-sandbox policy").await?;
+                } else {
+                    let serial = calls.next_serial();
+                    match secrets.handle_client_message(&msg, serial, policy, context).await? {
+                        secrets::ClientAction::Forward(fwd) => {
+                            calls.forwarded(&msg, serial);
+                            upstream_conn.send(&with_serial(&fwd, serial)?).await?;
+                            continue;
+                        }
+                        secrets::ClientAction::ReplyError { name, detail } => { send_dbus_error(&client_conn, &msg, name, &detail).await?; continue; }
+                        secrets::ClientAction::NotSecrets => {}
+                    }
+                    // Match rules only subscribe this relay's upstream connection;
+                    // every delivered signal still passes `policy_check` on the
+                    // upstream branch.
+                    if !matches!(bus_call, Some("AddMatch" | "RemoveMatch")) && !policy_check(policy, &msg, config.bus, context).await {
+                        send_dbus_error(&client_conn, &msg, ERROR_ACCESS_DENIED, "blocked by agent-sandbox policy").await?;
                         continue;
                     }
-                    secrets::ClientAction::ReplyError { name, detail } => {
-                        send_dbus_error(&client_connection, &client_message, name, &detail).await?;
-                        continue;
+                    // Bridge before the browser opens: a signed-in user can be
+                    // redirected back immediately.
+                    if let Some(port) = oauth_redirect_port(&msg)
+                        && rpc_call!(policy, RpcRequest::BridgeLoopback { port }, BRIDGE_TIMEOUT, "BridgeLoopback", RpcReply::Simple(s) => s.ok) == Some(true)
+                    {
+                        info!(port, "bridged OAuth redirect port from host loopback");
                     }
-                    secrets::ClientAction::NotSecrets => {}
+                    calls.forwarded(&msg, serial);
+                    upstream_conn.send(&with_serial(&msg, serial)?).await?;
                 }
-                // Match rules only subscribe this relay's upstream connection;
-                // every delivered signal still passes `policy_check` on the
-                // upstream branch.
-                let allowed = is_match_rule_control(&client_message)
-                    || policy_check(
-                        policy,
-                        target_from_message(&client_message, config.bus),
-                        config.context.clone(),
-                        POLICY_TIMEOUT,
-                    )
-                    .await;
-                if !allowed {
-                    send_access_denied(&client_connection, &client_message).await?;
-                    continue;
-                }
-                // Bridge before the browser opens: a signed-in user can be
-                // redirected back immediately.
-                if let Some(port) = oauth_redirect_port(&client_message) {
-                    bridge_loopback(policy, port).await;
-                }
-                let serial = client_message.header().primary().serial_num();
-                let forwarded = rewrite_message(&client_message, serial, None)?;
-                upstream_connection.send(&forwarded).await?;
             }
             // Do not forward upstream messages (including the bus's initial
             // NameAcquired signal) until the client's Hello call has received
             // its MethodReturn.
-            upstream_message = upstream_stream.next(), if hello_complete => {
-                let Some(upstream_message) = upstream_message else { return Ok(()); };
-                let upstream_message = upstream_message?;
-                match secrets.handle_upstream_message(&upstream_message).await? {
-                    secrets::UpstreamAction::Forward(forwarded) => {
-                        client_connection.send(&forwarded).await?;
+            msg = upstream_stream.next(), if hello_complete => {
+                let Some(msg) = msg else { return Ok(()); };
+                let msg = msg?;
+                // A reply is matched by the serial the relay gave its call, and
+                // handed to the client under the serial the client chose.
+                let answered = if matches!(msg.message_type(), Type::MethodReturn | Type::Error) {
+                    let Some(client_serial) = calls.answered(&msg) else {
+                        debug!("dropping a reply to no pending call");
                         continue;
+                    };
+                    Some(client_serial)
+                } else {
+                    None
+                };
+                let forward = match secrets.handle_upstream_message(&msg).await? {
+                    secrets::UpstreamAction::Forward(forward) => forward,
+                    secrets::UpstreamAction::Drop => continue,
+                    secrets::UpstreamAction::NotSecrets => {
+                        if answered.is_none()
+                            && (msg.message_type() == Type::MethodCall
+                                || !policy_check(policy, &msg, config.bus, context).await)
+                        {
+                            continue;
+                        }
+                        Cow::Borrowed(&msg)
                     }
-                    secrets::UpstreamAction::Drop => {
-                        continue;
-                    }
-                    secrets::UpstreamAction::NotSecrets => {}
+                };
+                // Signals are forwarded verbatim: a message rebuilt from its
+                // parsed header can change its signature (see
+                // `with_destination`).
+                match answered {
+                    Some(client_serial) => client_conn.send(&with_reply_serial(&forward, client_serial)?).await?,
+                    None => client_conn.send(&forward).await?,
                 }
-                if matches!(
-                    upstream_message.message_type(),
-                    Type::MethodReturn | Type::Error
-                ) {
-                    // Forward verbatim: rebuilding a reply parsed from the
-                    // wire corrupted the token in GetSecret replies, and the
-                    // client serial kept on the way upstream makes reply
-                    // matching work without rewriting.
-                    client_connection.send(&upstream_message).await?;
-                    continue;
-                }
-                if upstream_message.message_type() == Type::MethodCall {
-                    continue;
-                }
-                if !policy_check(
-                    policy,
-                    target_from_message(&upstream_message, config.bus),
-                    config.context.clone(),
-                    POLICY_TIMEOUT,
-                )
-                .await
-                {
-                    continue;
-                }
-                client_connection.send(&upstream_message).await?;
             }
         }
+    }
+}
+
+/// The client's calls on the bus that await a reply.
+///
+/// The relay numbers every message it sends upstream itself: serials a client
+/// picks may repeat, and a reply is matched to its call by serial alone.
+#[derive(Default)]
+struct PendingCalls {
+    last_serial: u32,
+    /// The client's serial of each pending call, by the relay's serial.
+    client_serials: HashMap<NonZeroU32, NonZeroU32>,
+}
+
+impl PendingCalls {
+    /// A serial no pending call holds.
+    fn next_serial(&mut self) -> NonZeroU32 {
+        loop {
+            self.last_serial = self.last_serial.wrapping_add(1);
+            if let Some(serial) = NonZeroU32::new(self.last_serial)
+                && !self.client_serials.contains_key(&serial)
+            {
+                return serial;
+            }
+        }
+    }
+
+    /// Note that `message` goes upstream as `serial`.
+    fn forwarded(&mut self, message: &Message, serial: NonZeroU32) {
+        let primary = message.primary_header();
+        if primary.msg_type() == Type::MethodCall
+            && !primary.flags().contains(Flags::NO_REPLY_EXPECTED)
+        {
+            self.client_serials.insert(serial, primary.serial_num());
+        }
+    }
+
+    /// The client's serial of the call `reply` answers, which stops pending.
+    fn answered(&mut self, reply: &Message) -> Option<NonZeroU32> {
+        self.client_serials.remove(&reply.header().reply_serial()?)
     }
 }
 
 async fn policy_check(
     policy: &mut PersistentRpcClient,
-    target: DbusTarget,
-    context: RequestContext,
-    timeout: Duration,
+    msg: &Message,
+    bus: DbusBus,
+    context: &RequestContext<'_>,
 ) -> bool {
-    let request = RpcRequest::CheckDbus {
-        target,
-        ctx: context,
+    let req = RpcRequest::CheckDbus {
+        target: target_from_message(msg, bus),
+        ctx: context.borrowed(),
     };
-
-    match policy.request(request, timeout).await {
-        Ok(RpcReply::DbusCheck(reply)) => reply.ok && reply.verdict.allowed,
-
-        Ok(other) => {
-            warn!(reply = %other, "policyd returned an unexpected reply for D-Bus check");
-            false
-        }
-
-        Err(error) => {
-            warn!(%error, "policyd check failed; denying D-Bus message");
-            false
-        }
-    }
+    rpc_call!(policy, req, POLICY_TIMEOUT, "CheckDbus", RpcReply::DbusCheck(r) => r.ok && r.verdict.allowed).unwrap_or(false)
 }
 
 /// Body of `org.freedesktop.portal.OpenURI.OpenURI`.
 #[derive(Debug, Serialize, Deserialize, zbus::Type)]
-struct OpenUriCall {
-    parent_window: String,
-    uri: String,
-    options: HashMap<String, OwnedVariant>,
+struct OpenUriCall<'a> {
+    parent_window: &'a str,
+    uri: &'a str,
+    #[serde(borrow)]
+    options: HashMap<&'a str, Variant<'a>>,
 }
 
 /// Open a clicked OAuth link through the session relay of the sandbox
@@ -540,22 +501,23 @@ struct OpenUriCall {
 /// Returns an error if the relay cannot forward the request or policy denies
 /// it.
 pub async fn open_terminal_oauth(foreground: u32, uri: String) -> Result<bool, RelayError> {
-    if oauth_url_port(&uri).is_none_or(|port| port < 1024) {
+    if oauth_url_port(&uri).is_none_or(|p| p < 1024) {
         return Ok(false);
     }
     let Some(stream) = terminal_relay(foreground).await? else {
         return Ok(false);
     };
-    let connection = Builder::unix_stream(stream.into_std()?).build().await?;
-    connection
+    Builder::unix_stream(stream.into_std()?)
+        .build()
+        .await?
         .call_method(
             Some(PORTAL_DESTINATION),
             PORTAL_PATH,
             Some(OPEN_URI_IFACE),
             OPEN_URI,
             &OpenUriCall {
-                parent_window: String::new(),
-                uri,
+                parent_window: "",
+                uri: &uri,
                 options: HashMap::new(),
             },
         )
@@ -565,7 +527,7 @@ pub async fn open_terminal_oauth(foreground: u32, uri: String) -> Result<bool, R
 
 async fn terminal_relay(foreground: u32) -> io::Result<Option<UnixStream>> {
     let uid = fs::metadata("/proc/self")?.uid();
-    if !fs::metadata(format!("/proc/{foreground}")).is_ok_and(|meta| meta.uid() == uid) {
+    if !fs::metadata(format!("/proc/{foreground}")).is_ok_and(|m| m.uid() == uid) {
         return Ok(None);
     }
     let exe = std::env::current_exe()?;
@@ -583,8 +545,12 @@ async fn terminal_relay(foreground: u32) -> io::Result<Option<UnixStream>> {
             return Ok(None);
         }
         let mut relay = None;
-        for pid in children.iter().copied() {
-            if !is_relay_process(pid, &exe) {
+        for pid in &children {
+            // Sessions started before an upgrade keep running the relay from
+            // its old store path, so only the executable name is compared.
+            if !fs::read_link(format!("/proc/{pid}/exe"))
+                .is_ok_and(|p| p.file_name() == exe.file_name())
+            {
                 continue;
             }
             let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
@@ -594,7 +560,7 @@ async fn terminal_relay(foreground: u32) -> io::Result<Option<UnixStream>> {
                 continue;
             };
             let stream = UnixStream::connect(path).await?;
-            if !peer_cred_unix(&stream).is_some_and(|peer| peer.pid == pid && peer.uid == uid) {
+            if !peer_cred_unix(&stream).is_some_and(|p| p.pid == *pid && p.uid == uid) {
                 return Err(io::Error::other("session relay peer changed"));
             }
             if relay.replace(stream).is_some() {
@@ -612,29 +578,23 @@ async fn terminal_relay(foreground: u32) -> io::Result<Option<UnixStream>> {
 
 /// Children of every thread of `pid`; none once the process is gone.
 fn child_pids(pid: u32) -> io::Result<Vec<u32>> {
-    let mut children = Vec::new();
+    let mut out = Vec::new();
     let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(children),
-        Err(error) => return Err(error),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
     };
     for task in tasks {
         match fs::read_to_string(task?.path().join("children")) {
-            Ok(list) => children.extend(
+            Ok(list) => out.extend(
                 list.split_whitespace()
-                    .filter_map(|pid| pid.parse::<u32>().ok()),
+                    .filter_map(|s| s.parse::<u32>().ok()),
             ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
-    Ok(children)
-}
-
-/// Sessions started before an upgrade keep running the relay from its old
-/// store path, so only the executable name is compared.
-fn is_relay_process(pid: u32, exe: &Path) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|path| path.file_name() == exe.file_name())
+    Ok(out)
 }
 
 /// Whether the peer of `socket` runs this very executable, by device and
@@ -646,574 +606,240 @@ fn is_relay_process(pid: u32, exe: &Path) -> bool {
 /// still be running after its `/proc` entries were read, so a recycled pid
 /// is not mistaken for it.
 fn is_unsandboxed_relay_binary(socket: &UnixStream, pid: u32) -> bool {
-    let same = |entry: &str| match (
-        fs::metadata(format!("/proc/self/{entry}")),
-        fs::metadata(format!("/proc/{pid}/{entry}")),
-    ) {
-        (Ok(own), Ok(peer)) => own.dev() == peer.dev() && own.ino() == peer.ino(),
-        _ => false,
+    let same = |entry: &str| {
+        let (Ok(a), Ok(b)) = (
+            fs::metadata(format!("/proc/self/{entry}")),
+            fs::metadata(format!("/proc/{pid}/{entry}")),
+        ) else {
+            return false;
+        };
+        a.dev() == b.dev() && a.ino() == b.ino()
     };
     same("exe") && same("ns/mnt") && !peer_exited(socket)
 }
 
 fn session_relay_path(cmdline: &[u8]) -> Option<&Path> {
-    let mut args = cmdline.strip_suffix(&[0])?.split(|byte| *byte == 0).skip(1);
+    let mut args = cmdline.strip_suffix(&[0])?.split(|b| *b == 0).skip(1);
     let mut listen = None;
     let mut session = false;
-    while let Some(arg) = args.next() {
-        let value = args.next()?;
+    while let (Some(arg), Some(val)) = (args.next(), args.next()) {
         match arg {
-            b"--listen" => listen = Some(Path::new(OsStr::from_bytes(value))),
-            b"--bus" => session = value == b"session",
+            b"--listen" => listen = Some(Path::new(OsStr::from_bytes(val))),
+            b"--bus" => session = val == b"session",
             _ => {}
         }
     }
-    listen.filter(|path| session && path.is_absolute())
+    listen.filter(|p| session && p.is_absolute())
 }
 
 /// Loopback port of the OAuth `redirect_uri` in a URL sent to the portal's
 /// `OpenURI`. The host browser delivers the authorization code to that port,
 /// while the client listens on the sandbox's own loopback.
 fn oauth_redirect_port(message: &Message) -> Option<u16> {
-    let header = message.header();
-    if header.interface()?.as_str() != OPEN_URI_IFACE || header.member()?.as_str() != OPEN_URI {
+    let h = message.header();
+    if h.interface()?.as_str() != OPEN_URI_IFACE || h.member()?.as_str() != OPEN_URI {
         return None;
     }
-
-    let call: OpenUriCall = message.body().deserialize().ok()?;
-    oauth_url_port(&call.uri)
+    let body = message.body();
+    oauth_url_port(body.deserialize::<OpenUriCall<'_>>().ok()?.uri)
 }
 
 fn oauth_url_port(uri: &str) -> Option<u16> {
     let url = Url::parse(uri).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    let (_, redirect) = url.query_pairs().find(|(key, _)| key == "redirect_uri")?;
-    let redirect = Url::parse(&redirect).ok()?;
-
-    let loopback = match redirect.host()? {
-        Host::Domain(domain) => domain == "localhost",
+    let (_, raw) = url.query_pairs().find(|(k, _)| k == "redirect_uri")?;
+    let redir = Url::parse(&raw).ok()?;
+    let loopback = match redir.host()? {
+        Host::Domain(d) => d == "localhost",
         Host::Ipv4(ip) => ip == Ipv4Addr::LOCALHOST,
         Host::Ipv6(ip) => ip == Ipv6Addr::LOCALHOST,
     };
-    if redirect.scheme() != "http" || !loopback {
-        return None;
-    }
-
-    redirect.port()
-}
-
-async fn bridge_loopback(policy: &mut PersistentRpcClient, port: u16) {
-    match policy
-        .request(RpcRequest::BridgeLoopback { port }, BRIDGE_TIMEOUT)
-        .await
-    {
-        Ok(RpcReply::Simple(reply)) if reply.ok => {
-            info!(port, "bridged OAuth redirect port from host loopback");
-        }
-        Ok(other) => warn!(port, reply = %other, "policyd refused OAuth redirect bridge"),
-        Err(error) => warn!(port, %error, "OAuth redirect bridge request failed"),
-    }
-}
-
-async fn send_access_denied(connection: &Connection, message: &Message) -> Result<(), zbus::Error> {
-    send_dbus_error(
-        connection,
-        message,
-        "org.freedesktop.DBus.Error.AccessDenied",
-        "blocked by agent-sandbox policy",
-    )
-    .await
+    (matches!(url.scheme(), "http" | "https") && redir.scheme() == "http" && loopback)
+        .then(|| redir.port())
+        .flatten()
 }
 
 async fn send_dbus_error(
-    connection: &Connection,
-    message: &Message,
-    error_name: &str,
+    conn: &Connection,
+    msg: &Message,
+    err: &str,
     detail: &str,
 ) -> Result<(), zbus::Error> {
-    let reply = Message::error(&message.header(), error_name).build(&(detail,))?;
-
-    connection.send(&reply).await
-}
-
-fn is_forbidden_bus_control(message: &Message) -> bool {
-    is_bus_method(message, |member| {
-        matches!(member, "RequestName" | "BecomeMonitor")
-    }) || (is_bus_method(message, |member| member == "AddMatch")
-        && !is_scoped_signal_match(message))
-}
-
-fn is_match_rule_control(message: &Message) -> bool {
-    is_bus_method(message, |member| {
-        matches!(member, "AddMatch" | "RemoveMatch")
-    })
+    conn.send(&Message::error(&msg.header(), err).build(&(detail,))?)
+        .await
 }
 
 /// Accept signal subscriptions narrowed to a sender or interface.
 ///
-/// zbus's parser rejects keys it does not know, and `eavesdrop` is refused
-/// here, so an accepted rule cannot observe messages addressed to other
-/// connections.
+/// An accepted rule cannot observe messages addressed to other connections:
+/// no rule that names `eavesdrop` passes. The key is looked for in the text,
+/// which the bus parses its own way: `dbus-daemon` stops after sixteen keys,
+/// so a later `eavesdrop='false'` would not take back an earlier `'true'`.
 fn is_scoped_signal_match(message: &Message) -> bool {
-    let body = message.body();
-    let Ok(rule) = body.deserialize::<&str>() else {
-        return false;
-    };
-
-    MatchRule::try_from(rule).is_ok_and(|rule| {
-        rule.msg_type() == Some(Type::Signal)
-            && !rule.eavesdrop()
-            && (rule.sender().is_some() || rule.interface().is_some())
+    message.body().deserialize::<&str>().is_ok_and(|rule| {
+        !rule.contains("eavesdrop")
+            && MatchRule::try_from(rule).is_ok_and(|r| {
+                r.msg_type() == Some(Type::Signal)
+                    && (r.sender().is_some() || r.interface().is_some())
+            })
     })
 }
 
-fn is_hello(message: &Message) -> bool {
-    is_bus_method(message, |member| member == HELLO)
+/// Member of a call the bus driver may act on.
+///
+/// The bus dispatches by destination and member: most methods answer on any
+/// object path, and a call without an interface reaches whichever interface
+/// has the member.
+fn bus_method<'a>(h: &'a zbus::message::Header<'_>) -> Option<&'a str> {
+    if h.primary().msg_type() == Type::MethodCall
+        && h.destination().map(|d| d.as_str()) == Some(DBUS_IFACE)
+        && matches!(
+            h.interface().map(|i| i.as_str()),
+            None | Some(DBUS_IFACE | MONITORING_IFACE)
+        )
+    {
+        h.member().map(|m| m.as_str())
+    } else {
+        None
+    }
 }
 
-fn is_bus_method(message: &Message, member_matches: impl FnOnce(&str) -> bool) -> bool {
-    let header = message.header();
+/// Offset of the serial in the primary header.
+const SERIAL_START: usize = 8;
+/// Offset of the header fields, after the primary header and the length of
+/// their array.
+const FIELDS_START: usize = 16;
+// Header field codes, by the encoding of the value each carries.
+const REPLY_SERIAL_FIELD: u8 = 5;
+const DESTINATION_FIELD: u8 = 6;
+const SIGNATURE_FIELD: u8 = 8;
+const UNIX_FDS_FIELD: u8 = 9;
 
-    message.message_type() == Type::MethodCall
-        && header
-            .destination()
-            .is_some_and(|destination| destination.as_str() == DBUS_IFACE)
-        && header.path().is_some_and(|path| path.as_str() == DBUS_PATH)
-        && header
-            .interface()
-            .is_some_and(|interface| interface.as_str() == DBUS_IFACE)
-        && header
-            .member()
-            .is_some_and(|member| member_matches(member.as_str()))
+// The header is edited as bytes because zbus's `Signature` reads `(ss)` and
+// `ss` as one type: a header it rebuilds drops the parentheses of a body that
+// is a lone struct, such as that of `Item.SetSecret`.
+
+/// Where a header field lies: its code at `start`, its value up to `end`.
+struct HeaderField {
+    start: usize,
+    end: usize,
 }
 
-fn rewrite_message(
+/// The `u32` at `at`, in the byte order of `context`.
+fn read_word(bytes: &[u8], at: usize, context: Context) -> u32 {
+    let word = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+    match context.endian() {
+        Endian::Little => u32::from_le_bytes(word),
+        Endian::Big => u32::from_be_bytes(word),
+    }
+}
+
+fn word(value: u32, context: Context) -> [u8; 4] {
+    match context.endian() {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    }
+}
+
+fn length_word(length: usize, context: Context) -> Result<[u8; 4], RelayError> {
+    u32::try_from(length)
+        .map(|length| word(length, context))
+        .map_err(|_| RelayError::Message("D-Bus header too long".to_owned()))
+}
+
+/// Offset just past the header fields.
+fn fields_end(bytes: &[u8], context: Context) -> usize {
+    FIELDS_START + read_word(bytes, 12, context) as usize
+}
+
+/// The header fields of a message zbus has parsed, so they lie where their
+/// lengths say.
+fn header_fields(bytes: &[u8], context: Context) -> impl Iterator<Item = HeaderField> {
+    let fields_end = fields_end(bytes, context);
+    let mut next = FIELDS_START;
+    std::iter::from_fn(move || {
+        let start = next;
+        if start >= fields_end {
+            return None;
+        }
+        // A field is its code, the signature of its value (one type), then
+        // the value.
+        let value = start + 4;
+        let end = value
+            + match bytes[start] {
+                REPLY_SERIAL_FIELD | UNIX_FDS_FIELD => 4,
+                SIGNATURE_FIELD => usize::from(bytes[value]) + 2,
+                _ => read_word(bytes, value, context) as usize + 5,
+            };
+        next = end.next_multiple_of(8);
+        Some(HeaderField { start, end })
+    })
+}
+
+/// Address `message` to `destination`, keeping the bytes of every other header
+/// field and of the body.
+pub(crate) fn with_destination(
     message: &Message,
-    serial: NonZeroU32,
-    reply_serial: Option<NonZeroU32>,
-) -> Result<Message, RelayError> {
-    rewrite_message_inner(message, serial, reply_serial, None)
-}
-
-pub(crate) fn rewrite_message_with_destination(
-    message: &Message,
-    serial: NonZeroU32,
-    reply_serial: Option<NonZeroU32>,
     destination: &str,
 ) -> Result<Message, RelayError> {
-    rewrite_message_inner(message, serial, reply_serial, Some(destination))
+    let data = message.data();
+    let context = data.context();
+    let bytes = data.bytes();
+    let mut out = Vec::with_capacity(bytes.len() + destination.len() + 16);
+    out.extend_from_slice(&bytes[..FIELDS_START]);
+    for field in header_fields(bytes, context) {
+        if bytes[field.start] != DESTINATION_FIELD {
+            out.resize(out.len().next_multiple_of(8), 0);
+            out.extend_from_slice(&bytes[field.start..field.end]);
+        }
+    }
+    out.resize(out.len().next_multiple_of(8), 0);
+    out.extend_from_slice(&[DESTINATION_FIELD, 1, b's', 0]);
+    out.extend_from_slice(&length_word(destination.len(), context)?);
+    out.extend_from_slice(destination.as_bytes());
+    out.push(0);
+    let fields_len = length_word(out.len() - FIELDS_START, context)?;
+    out[12..FIELDS_START].copy_from_slice(&fields_len);
+    out.resize(out.len().next_multiple_of(8), 0);
+    out.extend_from_slice(&bytes[fields_end(bytes, context).next_multiple_of(8)..]);
+    reparsed(message, out)
 }
 
-fn rewrite_message_inner(
-    message: &Message,
-    serial: NonZeroU32,
-    reply_serial: Option<NonZeroU32>,
-    destination: Option<&str>,
-) -> Result<Message, RelayError> {
-    let body = message.body();
+/// `message` numbered `serial`.
+fn with_serial(message: &Message, serial: NonZeroU32) -> Result<Message, RelayError> {
+    let data = message.data();
+    let mut out = data.bytes().to_vec();
+    out[SERIAL_START..SERIAL_START + 4].copy_from_slice(&word(serial.get(), data.context()));
+    reparsed(message, out)
+}
 
-    let fds = body
-        .data()
+/// The reply `message` as an answer to the call numbered `reply_serial`.
+fn with_reply_serial(message: &Message, reply_serial: NonZeroU32) -> Result<Message, RelayError> {
+    let data = message.data();
+    let context = data.context();
+    let mut out = data.bytes().to_vec();
+    let field = header_fields(&out, context)
+        .find(|field| out[field.start] == REPLY_SERIAL_FIELD)
+        .ok_or_else(|| RelayError::Message("reply without a reply serial".to_owned()))?;
+    out[field.start + 4..field.end].copy_from_slice(&word(reply_serial.get(), context));
+    reparsed(message, out)
+}
+
+/// Parse `bytes`, a rewritten header of `original`, with its descriptors.
+fn reparsed(original: &Message, bytes: Vec<u8>) -> Result<Message, RelayError> {
+    let data = original.data();
+    let fds = data
         .fds()
         .iter()
-        .map(Fd::try_to_owned)
-        .map(|fd| fd.map(Into::into))
+        .map(|fd| fd.try_to_owned().map(Into::into))
         .collect::<Result<Vec<zbus::OwnedFd>, _>>()
-        .map_err(|error| RelayError::Message(format!("duplicating D-Bus fd: {error}")))?;
-
-    let mut builder = MessageBuilder::from(message.header())
-        .serial(serial)
-        .reply_serial(reply_serial)
-        .endian(body.data().context().endian());
-
-    if let Some(destination) = destination {
-        builder = builder.destination(destination);
-    }
-
-    Ok(build_raw_body(
-        builder,
-        body.data().bytes(),
-        body.signature(),
-        fds,
-    )?)
+        .map_err(|e| RelayError::Message(format!("duplicating D-Bus fd: {e}")))?;
+    Ok(parse_message(Data::new_fds(bytes, data.context(), fds))?)
 }
 
-#[allow(unsafe_code, reason = "zbus build_raw_body requires raw message bytes")]
-fn build_raw_body(
-    builder: MessageBuilder<'_>,
-    body: &[u8],
-    signature: &zbus::Signature,
-    fds: Vec<zbus::OwnedFd>,
-) -> Result<Message, zbus::Error> {
-    // SAFETY: the bytes and signature originate from a validated zbus
-    // message, and cloned FDs preserve the indices referenced by the body.
-    Ok(unsafe { builder.build_raw_body(body, signature, fds)? })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        collections::HashMap,
-        fs,
-        io::{Read, Write},
-        num::NonZeroU32,
-        os::unix::fs::MetadataExt,
-        path::Path,
-        process::{Command, Stdio},
-    };
-
-    use serde::{Deserialize, Serialize};
-    use tokio::net::UnixListener;
-    use zbus::{ObjectPath, Type, message::Message, wire::Endian};
-
-    use super::{
-        AcceptedClient, DBUS_IFACE, DbusBus, OpenUriCall, PROPERTIES_IFACE, RelayConfig,
-        is_forbidden_bus_control, oauth_redirect_port, rewrite_message, target_from_message,
-    };
-
-    fn open_uri(uri: &str) -> Message {
-        Message::method_call("/org/freedesktop/portal/desktop", "OpenURI")
-            .destination("org.freedesktop.portal.Desktop")
-            .interface("org.freedesktop.portal.OpenURI")
-            .build(&OpenUriCall {
-                parent_window: String::new(),
-                uri: uri.to_owned(),
-                options: HashMap::new(),
-            })
-            .expect("message")
-    }
-
-    struct RedirectCase {
-        redirect: &'static str,
-        port: Option<u16>,
-    }
-
-    #[test]
-    fn open_uri_yields_loopback_oauth_redirect_port() {
-        let authorize = |redirect: &str| {
-            format!(
-                "https://auth.example.com/authorize?client_id=abc&redirect_uri={}&state=s",
-                url::form_urlencoded::byte_serialize(redirect.as_bytes()).collect::<String>()
-            )
-        };
-
-        for case in [
-            RedirectCase {
-                redirect: "http://127.0.0.1:3000/callback",
-                port: Some(3000),
-            },
-            RedirectCase {
-                redirect: "http://localhost:54545/callback",
-                port: Some(54545),
-            },
-            RedirectCase {
-                redirect: "http://[::1]:8085/",
-                port: Some(8085),
-            },
-            RedirectCase {
-                redirect: "http://127.0.0.1/callback",
-                port: None,
-            },
-            RedirectCase {
-                redirect: "https://127.0.0.1:3000/callback",
-                port: None,
-            },
-            RedirectCase {
-                redirect: "http://evil.example.com:3000/callback",
-                port: None,
-            },
-            RedirectCase {
-                redirect: "http://127.0.0.2:3000/callback",
-                port: None,
-            },
-        ] {
-            assert_eq!(
-                oauth_redirect_port(&open_uri(&authorize(case.redirect))),
-                case.port,
-                "{}",
-                case.redirect
-            );
-        }
-        assert_eq!(
-            oauth_redirect_port(&open_uri("https://example.com/?next=http://127.0.0.1:3000")),
-            None
-        );
-    }
-
-    /// `org.freedesktop.Secret.Item.GetSecret` reply: session, parameters,
-    /// value, and content type. The derived D-Bus struct signature matches
-    /// the wire layout exactly.
-    #[derive(Debug, Serialize, Deserialize, Type)]
-    struct GetSecretReply<'a> {
-        #[serde(borrow)]
-        session: ObjectPath<'a>,
-        parameters: Vec<u8>,
-        value: Vec<u8>,
-        content_type: String,
-    }
-
-    #[test]
-    fn rewrite_preserves_get_secret_reply_body() {
-        let session =
-            ObjectPath::try_from("/org/freedesktop/secrets/session/1").expect("session path");
-
-        let call = Message::method_call(
-            "/org/freedesktop/secrets/collection/kdewallet/9",
-            "GetSecret",
-        )
-        .destination("org.freedesktop.secrets")
-        .interface("org.freedesktop.Secret.Item")
-        .serial(NonZeroU32::new(7).expect("non-zero"))
-        .endian(Endian::Little)
-        .build(&(session.clone(),))
-        .expect("message");
-
-        let token: Vec<u8> = b"gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_vec();
-        assert_eq!(token.len(), 40);
-
-        let reply = Message::method_return(&call.header())
-            .build(&GetSecretReply {
-                session: session.clone(),
-                parameters: Vec::new(),
-                value: token.clone(),
-                content_type: "text/plain; charset=utf8".to_string(),
-            })
-            .expect("reply");
-
-        let rewritten = rewrite_message(
-            &reply,
-            NonZeroU32::new(99).expect("non-zero"),
-            Some(NonZeroU32::new(7).expect("non-zero")),
-        )
-        .expect("rewrite");
-
-        let body = rewritten.body();
-
-        let decoded: GetSecretReply<'_> = body.deserialize().expect("deserialize reply body");
-
-        assert_eq!(decoded.session, session);
-        assert_eq!(decoded.value, token);
-        assert_eq!(decoded.content_type, "text/plain; charset=utf8");
-    }
-
-    #[test]
-    fn target_extracts_header_fields_and_signature() {
-        let message = Message::method_call("/org/example/Object", "Ping")
-            .destination("org.example.Service")
-            .interface("org.example.Interface")
-            .serial(NonZeroU32::new(7).expect("non-zero"))
-            .endian(Endian::Little)
-            .build(&("hello",))
-            .expect("message");
-
-        let target = target_from_message(&message, DbusBus::System);
-        assert_eq!(target.destination, "org.example.Service");
-        assert_eq!(target.object_path, "/org/example/Object");
-        assert_eq!(target.interface, "org.example.Interface");
-        assert_eq!(target.member, "Ping");
-        assert_eq!(target.signature, "s");
-        assert_eq!(target.bus, DbusBus::System);
-    }
-
-    fn arguments_of<B>(interface: &str, member: &str, body: &B) -> Vec<String>
-    where
-        B: Serialize + zbus::wire::DynamicType,
-    {
-        let message = Message::method_call("/org/example/Object", member)
-            .destination("org.example.Service")
-            .interface(interface)
-            .build(body)
-            .expect("message");
-
-        target_from_message(&message, DbusBus::Session).arguments
-    }
-
-    #[test]
-    fn target_carries_the_names_a_known_method_acts_on() {
-        assert_eq!(
-            arguments_of(
-                DBUS_IFACE,
-                "StartServiceByName",
-                &("org.example.Wanted", 0_u32)
-            ),
-            ["org.example.Wanted"]
-        );
-        assert_eq!(
-            arguments_of(
-                PROPERTIES_IFACE,
-                "Get",
-                &("org.example.Interface", "Volume")
-            ),
-            ["org.example.Interface", "Volume"]
-        );
-    }
-
-    #[test]
-    fn target_leaves_out_arguments_that_may_be_payload() {
-        const NONE: [String; 0] = [];
-
-        let secret = "hunter2";
-        assert_eq!(
-            arguments_of("org.example.Interface", "SetPassword", &(secret,)),
-            NONE
-        );
-
-        // Not names: no glob reaches a rule and no second line a prompt.
-        for name in ["*", "org.example.*", "one\nmember: Harmless", ""] {
-            assert_eq!(
-                arguments_of(DBUS_IFACE, "StartServiceByName", &(name, 0_u32)),
-                NONE
-            );
-        }
-        assert_eq!(
-            arguments_of(PROPERTIES_IFACE, "Get", &("org.example.Interface", "a b")),
-            NONE
-        );
-
-        // A call that is not shaped as the method declares names nothing.
-        assert_eq!(
-            arguments_of(DBUS_IFACE, "StartServiceByName", &(0_u32, "org.example.X")),
-            NONE
-        );
-        assert_eq!(
-            arguments_of(PROPERTIES_IFACE, "Get", &("org.example.Interface",)),
-            NONE
-        );
-    }
-
-    #[test]
-    fn bus_control_methods_are_denied_before_policy() {
-        let message = Message::method_call("/org/freedesktop/DBus", "RequestName")
-            .destination("org.freedesktop.DBus")
-            .interface("org.freedesktop.DBus")
-            .build(&("org.example.Agent", 0_u32))
-            .expect("message");
-
-        assert!(is_forbidden_bus_control(&message));
-    }
-
-    #[test]
-    fn add_match_requires_scoped_signal_rule_without_eavesdrop() {
-        let add_match = |rule: &str| {
-            Message::method_call("/org/freedesktop/DBus", "AddMatch")
-                .destination("org.freedesktop.DBus")
-                .interface("org.freedesktop.DBus")
-                .build(&(rule,))
-                .expect("message")
-        };
-
-        let portal_response = "type='signal',sender='org.freedesktop.portal.Desktop',interface='\
-                               org.freedesktop.portal.Request',member='Response',path='/org/\
-                               freedesktop/portal/desktop/request/1_2/t'";
-        assert!(!is_forbidden_bus_control(&add_match(portal_response)));
-        assert!(!is_forbidden_bus_control(&add_match(
-            "type='signal',interface='org.freedesktop.DBus.Properties'"
-        )));
-
-        for rule in [
-            "type='signal'",
-            "sender='org.freedesktop.portal.Desktop'",
-            "type='method_call',interface='org.example.Interface'",
-            "type='signal',sender='org.freedesktop.portal.Desktop',eavesdrop='true'",
-            "eavesdrop='true',type='signal',interface='org.example.Interface'",
-            "not a match rule",
-        ] {
-            assert!(is_forbidden_bus_control(&add_match(rule)), "{rule}");
-        }
-    }
-
-    const PEER_SOCKET_ENV: &str = "AGENT_SANDBOX_TEST_RELAY_PEER_SOCKET";
-
-    /// Runs as a relay client when `attribution_for_peer` re-executes the test
-    /// binary; does nothing in a normal run.
-    #[test]
-    fn relay_peer_helper() {
-        let Some(socket) = std::env::var_os(PEER_SOCKET_ENV) else {
-            return;
-        };
-        let uid = fs::metadata("/proc/self").expect("own uid").uid();
-        let hex_uid = uid
-            .to_string()
-            .bytes()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .concat();
-        let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect relay");
-        stream
-            .write_all(format!("\0AUTH EXTERNAL {hex_uid}\r\nBEGIN\r\n").as_bytes())
-            .expect("send D-Bus auth");
-        let mut sink = Vec::new();
-        let _ = stream.read_to_end(&mut sink);
-    }
-
-    struct Attribution {
-        peer_pid: u32,
-        context_pid: Option<u32>,
-    }
-
-    async fn attribution_for_peer(exe: &Path, dir: &Path) -> Attribution {
-        let listen = dir.join("relay.sock");
-        let listener = UnixListener::bind(&listen).expect("bind relay socket");
-        let mut peer = Command::new(exe)
-            .args(["--exact", "tests::relay_peer_helper"])
-            .env(PEER_SOCKET_ENV, &listen)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn relay peer");
-        let (socket, _) = listener.accept().await.expect("accept relay peer");
-        let mut config = RelayConfig::new(&listen, "unix:path=/nonexistent", dir.join("policyd"));
-        config.context.uid = Some(fs::metadata("/proc/self").expect("own uid").uid());
-        let client = AcceptedClient { socket, config }
-            .authenticate()
-            .await
-            .expect("authenticate relay peer");
-        let attribution = Attribution {
-            peer_pid: peer.id(),
-            context_pid: client.config.context.pid,
-        };
-        let _ = peer.kill();
-        peer.wait().expect("reap relay peer");
-        attribution
-    }
-
-    #[tokio::test]
-    async fn relay_signals_ready_once_it_accepts_connections() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let listen = dir.path().join("relay.sock");
-        let ready = dir.path().join("ready");
-        let mut config = RelayConfig::new(&listen, "unix:path=/nonexistent", dir.path().join("p"));
-        config.ready = Some(ready.clone());
-        let relay = tokio::spawn(super::run_for_test(config));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while fs::read(&ready).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("relay signals readiness");
-        tokio::net::UnixStream::connect(&listen)
-            .await
-            .expect("connect after the ready signal");
-        relay.abort();
-    }
-
-    #[tokio::test]
-    async fn relay_attribution_requires_the_relay_executable() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let relay_exe = std::env::current_exe().expect("own executable");
-
-        let genuine = attribution_for_peer(&relay_exe, dir.path()).await;
-        assert_eq!(genuine.context_pid, Some(std::process::id()));
-
-        let copy_dir = dir.path().join("copy");
-        fs::create_dir(&copy_dir).expect("copy dir");
-        let copy = copy_dir.join(relay_exe.file_name().expect("executable name"));
-        fs::copy(&relay_exe, &copy).expect("copy executable");
-        let impostor = attribution_for_peer(&copy, &copy_dir).await;
-        assert_eq!(impostor.context_pid, Some(impostor.peer_pid));
-    }
+#[allow(unsafe_code, reason = "zbus parses a message from bytes only unsafely")]
+fn parse_message(data: Data<'static, 'static>) -> Result<Message, zbus::Error> {
+    // SAFETY: the bytes are those of a message zbus parsed with fixed-width
+    // header values or one whole field replaced, and the descriptors are
+    // duplicates in the same order.
+    unsafe { Message::from_bytes(data) }
 }

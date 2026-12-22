@@ -8,6 +8,8 @@
 //! of the audited functions in this crate. Callers never write their own
 //! `unsafe` syscall code.
 
+pub mod remote;
+
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -102,6 +104,16 @@ pub fn bpf_create_map(
     fd_from_syscall(raw)
 }
 
+fn bpf_map_attr(map: BorrowedFd<'_>, key: &[u8], value: Option<usize>) -> [u8; 32] {
+    let mut attr = [0_u8; 32];
+    attr[..4].copy_from_slice(&map.as_raw_fd().to_ne_bytes());
+    attr[8..16].copy_from_slice(&(key.as_ptr() as usize).to_ne_bytes());
+    if let Some(ptr) = value {
+        attr[16..24].copy_from_slice(&ptr.to_ne_bytes());
+    }
+    attr
+}
+
 /// Insert or replace one map element. Flags 0 (`BPF_ANY`) matches the
 /// single-writer publication flow; callers that must never overwrite an
 /// entry pass `BPF_NOEXIST`.
@@ -109,15 +121,11 @@ pub fn bpf_create_map(
 /// # Errors
 /// Returns the kernel error for an invalid map, key, value, or flag.
 pub fn bpf_map_update(map: BorrowedFd<'_>, key: &[u8], value: &[u8], flags: u64) -> io::Result<()> {
-    let mut attr = [0_u8; 32];
-    attr[..4].copy_from_slice(&map.as_raw_fd().to_ne_bytes());
-    attr[8..16].copy_from_slice(&(key.as_ptr() as usize).to_ne_bytes());
-    attr[16..24].copy_from_slice(&(value.as_ptr() as usize).to_ne_bytes());
+    let mut attr = bpf_map_attr(map, key, Some(value.as_ptr() as usize));
     attr[24..32].copy_from_slice(&flags.to_ne_bytes());
     // SAFETY: BPF_MAP_UPDATE_ELEM reads map_fd, key, value, and flags from
     // this live attr buffer; the key/value slices outlive the call.
-    syscall_ok(unsafe { libc::syscall(libc::SYS_bpf, 2, attr.as_mut_ptr(), attr.len()) })?;
-    Ok(())
+    syscall_ok(unsafe { libc::syscall(libc::SYS_bpf, 2, attr.as_mut_ptr(), attr.len()) })
 }
 
 /// Open a pidfd referring to `pid` (Linux 5.3+ `pidfd_open(2)`).
@@ -183,141 +191,95 @@ pub fn pidfd_getfd(pidfd: impl AsFd, fd: i32) -> io::Result<OwnedFd> {
     fd_from_syscall(raw)
 }
 
-/// Rename a path relative to two trusted directory descriptors.
-///
-/// # Errors
-/// Returns the kernel error from `renameat2(2)`.
-pub fn renameat(
-    old_dir: impl AsFd,
-    old: &CStr,
-    new_dir: impl AsFd,
-    new: &CStr,
-    flags: u32,
-) -> io::Result<()> {
-    // SAFETY: descriptors and NUL-terminated paths remain live for the call.
-    syscall_ok(unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            old_dir.as_fd().as_raw_fd(),
-            old.as_ptr(),
-            new_dir.as_fd().as_raw_fd(),
-            new.as_ptr(),
-            flags,
-        )
-    })
+macro_rules! sys_unit {
+    ($(#[$meta:meta])* pub fn $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $sys:expr; ($($val:expr),* $(,)?)) => {
+        $(#[$meta])*
+        pub fn $name($($arg: $ty),*) -> io::Result<()> {
+            // SAFETY: caller descriptors and NUL-terminated paths remain live for the call.
+            syscall_ok(unsafe { libc::syscall($sys, $($val),*) })
+        }
+    };
 }
 
-/// Create a hard link relative to trusted directory descriptors.
-///
-/// # Errors
-/// Returns the kernel error from `linkat(2)`.
-pub fn linkat(
-    old_dir: impl AsFd,
-    old: &CStr,
-    new_dir: impl AsFd,
-    new: &CStr,
-    flags: i32,
-) -> io::Result<()> {
-    // SAFETY: descriptors and NUL-terminated paths remain live for the call.
-    syscall_ok(unsafe {
-        libc::syscall(
-            libc::SYS_linkat,
-            old_dir.as_fd().as_raw_fd(),
-            old.as_ptr(),
-            new_dir.as_fd().as_raw_fd(),
-            new.as_ptr(),
-            flags,
-        )
-    })
+sys_unit! {
+    /// Rename a path relative to two trusted directory descriptors.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `renameat2(2)`.
+    pub fn renameat(old_dir: impl AsFd, old: &CStr, new_dir: impl AsFd, new: &CStr, flags: u32)
+        => libc::SYS_renameat2;
+        (old_dir.as_fd().as_raw_fd(), old.as_ptr(), new_dir.as_fd().as_raw_fd(), new.as_ptr(), flags)
 }
 
-/// Create a symbolic link relative to a trusted directory descriptor.
-///
-/// # Errors
-/// Returns the kernel error from `symlinkat(2)`.
-pub fn symlinkat(target: &CStr, new_dir: impl AsFd, new: &CStr) -> io::Result<()> {
-    // SAFETY: the descriptor and NUL-terminated paths remain live for the call.
-    syscall_ok(unsafe {
-        libc::syscall(
-            libc::SYS_symlinkat,
-            target.as_ptr(),
-            new_dir.as_fd().as_raw_fd(),
-            new.as_ptr(),
-        )
-    })
+sys_unit! {
+    /// Create a hard link relative to trusted directory descriptors.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `linkat(2)`.
+    pub fn linkat(old_dir: impl AsFd, old: &CStr, new_dir: impl AsFd, new: &CStr, flags: i32)
+        => libc::SYS_linkat;
+        (old_dir.as_fd().as_raw_fd(), old.as_ptr(), new_dir.as_fd().as_raw_fd(), new.as_ptr(), flags)
 }
 
-/// Remove a directory entry relative to a trusted directory descriptor.
-///
-/// # Errors
-/// Returns the kernel error from `unlinkat(2)`.
-pub fn unlinkat(dir: impl AsFd, path: &CStr, flags: i32) -> io::Result<()> {
-    // SAFETY: the descriptor and NUL-terminated path remain live for the call.
-    syscall_ok(unsafe {
-        libc::syscall(
-            libc::SYS_unlinkat,
-            dir.as_fd().as_raw_fd(),
-            path.as_ptr(),
-            flags,
-        )
-    })
+sys_unit! {
+    /// Create a symbolic link relative to a trusted directory descriptor.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `symlinkat(2)`.
+    pub fn symlinkat(target: &CStr, new_dir: impl AsFd, new: &CStr)
+        => libc::SYS_symlinkat;
+        (target.as_ptr(), new_dir.as_fd().as_raw_fd(), new.as_ptr())
 }
 
-/// Truncate a file referred to by a path.
-///
-/// # Errors
-/// Returns the kernel error from `truncate(2)`.
-pub fn truncate(path: &CStr, length: libc::off_t) -> io::Result<()> {
-    // SAFETY: the NUL-terminated path remains live for the call.
-    syscall_ok(unsafe { libc::syscall(libc::SYS_truncate, path.as_ptr(), length) })
+sys_unit! {
+    /// Remove a directory entry relative to a trusted directory descriptor.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `unlinkat(2)`.
+    pub fn unlinkat(dir: impl AsFd, path: &CStr, flags: i32)
+        => libc::SYS_unlinkat;
+        (dir.as_fd().as_raw_fd(), path.as_ptr(), flags)
 }
 
-/// Truncate an open file descriptor.
-///
-/// # Errors
-/// Returns the kernel error from `ftruncate(2)`.
-pub fn ftruncate(fd: impl AsFd, length: libc::off_t) -> io::Result<()> {
-    // SAFETY: the descriptor remains live for the call.
-    syscall_ok(unsafe { libc::syscall(libc::SYS_ftruncate, fd.as_fd().as_raw_fd(), length) })
+sys_unit! {
+    /// Truncate a file referred to by a path.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `truncate(2)`.
+    pub fn truncate(path: &CStr, length: libc::off_t)
+        => libc::SYS_truncate;
+        (path.as_ptr(), length)
 }
 
-/// Create a directory relative to a trusted directory descriptor.
-///
-/// # Errors
-/// Returns the kernel error from `mkdirat(2)`.
-pub fn mkdirat(dir: impl AsFd, path: &CStr, mode: libc::mode_t) -> io::Result<()> {
-    // SAFETY: the descriptor and NUL-terminated path remain live for the call.
-    syscall_ok(unsafe {
-        libc::syscall(
-            libc::SYS_mkdirat,
-            dir.as_fd().as_raw_fd(),
-            path.as_ptr(),
-            mode,
-        )
-    })
+sys_unit! {
+    /// Truncate an open file descriptor.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `ftruncate(2)`.
+    pub fn ftruncate(fd: impl AsFd, length: libc::off_t)
+        => libc::SYS_ftruncate;
+        (fd.as_fd().as_raw_fd(), length)
 }
 
-/// Create a filesystem node relative to a trusted directory descriptor.
-///
-/// # Errors
-/// Returns the kernel error from `mknodat(2)`, including `EPERM` for device
-/// nodes, which the sandbox holds no capability to create.
-pub fn mknodat(
-    dir: impl AsFd,
-    path: &CStr,
-    mode: libc::mode_t,
-    device: libc::dev_t,
-) -> io::Result<()> {
-    // SAFETY: the descriptor and NUL-terminated path remain live for the call.
-    syscall_ok(unsafe {
-        libc::syscall(
-            libc::SYS_mknodat,
-            dir.as_fd().as_raw_fd(),
-            path.as_ptr(),
-            mode,
-            device,
-        )
-    })
+sys_unit! {
+    /// Create a directory relative to a trusted directory descriptor.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `mkdirat(2)`.
+    pub fn mkdirat(dir: impl AsFd, path: &CStr, mode: libc::mode_t)
+        => libc::SYS_mkdirat;
+        (dir.as_fd().as_raw_fd(), path.as_ptr(), mode)
+}
+
+sys_unit! {
+    /// Create a filesystem node relative to a trusted directory descriptor.
+    ///
+    /// # Errors
+    /// Returns the kernel error from `mknodat(2)`, including `EPERM` for device
+    /// nodes, which the sandbox holds no capability to create.
+    pub fn mknodat(dir: impl AsFd, path: &CStr, mode: libc::mode_t, device: libc::dev_t)
+        => libc::SYS_mknodat;
+        (dir.as_fd().as_raw_fd(), path.as_ptr(), mode, device)
 }
 
 fn syscall_ok(result: libc::c_long) -> io::Result<()> {
@@ -429,9 +391,17 @@ fn fd_from_syscall(raw: libc::c_long) -> io::Result<OwnedFd> {
 /// # Errors
 /// Returns the kernel error when the ioctl returns a negative value.
 pub fn ioctl<T>(fd: std::os::fd::RawFd, request: libc::c_ulong, arg: &mut T) -> io::Result<()> {
+    // musl takes the request as a `c_int` holding the same 32 bits, glibc as
+    // a `c_ulong`.
+    #[cfg(target_env = "musl")]
+    let req: libc::Ioctl = u32::try_from(request)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?
+        .cast_signed();
+    #[cfg(not(target_env = "musl"))]
+    let req: libc::Ioctl = request;
     // SAFETY: the caller guarantees the (fd, request, arg) triple is a valid
     // ioctl and owns `fd`. `arg` is derived from a live mutable reference.
-    let rc = unsafe { libc::ioctl(fd, request, std::ptr::from_mut::<T>(arg)) };
+    let rc = unsafe { libc::ioctl(fd, req, std::ptr::from_mut::<T>(arg)) };
 
     if rc < 0 {
         Err(io::Error::last_os_error())
@@ -691,15 +661,6 @@ pub const FAN_ALLOW: u32 = 0x01;
 /// fanotify response value denying the requested access.
 pub const FAN_DENY: u32 = 0x02;
 
-/// How fanotify event metadata identifies the opener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FanotifyPidMode {
-    /// `meta.pid` is the process thread-group id.
-    ProcessTgid,
-    /// `meta.pid` is the opener thread id (`FAN_REPORT_TID`).
-    ThreadTid,
-}
-
 /// Fanotify descriptor and the process identity format reported by the kernel.
 pub struct FanotifyInit {
     /// Owned descriptor receiving permission events.
@@ -707,18 +668,6 @@ pub struct FanotifyInit {
     /// Whether event metadata identifies the opener thread rather than its
     /// process.
     pub reports_tid: bool,
-}
-
-impl FanotifyInit {
-    /// Process identity mode reported in event metadata.
-    #[must_use]
-    pub const fn pid_mode(&self) -> FanotifyPidMode {
-        if self.reports_tid {
-            FanotifyPidMode::ThreadTid
-        } else {
-            FanotifyPidMode::ProcessTgid
-        }
-    }
 }
 /// Open a fanotify fd suitable for open permission events.
 ///
@@ -782,7 +731,7 @@ fn mark_mount(fan_fd: libc::c_int, path: &CStr) -> io::Result<()> {
 
     // SAFETY: `fanotify_mark(int fanotify_fd, unsigned int flags, __u64 mask,
     // int dirfd, const char *pathname)`. The fd and path are live for the call.
-    let ret = unsafe {
+    syscall_ok(unsafe {
         libc::syscall(
             libc::SYS_fanotify_mark,
             fan_fd,
@@ -791,9 +740,7 @@ fn mark_mount(fan_fd: libc::c_int, path: &CStr) -> io::Result<()> {
             libc::AT_FDCWD,
             path.as_ptr(),
         )
-    };
-
-    syscall_ok(ret)
+    })
 }
 
 /// Like [`fanotify_mark`], but resolve `path` as `uid`/`gid` in a forked
@@ -909,7 +856,7 @@ fn mark_mount_as(
 pub fn fanotify_mark_ignore(fan_fd: impl AsFd, event_fd: impl AsFd, mask: u64) -> io::Result<()> {
     // SAFETY: both descriptors are live. With a null pathname, dirfd is the
     // object to mark and does not need to refer to a directory.
-    let ret = unsafe {
+    syscall_ok(unsafe {
         libc::syscall(
             libc::SYS_fanotify_mark,
             fan_fd.as_fd().as_raw_fd(),
@@ -920,11 +867,7 @@ pub fn fanotify_mark_ignore(fan_fd: impl AsFd, event_fd: impl AsFd, mask: u64) -
             event_fd.as_fd().as_raw_fd(),
             std::ptr::null::<libc::c_char>(),
         )
-    };
-    if ret == 0 {
-        return Ok(());
-    }
-    Err(io::Error::last_os_error())
+    })
 }
 
 /// Flush all inode marks, including renamed or unlinked ignored inodes.
@@ -934,7 +877,7 @@ pub fn fanotify_mark_ignore(fan_fd: impl AsFd, event_fd: impl AsFd, mask: u64) -
 /// Returns an error if the inode marks cannot be flushed.
 pub fn fanotify_flush_inode_marks(fan_fd: impl AsFd) -> io::Result<()> {
     // SAFETY: the fd is live; FLUSH ignores mask, dirfd and pathname.
-    let ret = unsafe {
+    syscall_ok(unsafe {
         libc::syscall(
             libc::SYS_fanotify_mark,
             fan_fd.as_fd().as_raw_fd(),
@@ -943,13 +886,7 @@ pub fn fanotify_flush_inode_marks(fan_fd: impl AsFd) -> io::Result<()> {
             libc::AT_FDCWD,
             std::ptr::null::<libc::c_char>(),
         )
-    };
-
-    if ret == 0 {
-        return Ok(());
-    }
-
-    Err(io::Error::last_os_error())
+    })
 }
 
 /// Look up one map element, writing the value into `value`.
@@ -962,10 +899,7 @@ pub fn fanotify_flush_inode_marks(fan_fd: impl AsFd) -> io::Result<()> {
 /// Returns the kernel error for an invalid map, key, or value, other than a
 /// missing key.
 pub fn bpf_map_lookup(map: BorrowedFd<'_>, key: &[u8], value: &mut [u8]) -> io::Result<bool> {
-    let mut attr = [0_u8; 32];
-    attr[..4].copy_from_slice(&map.as_raw_fd().to_ne_bytes());
-    attr[8..16].copy_from_slice(&(key.as_ptr() as usize).to_ne_bytes());
-    attr[16..24].copy_from_slice(&(value.as_mut_ptr() as usize).to_ne_bytes());
+    let mut attr = bpf_map_attr(map, key, Some(value.as_mut_ptr() as usize));
     // SAFETY: BPF_MAP_LOOKUP_ELEM reads map_fd, key, and value from this live
     // attr buffer; the key/value slices outlive the call.
     let ret = unsafe { libc::syscall(libc::SYS_bpf, 1, attr.as_mut_ptr(), attr.len()) };
@@ -984,13 +918,10 @@ pub fn bpf_map_lookup(map: BorrowedFd<'_>, key: &[u8], value: &mut [u8]) -> io::
 /// # Errors
 /// Returns the kernel error for an invalid map or key.
 pub fn bpf_map_delete(map: BorrowedFd<'_>, key: &[u8]) -> io::Result<()> {
-    let mut attr = [0_u8; 32];
-    attr[..4].copy_from_slice(&map.as_raw_fd().to_ne_bytes());
-    attr[8..16].copy_from_slice(&(key.as_ptr() as usize).to_ne_bytes());
+    let mut attr = bpf_map_attr(map, key, None);
     // SAFETY: BPF_MAP_DELETE_ELEM reads map_fd and key from this live attr
     // buffer; the key slice outlives the call.
-    syscall_ok(unsafe { libc::syscall(libc::SYS_bpf, 3, attr.as_mut_ptr(), attr.len()) })?;
-    Ok(())
+    syscall_ok(unsafe { libc::syscall(libc::SYS_bpf, 3, attr.as_mut_ptr(), attr.len()) })
 }
 
 /// Kernel `struct fanotify_event_metadata`.
@@ -1054,18 +985,6 @@ pub struct FanotifyResponse {
     pub response: u32,
 }
 
-/// Remove an environment variable in a single-threaded pre-exec context.
-///
-/// # Safety context
-///
-/// Call only from the main thread before any threads are spawned and
-/// immediately before `exec`. The caller guarantees no other Rust
-/// thread is concurrently reading or writing the environment.
-pub fn pre_exec_remove_var(key: &str) {
-    // SAFETY: documented pre-exec single-threaded constraint.
-    unsafe { std::env::remove_var(key) }
-}
-
 /// Take ownership of a kernel fanotify event fd for automatic cleanup.
 ///
 /// Returns `None` when `fd` is negative (no event fd to close).
@@ -1094,6 +1013,14 @@ pub const fn fanotify_response_bytes(resp: &FanotifyResponse) -> &[u8] {
     }
 }
 
+fn rc_ok(rc: isize) -> io::Result<isize> {
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
+
 /// Perform `connect` with a raw sockaddr byte buffer.
 ///
 /// The kernel reads `addr` for the call duration. Callers guarantee the
@@ -1104,19 +1031,13 @@ pub const fn fanotify_response_bytes(resp: &FanotifyResponse) -> &[u8] {
 pub fn connect_raw(fd: impl AsFd, addr: &[u8]) -> io::Result<()> {
     // SAFETY: `addr` is caller-provided sockaddr bytes, valid for the
     // kernel call. `fd` is a live descriptor.
-    let rc = unsafe {
+    syscall_ok(libc::c_long::from(unsafe {
         libc::connect(
             fd.as_fd().as_raw_fd(),
             addr.as_ptr().cast(),
             u32::try_from(addr.len()).unwrap_or(u32::MAX),
         )
-    };
-
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    }))
 }
 
 /// Perform `sendto` with a raw sockaddr byte buffer.
@@ -1128,7 +1049,7 @@ pub fn connect_raw(fd: impl AsFd, addr: &[u8]) -> io::Result<()> {
 pub fn sendto_raw(fd: impl AsFd, buf: &[u8], flags: i32, addr: &[u8]) -> io::Result<isize> {
     // SAFETY: `buf` and `addr` are caller-owned slices valid for the
     // kernel call. `fd` is a live descriptor.
-    let rc = unsafe {
+    rc_ok(unsafe {
         libc::sendto(
             fd.as_fd().as_raw_fd(),
             buf.as_ptr().cast(),
@@ -1137,13 +1058,7 @@ pub fn sendto_raw(fd: impl AsFd, buf: &[u8], flags: i32, addr: &[u8]) -> io::Res
             addr.as_ptr().cast(),
             u32::try_from(addr.len()).unwrap_or(u32::MAX),
         )
-    };
-
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc)
-    }
+    })
 }
 
 /// Perform `sendmsg` with a pre-constructed `msghdr`. The kernel reads
@@ -1158,13 +1073,7 @@ pub fn sendto_raw(fd: impl AsFd, buf: &[u8], flags: i32, addr: &[u8]) -> io::Res
 /// Returns the kernel error if `sendmsg` fails.
 pub unsafe fn sendmsg_raw(fd: impl AsFd, msg: &libc::msghdr, flags: i32) -> io::Result<isize> {
     // SAFETY: deferred to caller per the function's safety contract.
-    let rc = unsafe { libc::sendmsg(fd.as_fd().as_raw_fd(), msg, flags) };
-
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc)
-    }
+    rc_ok(unsafe { libc::sendmsg(fd.as_fd().as_raw_fd(), msg, flags) })
 }
 
 /// Install a seccomp filter with `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
@@ -1404,15 +1313,23 @@ pub fn take_inherited_socket(fd: i32) -> io::Result<OwnedFd> {
 /// # Errors
 /// Returns the kernel error when the message cannot be sent.
 pub fn send_fd(sock: impl AsFd, payload: &[u8], fd: BorrowedFd<'_>) -> io::Result<()> {
+    send_fds(sock, payload, &[fd])
+}
+
+/// Send `payload` on a Unix socket with `fds` attached as `SCM_RIGHTS`.
+///
+/// # Errors
+/// Returns the kernel error when the message cannot be sent.
+pub fn send_fds(sock: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 
-    let fds = [fd.as_raw_fd()];
+    let raw_fds: Vec<std::os::fd::RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
     let iov = [io::IoSlice::new(payload)];
 
     sendmsg::<()>(
         sock.as_fd().as_raw_fd(),
         &iov,
-        &[ControlMessage::ScmRights(&fds)],
+        &[ControlMessage::ScmRights(&raw_fds)],
         MsgFlags::MSG_NOSIGNAL,
         None,
     )
@@ -1434,233 +1351,51 @@ pub struct ReceivedFds {
 /// receive a signal interrupts is retried.
 ///
 /// # Errors
-/// Returns the kernel error when the receive fails.
+/// Returns the kernel error when the receive fails, or `ENOBUFS` when the
+/// ancillary data did not fit, after closing the descriptors that did arrive.
 pub fn recv_with_fds(sock: impl AsFd, buf: &mut [u8]) -> io::Result<ReceivedFds> {
-    use nix::{
-        errno::Errno,
-        sys::socket::{ControlMessageOwned, MsgFlags, cmsg_space, recvmsg},
+    use std::mem::MaybeUninit;
+
+    use rustix::{
+        io::Errno,
+        net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg},
     };
 
-    let mut control = vec![0_u8; cmsg_space::<[std::os::fd::RawFd; 8]>()];
+    // Room for SCM_RIGHTS plus any kernel-attached SCM_CREDENTIALS / SCM_PIDFD
+    // ancillary headers when the socket has SO_PASSCRED enabled.
+    let mut space =
+        [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8), ScmCredentials(1), ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut iov = [io::IoSliceMut::new(buf)];
 
     // A socket with a receive timeout fails with EINTR instead of restarting
     // when a signal, a stop or a cgroup freeze interrupts the wait.
     let message = loop {
-        match recvmsg::<()>(
-            sock.as_fd().as_raw_fd(),
+        match recvmsg(
+            sock.as_fd(),
             &mut iov,
-            Some(&mut control),
-            MsgFlags::MSG_CMSG_CLOEXEC,
+            &mut control,
+            RecvFlags::CMSG_CLOEXEC,
         ) {
-            Err(Errno::EINTR) => {}
-            result => break result.map_err(io::Error::from)?,
+            Err(Errno::INTR) => {}
+            result => break result?,
         }
     };
 
     let mut fds = Vec::new();
-
-    for cmsg in message.cmsgs().map_err(io::Error::from)? {
-        if let ControlMessageOwned::ScmRights(raw) = cmsg {
-            // SAFETY: the kernel installed each descriptor in this process
-            // for this message; nothing else owns it.
-            fds.extend(
-                raw.into_iter()
-                    .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
-            );
+    for cmsg in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(received) = cmsg {
+            fds.extend(received);
         }
+    }
+    // The kernel installs what fits before it reports truncation: returning
+    // here drops, and so closes, those descriptors.
+    if message.flags.contains(ReturnFlags::CTRUNC) {
+        return Err(Errno::NOBUFS.into());
     }
 
     Ok(ReceivedFds {
         len: message.bytes,
         fds,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn listen_fd_number_selects_named_descriptor_for_this_pid() {
-        assert_eq!(
-            listen_fd_number("7", "2", "web:sandbox", 7, "sandbox"),
-            Some(4)
-        );
-        assert_eq!(listen_fd_number("7", "1", "sandbox", 7, "sandbox"), Some(3));
-        assert_eq!(listen_fd_number("8", "1", "sandbox", 7, "sandbox"), None);
-        assert_eq!(listen_fd_number("7", "1", "other", 7, "sandbox"), None);
-        assert_eq!(
-            listen_fd_number("7", "1", "web:sandbox", 7, "sandbox"),
-            None
-        );
-    }
-
-    #[test]
-    fn read_proc_mem_reads_requested_bytes_from_a_file() {
-        use std::io::Write;
-
-        let path =
-            std::env::temp_dir().join(format!("agent-sandbox-sysutil-{}", std::process::id()));
-
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .expect("create memory file");
-
-        file.write_all(b"0123456789").expect("write memory file");
-        let mut bytes = [0_u8; 4];
-        read_proc_mem(&path, 3, &mut bytes).expect("read memory range");
-        std::fs::remove_file(path).expect("remove memory file");
-        assert_eq!(&bytes, b"3456");
-    }
-
-    #[test]
-    fn process_vm_readv_into_handles_empty_buffers_without_a_syscall() {
-        let mut bytes = [];
-
-        assert_eq!(
-            process_vm_readv_into(std::process::id(), 0, &mut bytes),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn socket_type_reads_stream_socketpair() {
-        let fds = nix::sys::socket::socketpair(
-            nix::sys::socket::AddressFamily::Unix,
-            nix::sys::socket::SockType::Stream,
-            None,
-            nix::sys::socket::SockFlag::empty(),
-        )
-        .expect("socketpair");
-
-        assert_eq!(socket_type(&fds.0), Some(libc::SOCK_STREAM));
-    }
-
-    #[test]
-    fn is_socket_connected_for_stream_pair() {
-        let fds = nix::sys::socket::socketpair(
-            nix::sys::socket::AddressFamily::Unix,
-            nix::sys::socket::SockType::Stream,
-            None,
-            nix::sys::socket::SockFlag::empty(),
-        )
-        .expect("socketpair");
-
-        assert!(is_socket_connected(&fds.0));
-    }
-
-    #[test]
-    fn read_tracee_bytes_reads_self_memory() {
-        let probe: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
-        let self_pid = std::process::id();
-        let addr = &raw const probe as u64;
-        let out = read_tracee_bytes(self_pid, addr, probe.len()).expect("read self memory");
-        assert_eq!(out, probe);
-    }
-
-    #[test]
-    fn dup_tracee_fd_round_trips_dev_null() {
-        use std::io::Read;
-
-        let devnull = std::fs::OpenOptions::new()
-            .read(true)
-            .open("/dev/null")
-            .expect("open /dev/null");
-
-        let self_pid = std::process::id();
-        let dup = dup_tracee_fd(self_pid, devnull.as_fd().as_raw_fd()).expect("dup own fd");
-
-        // The duplicated fd must be readable (devnull reads as EOF).
-        let mut buf = [0u8; 1];
-
-        let mut f = std::fs::File::from(dup);
-        assert_eq!(f.read(&mut buf).unwrap_or(0), 0);
-    }
-
-    #[test]
-    fn dup_tracee_fd_accepts_notification_thread_id() {
-        use std::{sync::mpsc, thread};
-
-        let devnull = std::fs::OpenOptions::new()
-            .read(true)
-            .open("/dev/null")
-            .expect("open /dev/null");
-
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-
-        let handle = thread::spawn(move || {
-            let thread_id = u32::try_from(nix::unistd::gettid().as_raw()).expect("valid thread ID");
-            ready_tx.send(thread_id).expect("send thread ID");
-            release_rx.recv().expect("wait for duplication");
-        });
-
-        let thread_id = ready_rx.recv().expect("receive thread ID");
-        let result = dup_tracee_fd(thread_id, devnull.as_fd().as_raw_fd());
-        release_tx.send(()).expect("release thread");
-        handle.join().expect("join tracee thread");
-        let dup = result.expect("duplicate fd from notification thread");
-        let mut buf = [0_u8; 1];
-        let mut file = std::fs::File::from(dup);
-        assert_eq!(std::io::Read::read(&mut file, &mut buf).unwrap_or(0), 0);
-    }
-
-    fn self_path_reader() -> impl FnMut(u64, usize) -> io::Result<Vec<u8>> {
-        |addr, len| read_tracee_bytes(std::process::id(), addr, len)
-    }
-
-    #[test]
-    fn path_reader_stops_at_the_terminator_after_one_short_read() {
-        let name = b"/dev/kvm\0trailing";
-        let mut reads = 0;
-        let path = read_tracee_path_with(
-            |addr, len| {
-                reads += 1;
-                read_tracee_bytes(std::process::id(), addr, len)
-            },
-            name.as_ptr() as u64,
-        )
-        .expect("read path");
-        assert_eq!(path, b"/dev/kvm");
-        assert_eq!(reads, 1, "a short name costs a single read");
-    }
-
-    #[test]
-    fn path_reader_reads_names_longer_than_the_short_prefix() {
-        let mut name = vec![b'a'; 300];
-        name.push(0);
-        let path = read_tracee_path_with(self_path_reader(), name.as_ptr() as u64)
-            .expect("read long path");
-        assert_eq!(path.len(), 300);
-    }
-
-    #[test]
-    fn path_reader_rejects_names_without_a_terminator_within_path_max() {
-        let unterminated = vec![b'a'; PATH_MAX];
-        let error = read_tracee_path_with(self_path_reader(), unterminated.as_ptr() as u64)
-            .expect_err("unterminated name");
-        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
-
-        let ptr_error = read_tracee_path_ptr_with(self_path_reader(), unterminated.as_ptr() as u64)
-            .expect_err("unterminated name");
-        assert_eq!(ptr_error.raw_os_error(), Some(libc::ENAMETOOLONG));
-    }
-
-    #[test]
-    fn path_reader_reports_unreadable_memory_as_efault() {
-        let null = read_tracee_path_with(self_path_reader(), 0).expect_err("null pointer");
-        assert_eq!(null.raw_os_error(), Some(libc::EFAULT));
-        assert_eq!(
-            read_tracee_path_ptr_with(self_path_reader(), 0).expect("null path"),
-            None
-        );
-
-        // A read cut short by unmapped memory carries no terminator.
-        let cut = read_tracee_path_with(|_, _| Ok(b"abc".to_vec()), 1).expect_err("cut name");
-        assert_eq!(cut.raw_os_error(), Some(libc::EFAULT));
-    }
 }

@@ -25,6 +25,8 @@ pub enum SecretPartition {
     Host,
 }
 
+impl_as_str_display!(SecretPartition, SecretAccess, SecretOperation);
+
 impl SecretPartition {
     /// Return the stable wire / policy-file name of this partition.
     #[must_use]
@@ -33,12 +35,6 @@ impl SecretPartition {
             Self::OwnPackage => "own_package",
             Self::Host => "host",
         }
-    }
-}
-
-impl std::fmt::Display for SecretPartition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -115,12 +111,6 @@ impl SecretAccess {
     }
 }
 
-impl std::fmt::Display for SecretAccess {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Specific Secret Service operation intercepted by `dbus-proxy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,12 +150,6 @@ impl SecretOperation {
             Self::SetLabel => "set_label",
             Self::Delete => "delete",
         }
-    }
-}
-
-impl std::fmt::Display for SecretOperation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -264,6 +248,17 @@ impl SecretTarget {
             attributes: req.attributes.clone(),
             label: req.attributes.is_empty().then(|| req.label.clone()),
             access: req.access,
+        }
+    }
+
+    /// The durable identity of a rule on this target, without access level.
+    #[must_use]
+    pub fn key(&self) -> SecretRuleKey<'_> {
+        SecretRuleKey {
+            partition: self.partition,
+            collection: &self.collection,
+            attributes: &self.attributes,
+            label: self.label.as_deref(),
         }
     }
 
@@ -419,17 +414,6 @@ impl SecretRule {
         }
     }
 
-    /// Return the durable identity key of this rule (without access level).
-    #[must_use]
-    pub fn key(&self) -> SecretRuleKey {
-        SecretRuleKey {
-            partition: self.target.partition,
-            collection: self.target.collection.clone(),
-            attributes: self.target.attributes.clone(),
-            label: self.target.label.clone(),
-        }
-    }
-
     /// Whether this rule matches runtime secret request `req`.
     #[must_use]
     pub fn matches(&self, req: &SecretRequest, attributed_package: bool) -> bool {
@@ -439,30 +423,21 @@ impl SecretRule {
 
 /// Identity key of a [`SecretRule`] without access level, used for policy-file
 /// upserts and rule deduplication.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SecretRuleKey {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SecretRuleKey<'a> {
     /// Secret partition matched by the rule.
     pub partition: SecretPartition,
 
     /// Collection selector matched by the rule.
-    pub collection: String,
+    pub collection: &'a str,
 
     /// Subset attribute patterns matched by the rule.
-    pub attributes: BTreeMap<String, String>,
+    pub attributes: &'a BTreeMap<String, String>,
 
     /// Optional item label pattern matched by the rule.
-    pub label: Option<String>,
+    pub label: Option<&'a str>,
 }
 
 /// The `secrets` policy section: ordered lists of allow and deny
 /// [`SecretRule`]s governing freedesktop Secret Service access.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretSection {
-    /// Allow rules.
-    #[serde(default)]
-    pub allow: Vec<SecretRule>,
-
-    /// Deny rules.
-    #[serde(default)]
-    pub deny: Vec<SecretRule>,
-}
+pub type SecretSection = super::RuleSection<SecretRule>;

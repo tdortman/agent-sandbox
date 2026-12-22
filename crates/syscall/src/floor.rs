@@ -5,9 +5,10 @@
 //! arguments (paths, socket addresses, `msghdr`) from tracee memory, so another
 //! tracee thread can swap them after the broker classified them. A Landlock
 //! domain on the tracee keeps every continued syscall away from what the broker
-//! gates: device nodes outside [`UNGATED_DEVICES`], pathname UNIX sockets, and
-//! abstract UNIX sockets created outside the sandbox. The broker runs outside
-//! the domain and reaches approved targets by emulating the syscall.
+//! gates: device nodes outside [`UNGATED_DEVICES`], pathname UNIX sockets,
+//! abstract UNIX sockets created outside the sandbox, and, when the broker
+//! mediates the filesystem, the creation of regular files. The broker runs
+//! outside the domain and reaches approved targets by emulating the syscall.
 
 use std::path::{Path, PathBuf};
 
@@ -55,6 +56,16 @@ pub enum FloorError {
     Ruleset(#[from] RulesetError),
 }
 
+/// Who creates regular files for the confined tracee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCreation {
+    /// The tracee's own syscalls: no broker judges the filesystem.
+    Tracee,
+    /// Only the broker, so an `O_CREAT` open it continued cannot leave a file
+    /// behind that the filesystem gate then refuses to open.
+    Broker,
+}
+
 /// Confine the calling thread and its future children to the floor.
 ///
 /// Files outside `/dev` stay readable and writable as before; the filesystem
@@ -66,8 +77,13 @@ pub enum FloorError {
 /// # Errors
 /// Returns any error from building or enforcing the ruleset. Callers must not
 /// run the sandbox without the floor: the seccomp gate alone is bypassable.
-pub fn restrict_self(policy_socket: &Path) -> Result<(), FloorError> {
+pub fn restrict_self(policy_socket: &Path, creation: FileCreation) -> Result<(), FloorError> {
     let files = AccessFs::ReadFile | AccessFs::WriteFile;
+    let mut handled = files | AccessFs::ResolveUnix;
+    // No rule grants it, so the domain creates no regular file anywhere.
+    if creation == FileCreation::Broker {
+        handled |= AccessFs::MakeReg;
+    }
 
     // Landlock rules only add access, so "everything but /dev" is every other
     // top-level entry.
@@ -87,7 +103,7 @@ pub fn restrict_self(policy_socket: &Path) -> Result<(), FloorError> {
 
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(files | AccessFs::ResolveUnix)?
+        .handle_access(handled)?
         .scope(Scope::AbstractUnixSocket)?
         .create()?;
 

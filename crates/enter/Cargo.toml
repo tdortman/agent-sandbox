@@ -8,12 +8,16 @@ license.workspace = true
 name = "agent-sandbox-enter"
 path = "src/main.rs"
 
+[[bin]]
+name = "agent-sandbox-pid-start"
+path = "src/pid_start.rs"
+
 [dependencies]
 agent-sandbox-sysutil.workspace = true
 
 caps.workspace = true
 clap.workspace = true
-nix = { workspace = true, features = ["sched"] }
+nix = { workspace = true, features = ["fs", "ioctl", "process", "sched"] }
 
 [lints]
 workspace = true

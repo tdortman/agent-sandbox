@@ -22,6 +22,10 @@ pub enum PolicydError {
     /// The request body was not valid JSON.
     InvalidJson,
 
+    #[error("the request no longer waits for this elevation; the command did not run")]
+    /// The elevation was approved after its request had given up.
+    ElevationAbandoned,
+
     #[error("argv required (non-empty list of strings)")]
     /// The request was missing a non-empty `argv` list.
     ArgvRequired,

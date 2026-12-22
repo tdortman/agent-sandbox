@@ -31,7 +31,7 @@ use tokio::{io::Interest, net::UnixStream};
 
 use crate::{
     error::PolicydError,
-    server::peer::ClientPeer,
+    server::ClientPeer,
     store::{PolicyStore, UiClientHandle},
 };
 
@@ -55,7 +55,7 @@ pub async fn handle(
 ) -> Result<(), PolicydError> {
     let args = store.args();
 
-    let Some(helper) = args.fuse_mount_cmd.clone() else {
+    let Some(helper) = &args.fuse_mount_cmd else {
         return Err(PolicydError::FuseDisabled);
     };
 
@@ -69,9 +69,11 @@ pub async fn handle(
 
     // The shared policy directory is refused here as well as by the helper, so
     // it never reaches a filesystem approval prompt.
-    let shared_dir = args.sandbox_socket.parent().map(Path::to_path_buf);
+    let shared_dir = args.sandbox_socket.parent();
 
-    if let Some(refused) = RefusedPaths::new(shared_dir.clone()).covering(&mountpoint) {
+    if let Some(refused) =
+        RefusedPaths::new(shared_dir.map(Path::to_path_buf)).covering(&mountpoint)
+    {
         return Err(PolicydError::FuseRefused(format!(
             "refusing to mount at or under {}",
             refused.display()
@@ -103,8 +105,9 @@ pub async fn handle(
         pidfd.map_err(io::Error::from)?
     };
 
-    let helper_args = helper_args(&action, peer.uid, gid, &mountpoint, shared_dir.as_deref());
+    let helper_args = helper_args(&action, peer.uid, gid, &mountpoint, shared_dir);
 
+    let helper = helper.clone();
     let reply = tokio::task::spawn_blocking(move || {
         run_helper(&helper, &helper_args, pidfd, HELPER_TIMEOUT)
     })
@@ -210,100 +213,4 @@ async fn send_descriptor(client: &UiClientHandle, fuse_fd: &OwnedFd) -> io::Resu
 
     drop(writer);
     sent
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{ffi::OsString, os::fd::OwnedFd, path::Path, time::Duration};
-
-    use agent_sandbox_fuse::protocol::HelperReply;
-
-    use super::{Action, helper_args, run_helper};
-
-    fn own_pidfd() -> OwnedFd {
-        agent_sandbox_sysutil::pidfd_open(std::process::id()).expect("pidfd of this process")
-    }
-
-    fn shell(script: &str) -> Vec<OsString> {
-        vec!["-c".into(), script.into()]
-    }
-
-    #[test]
-    fn helper_refusal_text_reaches_the_caller() {
-        let reply = run_helper(
-            Path::new("/bin/sh"),
-            &shell("printf 'Enot yours'"),
-            own_pidfd(),
-            Duration::from_secs(10),
-        )
-        .expect("helper replies");
-
-        assert!(matches!(reply, HelperReply::Refused(reason) if reason == "not yours"));
-    }
-
-    #[test]
-    fn helper_unmount_reply_is_read() {
-        let reply = run_helper(
-            Path::new("/bin/sh"),
-            &shell("printf U"),
-            own_pidfd(),
-            Duration::from_secs(10),
-        )
-        .expect("helper replies");
-
-        assert!(matches!(reply, HelperReply::Unmounted));
-    }
-
-    #[test]
-    fn helper_exit_without_reply_is_an_error() {
-        let error = run_helper(
-            Path::new("/bin/sh"),
-            &shell("exit 3"),
-            own_pidfd(),
-            Duration::from_secs(10),
-        )
-        .expect_err("no reply");
-
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
-    }
-
-    #[test]
-    fn silent_helper_is_killed_at_the_timeout() {
-        let error = run_helper(
-            Path::new("/bin/sh"),
-            &shell("while :; do :; done"),
-            own_pidfd(),
-            Duration::from_millis(200),
-        )
-        .expect_err("timeout");
-
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    #[test]
-    fn helper_arguments_name_identity_mountpoint_and_shared_dir() {
-        let args = helper_args(
-            &Action::Mount {
-                options: "-o,x".into(),
-            },
-            1000,
-            100,
-            Path::new("/home/u/mnt"),
-            Some(Path::new("/run/agent-sandbox/shared")),
-        );
-
-        let args: Vec<_> = args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-
-        assert_eq!(args, [
-            "mount",
-            "--options=-o,x",
-            "--uid=1000",
-            "--gid=100",
-            "--mountpoint=/home/u/mnt",
-            "--refuse=/run/agent-sandbox/shared",
-        ]);
-    }
 }

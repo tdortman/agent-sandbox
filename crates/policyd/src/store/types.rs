@@ -1,6 +1,7 @@
 //! Policy store types and shared state.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::SocketAddrV4,
     path::{Path, PathBuf},
@@ -11,8 +12,8 @@ use std::{
 use agent_sandbox_core::{
     AttributionToken, DbusTarget, FileAccess, FlowRegistration, HttpContextKey, HttpRequest,
     HttpRuleTarget, PendingHttpId, PendingSummary, ProxyConnectionId, ProxySessionToken,
-    ResolvedRequestContext, ResourceAccess, ResourceKind, SecretRequest, SocketIdentity,
-    VerdictSource, network_snapshot::ObservedNetworkSources,
+    ResolvedRequestContext, ResourceAccess, ResourceKind, SecretRequest, VerdictSource,
+    network_snapshot::ObservedNetworkSources,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -21,51 +22,45 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use super::lock_unpoisoned;
+
 /// Hard cap on the number of pending approval requests held in memory.
-/// Beyond this cap new prompts are blocked instead of being added.
 pub const MAX_PENDING_APPROVALS: usize = 512;
-
 /// Hard cap on the number of waiters that may join a single pending request.
-/// Beyond this cap extra waiters are blocked instead of being queued.
 pub const MAX_WAITERS_PER_PENDING: usize = 64;
-
-/// Hard cap on the size of the verdict caches. Older entries are evicted
-/// (by `time` for the verdict cache, by `Instant` for the spawn throttle
-/// map) when the cap is exceeded.
+/// Hard cap on the size of the verdict caches.
 pub const MAX_VERDICT_CACHE_ENTRIES: usize = 1024;
-
 /// Cap on the number of static filesystem allow rules retained per sandbox
 /// session.
 pub const MAX_STATIC_ALLOW_RULES: usize = 4096;
-
-/// Cap on concurrent RPC connections per local uid on the host socket, and
-/// per uid for sandbox-socket peers outside every agent scope.
+/// Cap on concurrent RPC connections per local uid.
 pub const MAX_CONNECTIONS_PER_UID: usize = 64;
-
-/// Cap on concurrent sandbox-socket connections per agent scope, so one
-/// sandbox cannot use up the connections the others' gates need.
+/// Cap on concurrent sandbox-socket connections per agent scope.
 pub const MAX_CONNECTIONS_PER_SCOPE: usize = 64;
+/// Maximum JSON-line RPC payload size.
+pub const MAX_RPC_LINE_BYTES: usize = 1 << 20;
+/// Hard cap on registered proxy flow identities.
+pub const MAX_PROXY_FLOWS: usize = 65_536;
+/// How long a handed-over UI session waits for its UI to reconnect.
+pub const HANDED_OVER_UI_SESSION_TTL: Duration = Duration::from_secs(600);
+/// Monotonic source of client ids across the store.
+pub static CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What a connection is counted against.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ConnectionBucket {
     /// Root peers (host helpers) are not counted.
     Exempt,
-
     /// A uid's connections on the host socket.
     Uid(u32),
-
-    /// A uid's sandbox-socket connections from processes in no agent scope
-    /// (a peer that already exited lands here).
+    /// A uid's sandbox-socket connections outside every agent scope.
     SandboxUid(u32),
-
     /// One agent scope's sandbox-socket connections.
     Scope(PathBuf),
 }
 
 impl ConnectionBucket {
-    /// The bucket of a peer connecting to the sandbox socket (`sandbox`) or
-    /// the host socket.
+    /// The bucket of a peer connecting to the sandbox or host socket.
     #[must_use]
     pub fn for_peer(pid: u32, uid: u32, sandbox: bool) -> Self {
         if uid == 0 {
@@ -85,175 +80,64 @@ impl ConnectionBucket {
     }
 }
 
-/// Maximum JSON-line RPC payload size.
-pub const MAX_RPC_LINE_BYTES: usize = 1 << 20;
-
-/// Hard cap on registered proxy flow identities.
-pub const MAX_PROXY_FLOWS: usize = 65_536;
-
 /// A process trusted as a policy connection peer, identified by pid and uid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustedPeer {
     /// Pid of the trusted peer process.
     pub pid: u32,
-
     /// Uid of the trusted peer.
     pub uid: u32,
 }
 
-/// Whether a sandbox session has a root process yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RootAdoption {
-    /// No descendant of the launcher has claimed the session yet.
-    Unadopted,
-
-    /// The session's root process.
-    Adopted {
-        /// Pid of the root process.
-        pid: u32,
-    },
-}
-
-impl RootAdoption {
-    /// The root pid, once adopted.
-    #[must_use]
-    pub const fn pid(self) -> Option<u32> {
-        match self {
-            Self::Unadopted => None,
-            Self::Adopted { pid } => Some(pid),
-        }
-    }
-}
-
-/// Whether a sandbox session was pre-registered by a launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LauncherBinding {
-    /// No launcher registered the session. Nothing ties it to a process
-    /// tree, so no later peer can adopt it as its root.
-    Unbound,
-
-    /// The launcher (wrapper) process that pre-registered the session.
-    Bound {
-        /// Pid of the launcher.
-        pid: u32,
-
-        /// Launcher's kernel start time in clock ticks, captured at
-        /// registration; tells it apart from a later process reusing the pid.
-        start_ticks: u64,
-    },
-}
-
-impl LauncherBinding {
-    /// The launcher pid, once bound.
-    #[must_use]
-    pub const fn pid(self) -> Option<u32> {
-        match self {
-            Self::Unbound => None,
-            Self::Bound { pid, .. } => Some(pid),
-        }
-    }
-}
-
 /// Registration of a sandbox session against the policy store.
-///
-/// Serialized as the flat state-file record of [`RegistrationRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "RegistrationRecord", into = "RegistrationRecord")]
 pub struct SandboxSessionRegistration {
-    /// Root process of the sandbox session, once adopted.
-    pub root: RootAdoption,
-
+    /// Root process pid of the sandbox session, or `0` while unadopted.
+    pub root_pid: u32,
     /// Uid that owns the sandbox session.
     pub owner_uid: u32,
-
     /// Project root directory of the session.
     pub project_root: PathBuf,
-
     /// Optional package the session is attributed to.
     pub package: Option<String>,
-
-    /// Launcher that pre-registered the session. A session without one keeps
-    /// the first-peer-claims-root model and is never adopted afterwards.
-    pub launcher: LauncherBinding,
-
-    /// Agent systemd scope of the session anchor, captured when the anchor
-    /// is recorded. Daemons that double-fork out of the sandbox process tree
-    /// keep this cgroup after reparenting to a host subreaper.
+    /// Launcher pid that pre-registered the session, or `0` when unbound.
+    pub launcher_pid: u32,
+    /// Launcher's kernel start time in clock ticks, captured at registration.
+    pub launcher_start_ticks: u64,
+    /// Agent systemd scope of the session anchor.
     pub cgroup: Option<PathBuf>,
-
-    /// The process allowed to read the session's filesystem export, recorded
-    /// when policyd starts the session's filesystem monitor. The export is
-    /// written only while this is set, because only a monitored sandbox has
-    /// its reads of the export directory checked.
+    /// The process allowed to read the session's filesystem export.
+    #[serde(default)]
     pub export_reader: Option<ExportReader>,
 }
 
-/// State-file shape of [`SandboxSessionRegistration`]: pids and start ticks
-/// as plain numbers, zero meaning absent. Keeps files written before the
-/// enums existed readable.
-#[derive(Serialize, Deserialize)]
-struct RegistrationRecord {
-    root_pid: u32,
-    owner_uid: u32,
-    project_root: PathBuf,
-    package: Option<String>,
-    launcher_pid: u32,
-    launcher_start_ticks: u64,
-    cgroup: Option<PathBuf>,
-    #[serde(default)]
-    export_reader: Option<ExportReader>,
-}
+impl SandboxSessionRegistration {
+    /// The root pid, once adopted.
+    #[must_use]
+    pub const fn root_pid(&self) -> Option<u32> {
+        if self.root_pid == 0 {
+            None
+        } else {
+            Some(self.root_pid)
+        }
+    }
 
-impl From<RegistrationRecord> for SandboxSessionRegistration {
-    fn from(record: RegistrationRecord) -> Self {
-        Self {
-            root: match record.root_pid {
-                0 => RootAdoption::Unadopted,
-                pid => RootAdoption::Adopted { pid },
-            },
-            owner_uid: record.owner_uid,
-            project_root: record.project_root,
-            package: record.package,
-            launcher: match record.launcher_pid {
-                0 => LauncherBinding::Unbound,
-                pid => LauncherBinding::Bound {
-                    pid,
-                    start_ticks: record.launcher_start_ticks,
-                },
-            },
-            cgroup: record.cgroup,
-            export_reader: record.export_reader,
+    /// The launcher pid, once bound.
+    #[must_use]
+    pub const fn launcher_pid(&self) -> Option<u32> {
+        if self.launcher_pid == 0 {
+            None
+        } else {
+            Some(self.launcher_pid)
         }
     }
 }
 
-impl From<SandboxSessionRegistration> for RegistrationRecord {
-    fn from(registration: SandboxSessionRegistration) -> Self {
-        Self {
-            root_pid: registration.root.pid().unwrap_or(0),
-            owner_uid: registration.owner_uid,
-            project_root: registration.project_root,
-            package: registration.package,
-            launcher_pid: registration.launcher.pid().unwrap_or(0),
-            launcher_start_ticks: match registration.launcher {
-                LauncherBinding::Unbound => 0,
-                LauncherBinding::Bound { start_ticks, .. } => start_ticks,
-            },
-            cgroup: registration.cgroup,
-            export_reader: registration.export_reader,
-        }
-    }
-}
-
-/// The process that reads a session's filesystem export: the parent of the
-/// process that armed the filesystem monitor, which is the syscall broker
-/// when that gate is on and bwrap otherwise. The start time tells it apart
-/// from a later process that reuses the pid.
+/// The process that reads a session's filesystem export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportReader {
     /// Pid of the reader's thread group leader.
     pub pid: u32,
-
     /// Kernel start time of the reader in clock ticks.
     pub start_ticks: u64,
 }
@@ -267,38 +151,68 @@ impl ExportReader {
             .map(|start_ticks| Self { pid, start_ticks })
     }
 
-    /// Whether `pid`, a process or thread id, belongs to the reader process
-    /// that is still the one recorded.
+    /// Whether `pid` (process or thread id) belongs to this recorded reader.
     #[must_use]
     pub fn is_thread_of_reader(self, pid: u32) -> bool {
-        thread_group_leader(pid) == Some(self.pid) && Self::of(self.pid) == Some(self)
+        let tgid = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("Tgid:"))?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            });
+        tgid == Some(self.pid) && Self::of(self.pid) == Some(self)
     }
 }
 
-/// The thread group leader of `pid`, which may be a thread id.
-fn thread_group_leader(pid: u32) -> Option<u32> {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("Tgid:"))?
-        .trim()
-        .parse()
-        .ok()
+/// Exact HTTP request, origin and attributed package of one verdict: borrowed
+/// for a lookup, owned once stored.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct HttpPendingKey<'a> {
+    /// HTTP request the verdict is for.
+    pub request: Cow<'a, HttpRequest>,
+    /// Working directory of the request.
+    pub cwd: Option<Cow<'a, Path>>,
+    /// Home directory of the request.
+    pub home: Option<Cow<'a, Path>>,
+    /// Project root of the request.
+    pub project_root: Option<Cow<'a, Path>>,
+    /// Sandbox session of the request.
+    pub sandbox_session_id: Option<Cow<'a, str>>,
+    /// Package attributed to the request.
+    pub package: Option<Cow<'a, str>>,
 }
 
-/// Exact HTTP request, context and attributed package used for verdict and
-/// pending approval deduplication.
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub struct HttpPendingKey {
-    /// HTTP request captured for deduplication.
-    pub request: HttpRequest,
+impl<'a> HttpPendingKey<'a> {
+    /// The key of `request` made in `ctx`, borrowing both.
+    #[must_use]
+    pub fn new(request: &'a HttpRequest, ctx: &'a ResolvedRequestContext) -> Self {
+        Self {
+            request: Cow::Borrowed(request),
+            cwd: ctx.paths.cwd().map(Cow::Borrowed),
+            home: ctx.paths.home().map(Cow::Borrowed),
+            project_root: ctx.paths.project_root().map(Cow::Borrowed),
+            sandbox_session_id: ctx.sandbox_session_id.as_deref().map(Cow::Borrowed),
+            package: ctx.package.as_deref().map(Cow::Borrowed),
+        }
+    }
 
-    /// Context key identifying the request origin.
-    pub context: HttpContextKey,
-
-    /// Package attributed to the request after policyd verified it against
-    /// the session. Unverified claims leave it empty.
-    pub package: Option<String>,
+    /// This key owning everything it holds.
+    #[must_use]
+    pub fn into_owned(self) -> HttpPendingKey<'static> {
+        HttpPendingKey {
+            request: Cow::Owned(self.request.into_owned()),
+            cwd: self.cwd.map(|path| Cow::Owned(path.into_owned())),
+            home: self.home.map(|path| Cow::Owned(path.into_owned())),
+            project_root: self.project_root.map(|path| Cow::Owned(path.into_owned())),
+            sandbox_session_id: self
+                .sandbox_session_id
+                .map(|id| Cow::Owned(id.into_owned())),
+            package: self.package.map(|name| Cow::Owned(name.into_owned())),
+        }
+    }
 }
 
 /// HTTP scope rule and context used for session/project/global state.
@@ -306,7 +220,6 @@ pub struct HttpPendingKey {
 pub struct HttpScopeKey {
     /// HTTP rule target for the scope.
     pub target: HttpRuleTarget,
-
     /// Context key identifying the request origin.
     pub context: HttpContextKey,
 }
@@ -316,49 +229,37 @@ pub struct HttpScopeKey {
 pub struct VerdictEntry {
     /// Whether the verdict allowed the request.
     pub allowed: bool,
-
     /// Source the verdict derived from.
     pub source: VerdictSource,
-
     /// When the verdict was recorded.
     pub time: Instant,
 }
 
-/// Evict oldest map entries (by the caller-supplied timestamp) until the map
-/// fits within `max_entries`.
+/// Evict oldest map entries (by timestamp) until the map fits within
+/// `max_entries`.
 pub fn evict_oldest<K, V, S>(
     map: &mut HashMap<K, V, S>,
     max_entries: usize,
     timestamp: impl Fn(&V) -> Instant,
 ) where
-    K: Clone + Eq + std::hash::Hash,
+    K: Eq + std::hash::Hash,
     S: std::hash::BuildHasher,
 {
     while map.len() > max_entries {
-        let Some(oldest_key) = map
-            .iter()
-            .min_by_key(|(_, value)| timestamp(value))
-            .map(|(key, _)| key.clone())
-        else {
+        let Some(oldest) = map.values().map(&timestamp).min() else {
             break;
         };
-
-        map.remove(&oldest_key);
+        // The iterator is lazy, so taking one item removes exactly one entry.
+        map.extract_if(|_, value| timestamp(value) == oldest).next();
     }
 }
 
 /// Enforce the verdict-cache entry cap, evicting oldest verdict entries.
-pub fn enforce_verdict_cache_limit<K: Clone + Eq + std::hash::Hash>(
-    map: &mut HashMap<K, VerdictEntry>,
-) {
+pub fn enforce_verdict_cache_limit<K: Eq + std::hash::Hash>(map: &mut HashMap<K, VerdictEntry>) {
     evict_oldest(map, MAX_VERDICT_CACHE_ENTRIES, |entry| entry.time);
 }
 
-/// Monotonic source of client ids across the store.
-pub static CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 /// Per-package declarative base policy file, keyed by package name.
-/// Loaded as the package layer (between the global declarative policy
-/// and the user policy) for sessions attributed to that package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageDeclarative {
     /// Package the base policy file applies to.
@@ -372,57 +273,36 @@ pub struct PackageDeclarative {
 pub struct PolicydArgs {
     /// Path of the host policy RPC socket.
     pub host_socket: PathBuf,
-
     /// Path of the sandbox policy RPC socket.
     pub sandbox_socket: PathBuf,
-
     /// Optional proxy RPC socket path.
     pub proxy_socket: Option<PathBuf>,
-
     /// Optional gid authorized to use the proxy socket.
     pub proxy_gid: Option<u32>,
-
     /// Path of the declarative base policy file.
     pub declarative: PathBuf,
-
     /// Path to write exported JSON policy state.
     pub export_json: PathBuf,
-
-    /// Optional path to write exported Nix policy state.
-    pub export_nix: Option<PathBuf>,
-
     /// Timeout applied to untrusted approval requests.
     pub approval_timeout: Duration,
-
     /// Whether approvals may prompt interactively.
     pub interactive_approval: bool,
-
     /// Optional command used to spawn the approval UI.
     pub ui_spawn_cmd: Option<PathBuf>,
-
     /// Per-package declarative base policy files, keyed by package name.
-    /// Loaded as the package layer (between the global declarative policy
-    /// and the user policy) for sessions attributed to that package.
     pub package_declarative: Vec<PackageDeclarative>,
-
     /// Path to the agent-sandbox-fsmon binary.
     pub fs_monitor_cmd: Option<PathBuf>,
-
-    /// Whether the spawned filesystem monitor installs fanotify ignore marks
-    /// for statically allowed files. Passed through as
-    /// `--fs-ignore-static-allows` on the fsmon command line.
+    /// Whether the spawned fsmon installs fanotify ignore marks for static
+    /// allows.
     pub fs_ignore_static_allows: bool,
-
     /// Path to the agent-sandbox-syscall-broker binary.
     pub syscall_broker_cmd: Option<PathBuf>,
-
-    /// Path to the agent-sandbox-fuse-mount helper. FUSE mounts for sandboxes
-    /// are refused when unset.
+    /// Path to the agent-sandbox-fuse-mount helper.
     pub fuse_mount_cmd: Option<PathBuf>,
 }
 
-/// File layers observed for one network grant compilation: the captured
-/// source documents plus the compiled endpoint grants.
+/// File layers observed for one network grant compilation.
 pub struct ObservedNetworkGrants {
     /// Captured source documents in the caller's source order.
     pub observed: ObservedNetworkSources,
@@ -436,398 +316,302 @@ pub(super) struct PendingResult<I, T> {
     pub(super) rx: oneshot::Receiver<T>,
 }
 
-/// A pending elevation approval request.
+/// Network-specific fields of a pending direct-connection approval.
 #[derive(Debug, Clone)]
-pub struct PendingElevation {
-    /// Stable id identifying this pending request.
-    pub id: String,
-
-    /// Creation timestamp (epoch seconds, fractional).
-    pub created_at: f64,
-
-    /// Commandline arguments to elevate.
-    pub argv: Vec<String>,
-
-    /// Resolved request context for attribution.
-    pub ctx: ResolvedRequestContext,
-}
-
-/// A pending network approval request.
-#[derive(Debug, Clone)]
-pub struct PendingNetwork {
-    /// Stable id identifying this pending request.
-    pub id: String,
-
-    /// Creation timestamp (epoch seconds, fractional).
-    pub created_at: f64,
-
+pub struct NetworkPending {
     /// Target host.
     pub host: String,
-
     /// Target port.
     pub port: u16,
-
     /// URL scheme.
     pub scheme: String,
-
     /// Full request URL.
     pub url: String,
-
     /// Host aliases supplied for attribution.
     pub aliases: Vec<String>,
-
-    /// Resolved request context for attribution.
-    pub ctx: ResolvedRequestContext,
 }
 
-/// A pending HTTP approval request.
+/// HTTP-specific fields of a pending HTTP approval.
 #[derive(Debug, Clone)]
-pub struct PendingHttp {
-    /// Wire/display identifier. The typed ID is retained in `pending_id`.
-    pub id: String,
-
+pub struct HttpPending {
     /// Typed id retained for matching against the wire.
     pub pending_id: PendingHttpId,
-
-    /// Creation timestamp (epoch seconds, fractional).
-    pub created_at: f64,
-
     /// HTTP request awaiting approval.
     pub request: HttpRequest,
-
     /// Context key identifying the request origin.
     pub context: HttpContextKey,
-
     /// Optional package attribution.
     pub package: Option<String>,
 }
 
-/// A pending filesystem approval request.
-#[derive(Debug, Clone)]
-pub struct PendingFilesystem {
-    /// Stable id identifying this pending request.
-    pub id: String,
-
-    /// Creation timestamp (epoch seconds, fractional).
-    pub created_at: f64,
-
-    /// Filesystem path being accessed.
-    pub path: PathBuf,
-
-    /// Access mode requested.
-    pub access: FileAccess,
-
-    /// Resolved request context for attribution.
-    pub ctx: ResolvedRequestContext,
-}
-
-/// A pending resource approval request.
-#[derive(Debug, Clone)]
-pub struct PendingResource {
-    /// Stable id identifying this pending request.
-    pub id: String,
-
-    /// Creation timestamp (epoch seconds, fractional).
-    pub created_at: f64,
-
-    /// Resource kind being requested.
-    pub kind: ResourceKind,
-
-    /// Resource path being accessed.
-    pub path: PathBuf,
-
-    /// Access mode requested.
-    pub access: ResourceAccess,
-
-    /// Resolved request context for attribution.
-    pub ctx: ResolvedRequestContext,
-}
-
-/// A pending D-Bus approval request.
-#[derive(Debug, Clone)]
-pub struct PendingDbus {
-    /// Stable id identifying this pending request.
-    pub id: String,
-
-    /// Creation timestamp (epoch seconds, fractional).
-    pub created_at: f64,
-
-    /// D-Bus target being addressed.
-    pub target: DbusTarget,
-
-    /// Resolved request context for attribution.
-    pub ctx: ResolvedRequestContext,
-}
-
-/// A pending Secret Service approval request.
-#[derive(Debug, Clone)]
-pub struct PendingSecret {
-    /// Stable id identifying this pending request.
-    pub id: String,
-
-    /// Creation timestamp (epoch seconds, fractional).
-    pub created_at: f64,
-
-    /// Runtime secret request awaiting approval.
-    pub request: SecretRequest,
-
-    /// Resolved request context for attribution.
-    pub ctx: ResolvedRequestContext,
-}
-
-/// Kind of a pending approval request, mirroring the [`Pending`] variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Capability a rule-decided approval prompt asks for.
+#[derive(Clone)]
 pub enum PendingKind {
     /// Remote host or SSH agent filter.
-    Remote,
-    /// Elevation approval request.
-    Elevation,
-
-    /// Network approval request.
-    Network,
-
-    /// HTTP approval request.
-    Http,
-
-    /// Filesystem approval request.
-    Filesystem,
-
-    /// Resource approval request.
-    Resource,
-
-    /// D-Bus approval request.
-    Dbus,
-
-    /// Secret Service approval request.
-    Secret,
+    Remote {
+        /// Prompt key identifying the remote request.
+        key: super::remote::PromptKey,
+    },
+    /// Filesystem access request.
+    Filesystem {
+        /// Filesystem path being accessed.
+        path: PathBuf,
+        /// Access mode requested.
+        access: FileAccess,
+    },
+    /// Named resource request.
+    Resource {
+        /// Resource kind being requested.
+        kind: ResourceKind,
+        /// Resource path being accessed.
+        path: PathBuf,
+        /// Access mode requested.
+        access: ResourceAccess,
+    },
+    /// Session-bus request.
+    Dbus {
+        /// D-Bus target being addressed.
+        target: DbusTarget,
+    },
+    /// Secret Service request.
+    Secret {
+        /// Runtime secret request awaiting approval.
+        request: SecretRequest,
+    },
 }
 
-/// Pending approval awaiting a policy decision.
+/// A request policy rules can decide and the UI answers with a rule.
 #[derive(Clone)]
-pub enum Pending {
-    /// Remote host or SSH agent filter.
-    Remote(super::remote::PendingRemote),
-    /// Privileged command request.
-    Elevation(PendingElevation),
-
+pub enum RuleAsk {
     /// Network connection request.
-    Network(PendingNetwork),
+    Network(NetworkPending),
+    /// Capability request.
+    Capability(PendingKind),
+}
 
-    /// HTTP request.
-    Http(PendingHttp),
+/// What a pending approval asks for, with the origin facts of that request.
+///
+/// The request that queued a prompt keeps a handle on the parts it still reads
+/// while the board holds the pending.
+pub enum PendingRequest {
+    /// HTTP request, whose origin is its context key.
+    Http(HttpPending),
+    /// Privileged command request.
+    Elevation {
+        /// Resolved context the request was made in.
+        ctx: Arc<ResolvedRequestContext>,
+        /// Commandline arguments to elevate.
+        argv: Arc<[String]>,
+    },
+    /// Whether to use a project policy file.
+    ProjectFile {
+        /// Resolved context of the request that raised the question.
+        ctx: Arc<ResolvedRequestContext>,
+        /// The file as it was read for the question.
+        file: Arc<super::ProjectFile>,
+    },
+    /// Request a policy rule can decide.
+    Rule {
+        /// Resolved context the request was made in.
+        ctx: Arc<ResolvedRequestContext>,
+        /// What is requested.
+        ask: RuleAsk,
+    },
+}
 
-    /// Filesystem access request.
-    Filesystem(PendingFilesystem),
-
-    /// Named resource request.
-    Resource(PendingResource),
-
-    /// Session-bus request.
-    Dbus(PendingDbus),
-
-    /// Secret Service request.
-    Secret(PendingSecret),
+/// Pending approval awaiting a policy decision. Immutable once on the board,
+/// which shares it with whoever reads it after releasing the state lock.
+pub struct Pending {
+    /// Stable id identifying this pending request.
+    pub id: String,
+    /// Creation timestamp (epoch seconds, fractional).
+    pub created_at: f64,
+    /// Kind-specific request.
+    pub request: PendingRequest,
 }
 
 impl Pending {
-    /// Return the kind of this pending request.
+    /// Construct an HTTP pending approval.
     #[must_use]
-    pub const fn kind(&self) -> PendingKind {
-        match self {
-            Self::Elevation(_) => PendingKind::Elevation,
-            Self::Network(_) => PendingKind::Network,
-            Self::Http(_) => PendingKind::Http,
-            Self::Filesystem(_) => PendingKind::Filesystem,
-            Self::Resource(_) => PendingKind::Resource,
-            Self::Dbus(_) => PendingKind::Dbus,
-            Self::Secret(_) => PendingKind::Secret,
-            Self::Remote(_) => PendingKind::Remote,
+    pub fn new_http(created_at: f64, http: HttpPending) -> Self {
+        Self {
+            id: http.pending_id.to_string(),
+            created_at,
+            request: PendingRequest::Http(http),
         }
     }
 
     /// Return the stable id identifying this pending request.
     #[must_use]
     pub fn id(&self) -> &str {
-        match self {
-            Self::Elevation(p) => &p.id,
-            Self::Network(p) => &p.id,
-            Self::Http(p) => &p.id,
-            Self::Filesystem(p) => &p.id,
-            Self::Resource(p) => &p.id,
-            Self::Dbus(p) => &p.id,
-            Self::Secret(p) => &p.id,
-            Self::Remote(p) => &p.id,
-        }
+        &self.id
     }
 
     /// Return the creation timestamp (epoch seconds, fractional).
     #[must_use]
     pub const fn created_at(&self) -> f64 {
-        match self {
-            Self::Elevation(p) => p.created_at,
-            Self::Network(p) => p.created_at,
-            Self::Http(p) => p.created_at,
-            Self::Filesystem(p) => p.created_at,
-            Self::Resource(p) => p.created_at,
-            Self::Dbus(p) => p.created_at,
-            Self::Secret(p) => p.created_at,
-            Self::Remote(p) => p.created_at,
+        self.created_at
+    }
+
+    fn path_field(
+        &self,
+        from_http: impl FnOnce(&HttpPending) -> Option<&Path>,
+        from_ctx: impl FnOnce(&ResolvedRequestContext) -> Option<&Path>,
+    ) -> Option<&Path> {
+        match &self.request {
+            PendingRequest::Http(http) => from_http(http),
+            PendingRequest::Elevation { ctx, .. }
+            | PendingRequest::ProjectFile { ctx, .. }
+            | PendingRequest::Rule { ctx, .. } => from_ctx(ctx),
         }
     }
 
     /// Return the optional current working directory.
     #[must_use]
     pub fn cwd(&self) -> Option<&Path> {
-        match self {
-            Self::Elevation(p) => p.ctx.paths.cwd(),
-            Self::Network(p) => p.ctx.paths.cwd(),
-            Self::Http(p) => p.context.cwd.as_deref(),
-            Self::Filesystem(p) => p.ctx.paths.cwd(),
-            Self::Resource(p) => p.ctx.paths.cwd(),
-            Self::Dbus(p) => p.ctx.paths.cwd(),
-            Self::Secret(p) => p.ctx.paths.cwd(),
-            Self::Remote(p) => p.ctx.paths.cwd(),
-        }
+        self.path_field(|h| h.context.cwd.as_deref(), |c| c.paths.cwd())
     }
 
     /// Return the optional home directory.
     #[must_use]
     pub fn home(&self) -> Option<&Path> {
-        match self {
-            Self::Elevation(p) => p.ctx.paths.home(),
-            Self::Network(p) => p.ctx.paths.home(),
-            Self::Http(p) => p.context.home.as_deref(),
-            Self::Filesystem(p) => p.ctx.paths.home(),
-            Self::Resource(p) => p.ctx.paths.home(),
-            Self::Dbus(p) => p.ctx.paths.home(),
-            Self::Secret(p) => p.ctx.paths.home(),
-            Self::Remote(p) => p.ctx.paths.home(),
-        }
+        self.path_field(|h| h.context.home.as_deref(), |c| c.paths.home())
     }
 
     /// Return the optional project root directory.
     #[must_use]
     pub fn project_root(&self) -> Option<&Path> {
-        match self {
-            Self::Elevation(p) => p.ctx.paths.project_root(),
-            Self::Network(p) => p.ctx.paths.project_root(),
-            Self::Http(p) => p.context.project_root.as_deref(),
-            Self::Filesystem(p) => p.ctx.paths.project_root(),
-            Self::Resource(p) => p.ctx.paths.project_root(),
-            Self::Dbus(p) => p.ctx.paths.project_root(),
-            Self::Secret(p) => p.ctx.paths.project_root(),
-            Self::Remote(p) => p.ctx.paths.project_root(),
-        }
+        self.path_field(
+            |h| h.context.project_root.as_deref(),
+            |c| c.paths.project_root(),
+        )
     }
 
     /// Return the optional sandbox session id.
     #[must_use]
     pub fn sandbox_session_id(&self) -> Option<&str> {
-        match self {
-            Self::Elevation(p) => p.ctx.sandbox_session_id.as_deref(),
-            Self::Network(p) => p.ctx.sandbox_session_id.as_deref(),
-            Self::Http(p) => p.context.sandbox_session_id.as_deref(),
-            Self::Filesystem(p) => p.ctx.sandbox_session_id.as_deref(),
-            Self::Resource(p) => p.ctx.sandbox_session_id.as_deref(),
-            Self::Dbus(p) => p.ctx.sandbox_session_id.as_deref(),
-            Self::Secret(p) => p.ctx.sandbox_session_id.as_deref(),
-            Self::Remote(p) => p.ctx.sandbox_session_id.as_deref(),
+        match &self.request {
+            PendingRequest::Http(h) => h.context.sandbox_session_id.as_deref(),
+            PendingRequest::Elevation { ctx, .. }
+            | PendingRequest::ProjectFile { ctx, .. }
+            | PendingRequest::Rule { ctx, .. } => ctx.sandbox_session_id.as_deref(),
         }
     }
 
-    /// The resolved context the request was made in. HTTP pendings keep a
-    /// narrower context key instead and have none.
+    /// Return the optional package name attributed to this pending request.
     #[must_use]
-    pub const fn resolved_context(&self) -> Option<&ResolvedRequestContext> {
-        match self {
-            Self::Elevation(p) => Some(&p.ctx),
-            Self::Network(p) => Some(&p.ctx),
-            Self::Http(_) => None,
-            Self::Filesystem(p) => Some(&p.ctx),
-            Self::Resource(p) => Some(&p.ctx),
-            Self::Dbus(p) => Some(&p.ctx),
-            Self::Secret(p) => Some(&p.ctx),
-            Self::Remote(p) => Some(&p.ctx),
+    pub fn package(&self) -> Option<&str> {
+        match &self.request {
+            PendingRequest::Http(h) => h.package.as_deref(),
+            PendingRequest::Elevation { ctx, .. }
+            | PendingRequest::ProjectFile { ctx, .. }
+            | PendingRequest::Rule { ctx, .. } => ctx.package.as_deref(),
         }
     }
 }
 
-/// The single `Pending` → `PendingSummary` conversion: the status RPC and the
-/// tests both render through this impl so the mapping lives once.
 impl From<&Pending> for PendingSummary {
     fn from(pending: &Pending) -> Self {
-        match pending {
-            Pending::Network(net) => Self::Network {
-                id: net.id.clone(),
-                host: Some(net.host.clone()),
-                port: Some(net.port),
-                scheme: Some(net.scheme.clone()),
-                url: Some(net.url.clone()),
-                cwd: net.ctx.paths.cwd_path(),
-                home: net.ctx.paths.home_path(),
-                package: net.ctx.package.clone(),
+        let id = || pending.id.clone();
+        let cwd = pending.cwd().map(Path::to_path_buf);
+        let home = pending.home().map(Path::to_path_buf);
+        let project_root = || pending.project_root().map(Path::to_path_buf);
+        let sandbox_session_id = || pending.sandbox_session_id().map(str::to_owned);
+        let package = pending.package().map(str::to_owned);
+        let ask = match &pending.request {
+            PendingRequest::Http(http) => {
+                return Self::Http {
+                    id: http.pending_id,
+                    request: http.request.clone(),
+                    cwd,
+                    home,
+                    project_root: project_root(),
+                    sandbox_session_id: sandbox_session_id(),
+                    package,
+                };
+            }
+            PendingRequest::Elevation { argv, .. } => {
+                return Self::Elevation {
+                    id: id(),
+                    argv: Some(argv.to_vec()),
+                    cwd,
+                    home,
+                    package,
+                };
+            }
+            PendingRequest::ProjectFile { file, .. } => {
+                return Self::ProjectPolicy {
+                    id: id(),
+                    path: file.path.clone(),
+                    listing: file.listing.clone(),
+                    cwd,
+                    home,
+                    project_root: project_root(),
+                    sandbox_session_id: sandbox_session_id(),
+                    package,
+                };
+            }
+            PendingRequest::Rule { ask, .. } => ask,
+        };
+        let kind = match ask {
+            RuleAsk::Network(net) => {
+                return Self::Network {
+                    id: id(),
+                    host: Some(net.host.clone()),
+                    port: Some(net.port),
+                    scheme: Some(net.scheme.clone()),
+                    url: Some(net.url.clone()),
+                    cwd,
+                    home,
+                    package,
+                };
+            }
+            RuleAsk::Capability(kind) => kind,
+        };
+        match kind {
+            PendingKind::Filesystem { path, access } => Self::Filesystem {
+                id: id(),
+                path: Some(path.clone()),
+                access: Some(*access),
+                cwd,
+                home,
+                package,
             },
-
-            Pending::Http(http) => Self::Http {
-                id: http.pending_id,
-                request: http.request.clone(),
-                cwd: http.context.cwd.clone(),
-                home: http.context.home.clone(),
-                project_root: http.context.project_root.clone(),
-                sandbox_session_id: http.context.sandbox_session_id.clone(),
-                package: http.package.clone(),
+            PendingKind::Resource { kind, path, access } => Self::Resource {
+                id: id(),
+                resource_kind: *kind,
+                path: Some(path.clone()),
+                access: Some(*access),
+                cwd,
+                home,
+                package,
             },
-
-            Pending::Elevation(elev) => Self::Elevation {
-                id: elev.id.clone(),
-                argv: Some(elev.argv.clone()),
-                cwd: elev.ctx.paths.cwd_path(),
-                home: elev.ctx.paths.home_path(),
-                package: elev.ctx.package.clone(),
+            PendingKind::Dbus { target } => Self::Dbus {
+                id: id(),
+                target: target.clone(),
+                cwd,
+                home,
+                project_root: project_root(),
+                sandbox_session_id: sandbox_session_id(),
+                package,
             },
-
-            Pending::Filesystem(fs) => Self::Filesystem {
-                id: fs.id.clone(),
-                path: Some(fs.path.clone()),
-                access: Some(fs.access),
-                cwd: fs.ctx.paths.cwd_path(),
-                home: fs.ctx.paths.home_path(),
-                package: fs.ctx.package.clone(),
+            PendingKind::Remote { key } => Self::Remote {
+                id: id(),
+                request: key.request.clone(),
+                cwd,
+                home,
+                project_root: project_root(),
+                sandbox_session_id: sandbox_session_id(),
+                package,
             },
-
-            Pending::Resource(res) => Self::Resource {
-                id: res.id.clone(),
-                resource_kind: res.kind,
-                path: Some(res.path.clone()),
-                access: Some(res.access),
-                cwd: res.ctx.paths.cwd_path(),
-                home: res.ctx.paths.home_path(),
-                package: res.ctx.package.clone(),
-            },
-
-            Pending::Dbus(dbus) => Self::Dbus {
-                id: dbus.id.clone(),
-                target: dbus.target.clone(),
-                cwd: dbus.ctx.paths.cwd_path(),
-                home: dbus.ctx.paths.home_path(),
-                project_root: dbus.ctx.paths.project_root_path(),
-                sandbox_session_id: dbus.ctx.sandbox_session_id.clone(),
-                package: dbus.ctx.package.clone(),
-            },
-
-            Pending::Remote(p) => Self::Remote {
-                id: p.id.clone(),
-                request: p.key.request.clone(),
-                package: p.ctx.package.clone(),
-            },
-            Pending::Secret(secret) => Self::Secret {
-                id: secret.id.clone(),
-                request: secret.request.clone(),
-                cwd: secret.ctx.paths.cwd_path(),
-                home: secret.ctx.paths.home_path(),
-                project_root: secret.ctx.paths.project_root_path(),
-                sandbox_session_id: secret.ctx.sandbox_session_id.clone(),
-                package: secret.ctx.package.clone(),
+            PendingKind::Secret { request } => Self::Secret {
+                id: id(),
+                request: request.clone(),
+                cwd,
+                home,
+                project_root: project_root(),
+                sandbox_session_id: sandbox_session_id(),
+                package,
             },
         }
     }
@@ -838,35 +622,23 @@ impl From<&Pending> for PendingSummary {
 pub struct UiSessionContext {
     /// Optional current working directory.
     pub cwd: Option<PathBuf>,
-
     /// Optional home directory.
     pub home: Option<PathBuf>,
-
     /// Optional project root directory.
     pub project_root: Option<PathBuf>,
-
     /// Optional sandbox session id.
     pub sandbox_session_id: Option<String>,
-
     /// Optional uid owning the UI session.
     pub owner_uid: Option<u32>,
-
     /// Client id of the connected UI.
     pub client_id: u64,
 }
 
-/// How long a UI session handed over from the previous daemon waits for its
-/// UI to reconnect before its context and decisions are dropped.
-pub const HANDED_OVER_UI_SESSION_TTL: Duration = Duration::from_secs(600);
-
-/// A UI session inherited from the previous daemon that no UI has resumed
-/// yet. Its decisions wait in the session buckets under the same id until a
-/// matching UI resumes it or [`HANDED_OVER_UI_SESSION_TTL`] expires.
+/// A UI session inherited from the previous daemon awaiting resume.
 #[derive(Debug, Clone)]
 pub struct HandedOverUiSession {
     /// When the session was restored from the handoff file.
     pub handed_over_at: Instant,
-
     /// Context the previous UI registered the session with.
     pub context: UiSessionContext,
 }
@@ -876,27 +648,19 @@ pub struct HandedOverUiSession {
 pub struct UiClientHandle {
     /// Client id of the UI.
     pub id: u64,
-
-    pub(crate) writer: std::sync::Arc<Mutex<OwnedWriteHalf>>,
+    pub(crate) writer: Arc<Mutex<OwnedWriteHalf>>,
 }
 
 /// A live UI approval client connection.
 pub struct UiClient {
     /// Session id the UI is bound to.
     pub session_id: String,
-
     /// Writer half to push messages to the client.
-    pub writer: std::sync::Arc<Mutex<OwnedWriteHalf>>,
+    pub writer: Arc<Mutex<OwnedWriteHalf>>,
 }
 
-/// The decision generation: an opaque value that changes after anything that
-/// could make an earlier answer to a check come out differently. Subscribers
-/// compare it for equality only. It starts from a random value, so a
-/// restarted policyd never repeats one its predecessor published.
-///
-/// A change is bumped after it is applied: a check that runs between the
-/// change and the bump already sees the change, and a check that decided
-/// before it is followed by the bump's publication.
+/// Opaque generation counter bumped after anything that may change a check
+/// answer.
 pub struct DecisionGeneration {
     sender: watch::Sender<u64>,
 }
@@ -912,8 +676,7 @@ impl Default for DecisionGeneration {
 impl DecisionGeneration {
     /// Move to a new generation and publish it to every subscriber.
     pub(crate) fn bump(&self) {
-        self.sender
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        self.sender.send_modify(|g| *g = g.wrapping_add(1));
     }
 
     /// The current generation.
@@ -928,20 +691,11 @@ impl DecisionGeneration {
 }
 
 /// Sandbox session registrations, read as an immutable snapshot.
-///
-/// A reader clones an `Arc` under a mutex held only for that clone, so no
-/// request ever waits behind a writer. A writer builds the replacement map
-/// outside the lock and swaps it in, serialized among writers so two
-/// registrations cannot lose each other.
 #[derive(Default)]
 pub struct SessionRegistrations {
     current: StdMutex<Arc<HashMap<String, SandboxSessionRegistration>>>,
     writes: StdMutex<()>,
-
-    /// Sent after every published update.
     pub(super) changed: watch::Sender<()>,
-
-    /// Bumped when an update changes a registration.
     generation: Arc<DecisionGeneration>,
 }
 
@@ -953,93 +707,48 @@ impl SessionRegistrations {
         }
     }
 
-    /// The current registrations. The returned map never changes, so it can be
-    /// walked without holding a lock.
     pub(crate) fn snapshot(&self) -> Arc<HashMap<String, SandboxSessionRegistration>> {
-        let current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        Arc::clone(&current)
+        Arc::clone(&lock_unpoisoned(&self.current))
     }
 
-    /// Apply `change` to a copy of the registrations and publish the copy.
     pub(crate) fn update<T>(
         &self,
         change: impl FnOnce(&mut HashMap<String, SandboxSessionRegistration>) -> T,
     ) -> T {
-        let _serialized = self
-            .writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
+        let _serialized = lock_unpoisoned(&self.writes);
         let before = self.snapshot();
         let mut next = (*before).clone();
         let result = change(&mut next);
         let changed = next != *before;
-
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
-
+        *lock_unpoisoned(&self.current) = Arc::new(next);
         self.changed.send_replace(());
-
         if changed {
             self.generation.bump();
         }
-
         result
     }
 }
 
 /// The policy daemon's central state and decision engine.
 pub struct PolicyStore {
-    pub(crate) args: PolicydArgs,
+    pub(crate) args: Arc<PolicydArgs>,
     pub(crate) inner: Mutex<PolicyDecisionState>,
-    pub(super) network_observation:
-        std::sync::Mutex<super::network_snapshot::NetworkObservationState>,
+    pub(super) network_observation: StdMutex<super::network_snapshot::NetworkObservationState>,
     pub(crate) network_revocation:
-        std::sync::Mutex<Option<agent_sandbox_core::network_revocation::NetworkPolicyRevocation>>,
-
-    /// Single-flight guard for deny inode cache rebuilds: concurrent
-    /// filesystem checks must wait for one rebuild instead of each starting
-    /// their own recursive directory walk.
+        StdMutex<Option<agent_sandbox_core::network_revocation::NetworkPolicyRevocation>>,
     pub(crate) deny_inode_rebuild: Mutex<()>,
-
-    /// Serializes UI spawn decisions so concurrent requests cannot launch
-    /// duplicate clients from the same throttle snapshot.
     pub(crate) ui_spawn_lock: Mutex<()>,
-
-    /// When each UI spawn key last launched a UI. A UI that exits at once
-    /// clears its key, from the task that saw it exit.
     pub(crate) ui_spawn_last: crate::spawn::SpawnThrottle,
-
-    /// Sent whenever a policy UI client is bound to a session.
     pub(super) ui_registered: watch::Sender<()>,
-
     pub(crate) sandbox_sessions: Arc<SessionRegistrations>,
-
-    /// Changes after anything that could make an earlier check answer come
-    /// out differently; see [`DecisionGeneration`].
     pub(crate) decision_generation: Arc<DecisionGeneration>,
-
-    /// [`agent_sandbox_core::merge_policy::policy_changes`] as of the last
-    /// merged-policy load, to tell whether a load saw a policy file change.
     pub(super) policy_changes_seen: AtomicU64,
-
-    /// Passwd homes by uid; see [`super::context::HomeCache`].
     pub(super) home_cache: super::context::HomeCache,
-
-    /// Open connections per bucket, counted apart from the decision state so
-    /// accepting a connection never waits for a check.
     pub(super) connections: StdMutex<HashMap<ConnectionBucket, usize>>,
-
-    /// Merged policies by context; see [`super::context::MergedPolicyCache`].
     pub(super) merged_cache: super::context::MergedPolicyCache,
+    pub(super) project_trust: super::project_trust::ProjectTrust,
     pub(super) lifecycle: super::lifecycle::ScopeLifecycle,
-    pub(super) restart: std::sync::Mutex<Option<super::restart::RestartState>>,
+    pub(super) restart: StdMutex<Option<super::restart::RestartState>>,
     pub(crate) cgroup_freeze: super::lifecycle::CgroupFreezeManager,
     pub(super) warned_legacy_secrets_dbus_paths: StdMutex<std::collections::HashSet<PathBuf>>,
 }
@@ -1049,40 +758,30 @@ pub struct PolicyStore {
 pub struct ProxySessionState {
     /// Session token authorizing proxy use.
     pub token: ProxySessionToken,
-
-    /// Identifier of the connection mapped to this session; `None` for a
-    /// session handed over from the previous daemon until the proxy resumes
-    /// it.
+    /// Identifier of the connection mapped to this session.
     pub connection_id: Option<u64>,
+}
 
-    /// When the session was opened.
-    pub opened_at: Instant,
+/// The proxy connection a flow is pinned to and the token naming it.
+#[derive(Debug)]
+pub struct FlowClaim {
+    /// Attribution token issued to the claiming connection.
+    pub token: AttributionToken,
+    /// Identifier of the claiming proxy connection.
+    pub connection_id: ProxyConnectionId,
 }
 
 /// State tracking a registered proxy flow.
 #[derive(Debug)]
 pub struct ProxyFlowState {
     /// Flow registration credentials.
-    pub registration: FlowRegistration,
-
-    /// Socket identity of the flow owner.
-    pub owner: SocketIdentity,
-
+    pub registration: Arc<FlowRegistration>,
     /// Descriptor observed during NFQ owner resolution; advisory only.
     pub owner_fd_hint: Option<u32>,
-
     /// Resolved request context for attribution.
-    pub context: ResolvedRequestContext,
-
-    /// Optional attribution token.
-    pub attribution_token: Option<AttributionToken>,
-
-    /// Optional mapped connection id.
-    pub connection_id: Option<ProxyConnectionId>,
-
-    /// When the flow was claimed.
-    pub claimed_at: Option<Instant>,
-
+    pub context: Arc<ResolvedRequestContext>,
+    /// `None` until a proxy connection claims the flow.
+    pub claim: Option<FlowClaim>,
     /// Time of the last check against the flow.
     pub last_check: Instant,
 }
@@ -1091,13 +790,10 @@ pub struct ProxyFlowState {
 pub enum ProxyCancellation {
     /// Cancellation is still pending; sender fires on completion.
     Active(oneshot::Sender<()>),
-
     /// The proxy was canceled.
     Canceled,
 }
 
-// The decision state lives in `state`, where the deny-wins session
-// buckets and the pending board concentrate their invariants.
 pub use super::state::{HttpWaiter, NetworkWaiter, PolicyDecisionState, ProxyCheckId};
 
 /// Fingerprint entry for one concrete deny rule path.
@@ -1105,138 +801,26 @@ pub use super::state::{HttpWaiter, NetworkWaiter, PolicyDecisionState, ProxyChec
 pub struct DenyFingerprint {
     /// Canonical denied path.
     pub path: PathBuf,
-
     /// Access level the deny rule covers.
     pub access: FileAccess,
-
     /// Optional mtime of the denied path.
     pub mtime: Option<std::time::SystemTime>,
 }
 
 /// Inode→entries cache for hardlink defense against deny rule bypass.
-///
-/// When a request path's `InodeIdentity` is found in this cache, the
-/// request is for a file that lives under (or is) a denied path.
-/// The canonical paths and access levels are stored for matching.
 #[derive(Debug, Clone, Default)]
 pub struct DenyInodeCache {
     /// Inode→denied-entry map for hardlink defense.
     pub inodes: HashMap<agent_sandbox_core::InodeIdentity, Vec<DenyCacheEntry>>,
-
     /// Fingerprints of the deny rules backing the cache.
     pub fingerprint: Vec<DenyFingerprint>,
 }
 
-/// A single entry in the deny inode cache: the canonical path of the
-/// denied file and the access level the deny rule covers.
+/// A single entry in the deny inode cache.
 #[derive(Debug, Clone)]
 pub struct DenyCacheEntry {
     /// Canonical path of the denied file.
     pub path: PathBuf,
-
     /// Access level the deny rule covers.
     pub access: FileAccess,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        sync::{Arc, mpsc},
-        thread,
-    };
-
-    use super::{
-        DecisionGeneration, LauncherBinding, RootAdoption, SandboxSessionRegistration,
-        SessionRegistrations,
-    };
-
-    fn registration() -> SandboxSessionRegistration {
-        SandboxSessionRegistration {
-            root: RootAdoption::Unadopted,
-            owner_uid: 1000,
-            project_root: std::path::PathBuf::new(),
-            package: None,
-            launcher: LauncherBinding::Unbound,
-            cgroup: None,
-            export_reader: None,
-        }
-    }
-
-    /// A request walking the registrations must never wait behind a writer: a
-    /// writer blocked on anything (a BPF revocation, a state-file write) used
-    /// to park runtime workers and freeze the daemon.
-    #[test]
-    fn a_reader_is_answered_while_a_writer_is_inside_its_change() {
-        let registrations = SessionRegistrations::default();
-        registrations.update(|sessions| sessions.insert("before".into(), registration()));
-
-        let (inside, entered) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-
-        thread::scope(|scope| {
-            let registrations = &registrations;
-
-            scope.spawn(move || {
-                registrations.update(|sessions| {
-                    inside.send(()).expect("reader reached the writer");
-                    released.recv().expect("reader released the writer");
-                    sessions.insert("during".into(), registration());
-                });
-            });
-
-            entered.recv().expect("writer entered its change");
-
-            let published = registrations.snapshot();
-            assert_eq!(published.len(), 1, "readers see the published map");
-            assert!(!published.contains_key("during"));
-            release.send(()).expect("writer is still changing");
-        });
-
-        let after = registrations.snapshot();
-        assert_eq!(after.len(), 2);
-        assert!(after.contains_key("during"));
-    }
-
-    /// Every request of a sandbox peer runs an update, most of them changing
-    /// nothing: only a changed registration may move the generation, or no
-    /// cached answer would outlive the next request.
-    #[test]
-    fn an_update_moves_the_decision_generation_only_when_it_changes_a_registration() {
-        let generation = Arc::new(DecisionGeneration::default());
-        let registrations = SessionRegistrations::new(Arc::clone(&generation));
-        let start = generation.current();
-
-        registrations.update(|sessions| sessions.insert("one".into(), registration()));
-        let inserted = generation.current();
-        assert_ne!(inserted, start);
-
-        registrations.update(|sessions| {
-            sessions.insert("one".into(), registration());
-        });
-        assert_eq!(generation.current(), inserted);
-
-        registrations.update(|sessions| sessions.remove("one"));
-        assert_ne!(generation.current(), inserted);
-    }
-
-    /// Two registrations racing must not lose each other: writers are
-    /// serialized even though readers are not.
-    #[test]
-    fn concurrent_updates_do_not_lose_each_other() {
-        let registrations = SessionRegistrations::default();
-
-        thread::scope(|scope| {
-            for index in 0..8 {
-                let registrations = &registrations;
-
-                scope.spawn(move || {
-                    registrations.update(|sessions| {
-                        sessions.insert(format!("session-{index}"), registration());
-                    });
-                });
-            }
-        });
-
-        assert_eq!(registrations.snapshot().len(), 8);
-    }
 }

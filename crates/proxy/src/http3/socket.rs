@@ -119,42 +119,32 @@ impl TransparentUdpSocket {
 
         let mut original_destination = None;
         let mut packet_destination = None;
-
         if let Ok(cmsgs) = message.cmsgs() {
             for cmsg in cmsgs {
                 match cmsg {
-                    ControlMessageOwned::Ipv4OrigDstAddr(address) => {
-                        original_destination = Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                            address.sin_addr.s_addr,
-                        ))));
-                    }
-
-                    ControlMessageOwned::Ipv6OrigDstAddr(address) => {
+                    ControlMessageOwned::Ipv4OrigDstAddr(a) => {
                         original_destination =
-                            Some(IpAddr::V6(Ipv6Addr::from(address.sin6_addr.s6_addr)));
+                            Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr))));
                     }
-
-                    ControlMessageOwned::Ipv4PacketInfo(info) => {
-                        packet_destination = Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                            info.ipi_addr.s_addr,
-                        ))));
+                    ControlMessageOwned::Ipv6OrigDstAddr(a) => {
+                        original_destination =
+                            Some(IpAddr::V6(Ipv6Addr::from(a.sin6_addr.s6_addr)));
                     }
-
-                    ControlMessageOwned::Ipv6PacketInfo(info) => {
+                    ControlMessageOwned::Ipv4PacketInfo(i) => {
                         packet_destination =
-                            Some(IpAddr::V6(Ipv6Addr::from(info.ipi6_addr.s6_addr)));
+                            Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(i.ipi_addr.s_addr))));
                     }
-
+                    ControlMessageOwned::Ipv6PacketInfo(i) => {
+                        packet_destination = Some(IpAddr::V6(Ipv6Addr::from(i.ipi6_addr.s6_addr)));
+                    }
                     _ => {}
                 }
             }
         }
-
-        let original_destination = original_destination.or(packet_destination);
         Ok(Some(ReceivedDatagram {
             length: message.bytes,
             source,
-            destination: original_destination,
+            destination: original_destination.or(packet_destination),
         }))
     }
 
@@ -164,49 +154,44 @@ impl TransparentUdpSocket {
         destination: SocketAddr,
         source: Option<IpAddr>,
     ) -> io::Result<()> {
+        let fd = self.inner.get_ref().as_raw_fd();
+        let iov = [std::io::IoSlice::new(buffer)];
+        let dst = nix::sys::socket::SockaddrStorage::from(destination);
+        let flags = nix::sys::socket::MsgFlags::MSG_DONTWAIT;
         let result = match (self.bound.is_ipv4(), source) {
             (true, Some(IpAddr::V4(source))) => {
-                let packet_info = nix::libc::in_pktinfo {
+                let info = nix::libc::in_pktinfo {
                     ipi_ifindex: 0,
                     ipi_spec_dst: nix::libc::in_addr {
                         s_addr: u32::from_ne_bytes(source.octets()),
                     },
                     ipi_addr: nix::libc::in_addr { s_addr: 0 },
                 };
-
                 sendmsg(
-                    self.inner.get_ref().as_raw_fd(),
-                    &[std::io::IoSlice::new(buffer)],
-                    &[ControlMessage::Ipv4PacketInfo(&packet_info)],
-                    nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-                    Some(&nix::sys::socket::SockaddrStorage::from(destination)),
+                    fd,
+                    &iov,
+                    &[ControlMessage::Ipv4PacketInfo(&info)],
+                    flags,
+                    Some(&dst),
                 )
             }
             (false, Some(IpAddr::V6(source))) => {
-                let packet_info = nix::libc::in6_pktinfo {
+                let info = nix::libc::in6_pktinfo {
                     ipi6_ifindex: 0,
                     ipi6_addr: nix::libc::in6_addr {
                         s6_addr: source.octets(),
                     },
                 };
-
                 sendmsg(
-                    self.inner.get_ref().as_raw_fd(),
-                    &[std::io::IoSlice::new(buffer)],
-                    &[ControlMessage::Ipv6PacketInfo(&packet_info)],
-                    nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-                    Some(&nix::sys::socket::SockaddrStorage::from(destination)),
+                    fd,
+                    &iov,
+                    &[ControlMessage::Ipv6PacketInfo(&info)],
+                    flags,
+                    Some(&dst),
                 )
             }
-            _ => sendmsg(
-                self.inner.get_ref().as_raw_fd(),
-                &[std::io::IoSlice::new(buffer)],
-                &[],
-                nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-                Some(&nix::sys::socket::SockaddrStorage::from(destination)),
-            ),
+            _ => sendmsg(fd, &iov, &[], flags, Some(&dst)),
         };
-
         match result {
             Ok(_) => Ok(()),
             Err(nix::errno::Errno::EAGAIN) => Err(io::ErrorKind::WouldBlock.into()),
@@ -263,12 +248,7 @@ impl quinn::AsyncUdpSocket for TransparentUdpSocket {
         };
 
         loop {
-            let mut guard = match self.inner.poll_read_ready(cx) {
-                Poll::Ready(Ok(guard)) => guard,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            };
-
+            let mut guard = std::task::ready!(self.inner.poll_read_ready(cx))?;
             match self.recv_one(buffer) {
                 Ok(Some(datagram)) => {
                     let destination = if self.transparent {
@@ -286,26 +266,19 @@ impl quinn::AsyncUdpSocket for TransparentUdpSocket {
                             }
                         })
                     };
-
-                    meta.addr = datagram.source.ok_or_else(|| {
-                        io::Error::other("UDP datagram arrived without a source address")
-                    })?;
-                    meta.len = datagram.length;
-                    meta.stride = datagram.length;
-                    meta.ecn = None;
-                    meta.dst_ip = Some(destination);
-
+                    *meta = quinn::udp::RecvMeta {
+                        addr: datagram.source.ok_or_else(|| {
+                            io::Error::other("UDP datagram arrived without a source address")
+                        })?,
+                        len: datagram.length,
+                        stride: datagram.length,
+                        ecn: None,
+                        dst_ip: Some(destination),
+                    };
                     return Poll::Ready(Ok(1));
                 }
-
-                Ok(None) => {
-                    guard.clear_ready();
-                }
-
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    guard.clear_ready();
-                }
-
+                Ok(None) => guard.clear_ready(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }

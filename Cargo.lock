@@ -9,8 +9,8 @@ dependencies = [
  "agent-sandbox-core",
  "clap",
  "nix",
+ "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -47,9 +47,8 @@ dependencies = [
  "agent-sandbox-core",
  "clap",
  "futures-util",
+ "nix",
  "serde",
- "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -106,7 +105,6 @@ dependencies = [
  "nix",
  "rustix",
  "serde_json",
- "tempfile",
  "thiserror",
 ]
 
@@ -117,7 +115,6 @@ dependencies = [
  "agent-sandbox-core",
  "agent-sandbox-sysutil",
  "clap",
- "hickory-proto",
  "nfq-updated",
  "nix",
  "serde",
@@ -136,9 +133,9 @@ dependencies = [
  "agent-sandbox-sysutil",
  "clap",
  "nix",
+ "ring",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -185,14 +182,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-sandbox-remote-broker"
+version = "0.77.0"
+dependencies = [
+ "agent-sandbox-core",
+ "agent-sandbox-proxy",
+ "agent-sandbox-sysutil",
+ "base64",
+ "bytes",
+ "clap",
+ "libc",
+ "nix",
+ "rama-core",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "agent-sandbox-remote-supervisor"
+version = "0.77.0"
+dependencies = [
+ "agent-sandbox-sysutil",
+ "clap",
+ "landlock",
+ "libc",
+ "nix",
+ "rustix",
+ "seccompiler",
+]
+
+[[package]]
+name = "agent-sandbox-ssh-front"
+version = "0.77.0"
+dependencies = [
+ "agent-sandbox-sysutil",
+ "nix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agent-sandbox-syscall"
 version = "0.77.0"
 dependencies = [
  "landlock",
  "libc",
- "nix",
  "seccompiler",
- "tempfile",
  "thiserror",
 ]
 
@@ -228,6 +270,7 @@ version = "0.77.0"
 dependencies = [
  "libc",
  "nix",
+ "rustix",
 ]
 
 [[package]]

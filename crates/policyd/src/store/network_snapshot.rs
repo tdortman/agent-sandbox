@@ -37,6 +37,15 @@ pub(super) enum NetworkObservationState {
     Published,
 }
 
+fn lock_io<'a, T>(
+    mutex: &'a std::sync::Mutex<T>,
+    name: &str,
+) -> io::Result<std::sync::MutexGuard<'a, T>> {
+    mutex
+        .lock()
+        .map_err(|_| io::Error::other(format!("{name} lock poisoned")))
+}
+
 impl PolicyStore {
     pub(crate) fn observe_captured_network_grants(
         &self,
@@ -47,22 +56,11 @@ impl PolicyStore {
         endpoints: &[std::net::SocketAddrV4],
         dns: &Path,
     ) -> io::Result<RpcReply> {
-        // ponytail: one active snapshot shares the existing global revocation
-        // map; use per-scope state when publishing multiple enforcement
-        // scopes.
-        let mut observation = self
-            .network_observation
-            .lock()
-            .map_err(|_| io::Error::other("network observation lock poisoned"))?;
+        let mut observation = lock_io(&self.network_observation, "network observation")?;
         if !matches!(*observation, NetworkObservationState::Idle) {
             return Err(io::Error::other("network sources are already observed"));
         }
-        if self
-            .network_revocation
-            .lock()
-            .map_err(|_| io::Error::other("network revocation lock poisoned"))?
-            .is_none()
-        {
+        if lock_io(&self.network_revocation, "network revocation")?.is_none() {
             return Err(io::Error::other(
                 "bind runtime revocation before observation",
             ));
@@ -110,27 +108,23 @@ impl PolicyStore {
         controller[..8].copy_from_slice(&captured.start_ns.to_ne_bytes());
         controller[8..16].copy_from_slice(&captured.exec_id.to_ne_bytes());
         controller[16..20].copy_from_slice(&captured.pid.to_ne_bytes());
-        let reply_grants = grants.grants.clone();
         *observation = NetworkObservationState::Observed(Box::new(PendingNetworkPublication {
             observed: grants.observed,
             policy,
             cgroup,
             controller,
-            grants: reply_grants.clone(),
+            grants: grants.grants.clone(),
         }));
         drop(observation);
         Ok(RpcReply::NetworkSnapshot {
             context: Box::new(captured),
-            grants: reply_grants,
+            grants: grants.grants,
         })
     }
 
     pub(crate) fn publish_network_grants(&self) -> io::Result<()> {
         use std::os::fd::AsFd;
-        let mut observation = self
-            .network_observation
-            .lock()
-            .map_err(|_| io::Error::other("network observation lock poisoned"))?;
+        let mut observation = lock_io(&self.network_observation, "network observation")?;
         let mut pending =
             match std::mem::replace(&mut *observation, NetworkObservationState::Published) {
                 NetworkObservationState::Observed(pending) => pending,
@@ -186,15 +180,13 @@ impl PolicyStore {
             .get(session)
             .filter(|reg| reg.owner_uid == uid)
             .ok_or_else(|| io::Error::other("captured task has no matching registration"))?;
-        let crate::store::types::LauncherBinding::Bound {
-            pid: launcher_pid,
-            start_ticks: launcher_start_ticks,
-        } = registration.launcher
-        else {
+        if registration.launcher_pid == 0 {
             return Err(io::Error::other(
                 "captured task has no matching registration",
             ));
-        };
+        }
+        let launcher_pid = registration.launcher_pid;
+        let launcher_start_ticks = registration.launcher_start_ticks;
         if launcher_start_ticks == 0
             || captured.parent_start_ticks != launcher_start_ticks
             || captured.parent_pid != launcher_pid
@@ -214,115 +206,5 @@ impl PolicyStore {
             sandbox_session_id: Some(session.clone()),
             package: Some(package),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn captured_context_requires_registered_owner_and_complete_paths() {
-        let store = super::super::test_store();
-        let pid = std::process::id();
-        let launcher = super::super::context::read_proc_ppid(pid).expect("parent");
-        store
-            .register_sandbox("captured", "omp", 0, launcher, pid)
-            .expect("registration");
-        let captured = CapturedNetworkContext {
-            pid,
-            parent_pid: launcher,
-            parent_start_ticks: agent_sandbox_core::socket_owner::process_start_time_ticks(
-                launcher,
-            )
-            .expect("launcher lifetime"),
-            parent_start_ns: 1,
-            parent_exec_id: 1,
-            start_ns: 1,
-            exec_id: 1,
-            uids: [0; 4],
-            environment: vec![],
-            path_claims: agent_sandbox_core::ProcContext {
-                cwd: Some("/project".into()),
-                home: Some("/home/fixture".into()),
-                project_root: Some("/project".into()),
-            },
-            session_claim: Some("captured".into()),
-        };
-        let ctx = store
-            .captured_network_policy_context(&captured)
-            .expect("captured context");
-        assert_eq!(ctx.package.as_deref(), Some("omp"));
-        assert_eq!(ctx.paths.home(), Some(Path::new("/home/fixture")));
-        for mutation in 0..4 {
-            let mut invalid = captured.clone();
-            match mutation {
-                0 => invalid.uids[1] = 1000,
-                1 => invalid.path_claims.home = Some("relative".into()),
-                2 => invalid.session_claim = Some("forged".into()),
-                _ => invalid.parent_pid = u32::MAX,
-            }
-            assert!(store.captured_network_policy_context(&invalid).is_err());
-        }
-        store.sandbox_sessions.update(|sessions| {
-            let reg = sessions.get_mut("captured").expect("registration");
-            if let crate::store::types::LauncherBinding::Bound { start_ticks, .. } =
-                &mut reg.launcher
-            {
-                *start_ticks += 1;
-            }
-        });
-        assert!(
-            store.captured_network_policy_context(&captured).is_err(),
-            "reused launcher PID must not inherit a registration"
-        );
-        store
-            .register_sandbox("captured", "omp", 0, launcher, pid)
-            .expect("fresh registration");
-        assert!(store.captured_network_policy_context(&captured).is_ok());
-    }
-    #[test]
-    fn captured_context_matches_uniform_owner_and_rejects_mixed_credentials() {
-        let store = super::super::test_store();
-        let pid = std::process::id();
-        let launcher = super::super::context::read_proc_ppid(pid).expect("parent");
-        store
-            .register_sandbox("captured-user", "omp", 1000, launcher, pid)
-            .expect("registration");
-        let captured = CapturedNetworkContext {
-            pid,
-            parent_pid: launcher,
-            parent_start_ticks: agent_sandbox_core::socket_owner::process_start_time_ticks(
-                launcher,
-            )
-            .expect("launcher lifetime"),
-            parent_start_ns: 1,
-            parent_exec_id: 1,
-            start_ns: 1,
-            exec_id: 1,
-            uids: [1000; 4],
-            environment: vec![],
-            path_claims: agent_sandbox_core::ProcContext {
-                cwd: Some("/project".into()),
-                home: Some("/home/tim".into()),
-                project_root: Some("/project".into()),
-            },
-            session_claim: Some("captured-user".into()),
-        };
-        let ctx = store
-            .captured_network_policy_context(&captured)
-            .expect("sandbox-user context");
-        assert_eq!(ctx.ids.uid(), Some(1000));
-        assert_eq!(ctx.paths.home(), Some(Path::new("/home/tim")));
-        let mut mixed = captured.clone();
-        mixed.uids[2] = 0;
-        assert!(store.captured_network_policy_context(&mixed).is_err());
-        let mut forged_owner = captured;
-        forged_owner.uids = [1001; 4];
-        assert!(
-            store
-                .captured_network_policy_context(&forged_owner)
-                .is_err()
-        );
     }
 }

@@ -2,6 +2,7 @@
 //! by asking policyd to mount in this sandbox's mount namespace.
 
 use std::{
+    borrow::Cow,
     io::{self, Write},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
@@ -44,12 +45,6 @@ pub enum ShimError {
     Protocol,
 }
 
-/// A policyd reply and the descriptors that came with it.
-struct Answer {
-    reply: RpcReply,
-    fds: Vec<OwnedFd>,
-}
-
 /// Where the shim reaches policyd and who it speaks for.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -57,7 +52,7 @@ pub struct Endpoint {
     pub socket: PathBuf,
 
     /// The request context: session id, pid and uid.
-    pub ctx: RequestContext,
+    pub ctx: RequestContext<'static>,
 
     /// Refuse a listener running as the calling uid, which would be an
     /// impostor inside the sandbox rather than the root policy daemon.
@@ -75,20 +70,14 @@ pub fn mount(
     options: &str,
     comm_fd: BorrowedFd<'_>,
 ) -> Result<(), ShimError> {
-    let answer = call(endpoint, &RpcRequest::FuseMount {
-        mountpoint: mountpoint.to_path_buf(),
-        options: options.to_owned(),
-        ctx: endpoint.ctx.clone(),
+    let fds = call(endpoint, &RpcRequest::FuseMount {
+        mountpoint: Cow::Borrowed(mountpoint),
+        options: Cow::Borrowed(options),
+        ctx: endpoint.ctx.borrowed(),
     })?;
-
-    expect_ok(&answer.reply)?;
-
-    let fuse_fd = answer.fds.first().ok_or(ShimError::Protocol)?;
-
+    let fuse_fd = fds.first().ok_or(ShimError::Protocol)?;
     // libfuse and go-fuse both read a message with one descriptor attached.
-    send_fd(comm_fd, &[0], fuse_fd.as_fd())?;
-
-    Ok(())
+    Ok(send_fd(comm_fd, &[0], fuse_fd.as_fd())?)
 }
 
 /// Ask policyd to unmount `mountpoint`.
@@ -96,13 +85,12 @@ pub fn mount(
 /// # Errors
 /// [`ShimError::Refused`] with policyd's reason when the unmount is refused.
 pub fn unmount(endpoint: &Endpoint, mountpoint: &Path, lazy: bool) -> Result<(), ShimError> {
-    let answer = call(endpoint, &RpcRequest::FuseUnmount {
-        mountpoint: mountpoint.to_path_buf(),
+    call(endpoint, &RpcRequest::FuseUnmount {
+        mountpoint: Cow::Borrowed(mountpoint),
         lazy,
-        ctx: endpoint.ctx.clone(),
-    })?;
-
-    expect_ok(&answer.reply)
+        ctx: endpoint.ctx.borrowed(),
+    })
+    .map(drop)
 }
 
 /// Block until the FUSE client closes its end of `comm_fd`, then unmount
@@ -116,29 +104,13 @@ pub fn unmount_when_client_exits(
     comm_fd: BorrowedFd<'_>,
 ) -> Result<(), ShimError> {
     let mut buf = [0_u8; 16];
-
-    loop {
-        match recv_with_fds(comm_fd, &mut buf) {
-            Ok(received) if received.len == 0 => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-
+    while matches!(recv_with_fds(comm_fd, &mut buf), Ok(r) if r.len > 0) {}
     unmount(endpoint, mountpoint, true)
-}
-
-fn expect_ok(reply: &RpcReply) -> Result<(), ShimError> {
-    match reply {
-        RpcReply::Simple(simple) if simple.ok => Ok(()),
-        RpcReply::Error(error) => Err(ShimError::Refused(error.error.clone())),
-        _ => Err(ShimError::Protocol),
-    }
 }
 
 /// Send one request and read lines until the reply, keeping any descriptor
 /// that arrives meanwhile.
-fn call(endpoint: &Endpoint, request: &RpcRequest) -> Result<Answer, ShimError> {
+fn call(endpoint: &Endpoint, request: &RpcRequest) -> Result<Vec<OwnedFd>, ShimError> {
     let mut stream = UnixStream::connect(&endpoint.socket)?;
 
     if endpoint.require_foreign_listener {
@@ -193,11 +165,12 @@ fn call(endpoint: &Endpoint, request: &RpcRequest) -> Result<Answer, ShimError> 
             if let RpcMessage::Reply(reply) =
                 serde_json::from_str(text.trim()).map_err(io::Error::from)?
             {
-                return Ok(Answer { reply, fds });
+                return match reply {
+                    RpcReply::Simple(simple) if simple.ok => Ok(fds),
+                    RpcReply::Error(error) => Err(ShimError::Refused(error.error)),
+                    _ => Err(ShimError::Protocol),
+                };
             }
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

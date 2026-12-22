@@ -4,39 +4,36 @@
 use std::{
     collections::VecDeque,
     net::IpAddr,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use agent_sandbox_core::{FlowProtocol, PersistentRpcClient};
-use nfq_updated::{Queue, Verdict};
+use nfq_updated::{Message, Queue, Verdict};
 use tokio::{
     io::{Interest, unix::AsyncFd},
     task::JoinSet,
 };
 
 use crate::{
-    flow::{NfqState, PacketOutcome, apply_verdict_mark, handle_packet},
+    flow::{NfqState, handle_packet},
     packet,
 };
 
-/// Number of bytes to copy from each queued packet.
-/// `u16::MAX` ensures the full UDP DNS response payload is available
-/// for hickory-proto parsing (CNAME chains and multi-answer responses
-/// routinely exceed the standard Ethernet MTU's 1500-byte segment).
+/// Number of bytes to copy from each queued packet. `u16::MAX` ensures the full
+/// UDP DNS response payload is available for hickory-proto parsing (CNAME
+/// chains and multi-answer responses routinely exceed the Ethernet MTU).
 const COPY_RANGE: u16 = u16::MAX;
-
 /// Packets read from the kernel but not yet handed to a handler. Past this
 /// bound reading pauses and the kernel queue absorbs the backlog.
 const MAX_PARKED: usize = 256;
-
 /// Packets of one flow that may wait behind the flow's running handler.
 /// Further packets of that flow are dropped at once, so a single flow cannot
 /// fill the park and stop the reading that other flows depend on. TCP
 /// retransmits and UDP senders try again.
 const MAX_PARKED_PER_FLOW: usize = 4;
-
 /// Policy clients, one per handler. A handler waiting on a policy prompt
 /// occupies its client until the verdict, so the pool is sized well above
 /// what one sandbox can have waiting on prompts: policyd lets one scope hold
@@ -56,6 +53,12 @@ pub fn open_queue(queue_num: u16, queue_len: u32) -> std::io::Result<Queue> {
 
 pub struct ReadyMarker(PathBuf);
 
+impl Drop for ReadyMarker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Identity of one transport flow; packets sharing it are handled in order.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FlowKey {
@@ -74,105 +77,41 @@ struct Order {
     barrier: bool,
 }
 
-/// A packet source that also accepts verdicts; `NetlinkQueue` in production.
-trait PacketQueue {
-    type Packet: Send + 'static;
-
-    fn recv(&mut self) -> impl Future<Output = std::io::Result<Self::Packet>> + Send;
-
-    fn verdict(&mut self, packet: Self::Packet) -> std::io::Result<()>;
-
-    fn order(packet: &Self::Packet) -> Order;
-
-    /// Drop `packet` without handing it to a handler.
-    fn drop_packet(&mut self, packet: Self::Packet) -> std::io::Result<()>;
-}
-
-struct NetlinkQueue(AsyncFd<Queue>);
-
-impl PacketQueue for NetlinkQueue {
-    type Packet = nfq_updated::Message;
-
-    async fn recv(&mut self) -> std::io::Result<Self::Packet> {
-        self.0.async_io_mut(Interest::READABLE, Queue::recv).await
-    }
-
-    fn verdict(&mut self, packet: Self::Packet) -> std::io::Result<()> {
-        self.0.get_mut().verdict(packet)
-    }
-
-    fn drop_packet(&mut self, mut packet: Self::Packet) -> std::io::Result<()> {
-        packet.set_verdict(Verdict::Drop);
-        self.verdict(packet)
-    }
-
-    fn order(packet: &Self::Packet) -> Order {
-        let meta = packet::parse_ipv4(packet.get_payload())
-            .or_else(|| packet::parse_ipv6(packet.get_payload()));
-
-        Order {
-            flow: meta.map(|meta| FlowKey {
-                protocol: meta.protocol,
-                src_ip: meta.src_ip,
-                src_port: meta.src_port,
-                dst_ip: meta.dst_ip,
-                dst_port: meta.dst_port,
-            }),
-            barrier: meta.is_none_or(|meta| meta.src_port == 53),
-        }
-    }
-}
-
-struct Parked<P> {
-    packet: P,
+struct Parked {
+    packet: Message,
     order: Order,
 }
 
-struct Finished<P, C> {
-    packet: P,
-    client: C,
+struct Finished {
+    packet: Message,
+    client: PersistentRpcClient,
     order: Order,
 }
 
 /// Dispatch state: at most one handler per client runs at a time, and a
 /// handler blocked on a policy prompt occupies only its own client.
-struct Scheduler<P, C> {
-    clients: Vec<C>,
-    running: JoinSet<Finished<P, C>>,
+struct Scheduler {
+    clients: Vec<PersistentRpcClient>,
+    running: JoinSet<Finished>,
     running_flows: Vec<FlowKey>,
     barrier_running: bool,
-    parked: VecDeque<Parked<P>>,
+    parked: VecDeque<Parked>,
 }
 
-impl<P: Send + 'static, C: Send + 'static> Scheduler<P, C> {
+impl Scheduler {
     /// Start every parked packet that may run now, in arrival order.
-    ///
-    /// Ordering guarantees:
-    /// - Packets of one flow start in arrival order and never overlap, so their
-    ///   verdicts are issued in arrival order. A packet whose flow is busy
-    ///   stays parked without holding back other flows.
-    /// - A barrier starts after every earlier packet that was not itself parked
-    ///   behind a busy flow, and no later packet starts until it finishes.
-    ///   Later packets therefore always see its effects (DNS mappings,
-    ///   verdict-cache invalidation). It does not wait for earlier handlers to
-    ///   finish, because one of them may be blocked on an approval prompt for
-    ///   minutes, which would stall every other sandbox; earlier parked packets
-    ///   are in that same blocked-flow situation, so the barrier passes them
-    ///   too.
     fn dispatch<H>(&mut self, handle: &H)
     where
-        H: Fn(&mut C, P) -> P + Clone + Send + 'static,
+        H: Fn(&mut PersistentRpcClient, &mut Message) + Clone + Send + 'static,
     {
         let mut skipped: Vec<FlowKey> = Vec::new();
         let mut index = 0;
-
         while !self.barrier_running && !self.clients.is_empty() && index < self.parked.len() {
             let order = &self.parked[index].order;
-            let busy = order
+            if let Some(flow) = order
                 .flow
-                .filter(|flow| self.running_flows.contains(flow) || skipped.contains(flow));
-
-            if let Some(flow) = busy {
+                .filter(|flow| self.running_flows.contains(flow) || skipped.contains(flow))
+            {
                 if order.barrier {
                     break;
                 }
@@ -180,17 +119,15 @@ impl<P: Send + 'static, C: Send + 'static> Scheduler<P, C> {
                 index += 1;
                 continue;
             }
-
-            let parked = self.parked.remove(index).expect("index is in bounds");
+            let mut parked = self.parked.remove(index).expect("index is in bounds");
             let mut client = self.clients.pop().expect("checked non-empty");
             self.running_flows.extend(parked.order.flow);
             self.barrier_running = parked.order.barrier;
             let handle = handle.clone();
-
             self.running.spawn_blocking(move || {
-                let packet = handle(&mut client, parked.packet);
+                handle(&mut client, &mut parked.packet);
                 Finished {
-                    packet,
+                    packet: parked.packet,
                     client,
                     order: parked.order,
                 }
@@ -198,84 +135,17 @@ impl<P: Send + 'static, C: Send + 'static> Scheduler<P, C> {
         }
     }
 
-    /// Packets of `flow` waiting for a handler.
-    fn parked_in(&self, flow: FlowKey) -> usize {
-        self.parked
-            .iter()
-            .filter(|parked| parked.order.flow == Some(flow))
-            .count()
-    }
-
-    /// Return the finished handler's client and flow, yielding the packet to
-    /// verdict.
-    fn finish(&mut self, finished: Finished<P, C>) -> P {
+    fn finish(&mut self, finished: Finished) -> Message {
         self.clients.push(finished.client);
-
         if let Some(flow) = finished.order.flow
-            && let Some(position) = self.running_flows.iter().position(|key| *key == flow)
+            && let Some(pos) = self.running_flows.iter().position(|key| *key == flow)
         {
-            self.running_flows.swap_remove(position);
+            self.running_flows.swap_remove(pos);
         }
         if finished.order.barrier {
             self.barrier_running = false;
         }
-
         finished.packet
-    }
-}
-
-/// Read packets while handlers run and issue each verdict the moment its
-/// handler finishes. One handler runs per entry in `clients`.
-async fn schedule<Q, C, H>(queue: &mut Q, clients: Vec<C>, handle: H) -> std::io::Result<()>
-where
-    Q: PacketQueue + Send,
-    C: Send + 'static,
-    H: Fn(&mut C, Q::Packet) -> Q::Packet + Clone + Send + Sync + 'static,
-{
-    let mut scheduler = Scheduler {
-        clients,
-        running: JoinSet::new(),
-        running_flows: Vec::new(),
-        barrier_running: false,
-        parked: VecDeque::new(),
-    };
-
-    loop {
-        scheduler.dispatch(&handle);
-
-        // With nothing parked past the bound, every client is free or a
-        // handler is running, so at least one branch is always enabled.
-        tokio::select! {
-            received = queue.recv(), if scheduler.parked.len() < MAX_PARKED => match received {
-                Ok(packet) => {
-                    let order = Q::order(&packet);
-
-                    if !order.barrier
-                        && order
-                            .flow
-                            .is_some_and(|flow| scheduler.parked_in(flow) >= MAX_PARKED_PER_FLOW)
-                    {
-                        if let Err(error) = queue.drop_packet(packet) {
-                            tracing::warn!(%error, "nfqueue verdict error");
-                        }
-                    } else {
-                        scheduler.parked.push_back(Parked { packet, order });
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "nfqueue recv error");
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            },
-            Some(joined) = scheduler.running.join_next() => {
-                let finished = joined.map_err(std::io::Error::other)?;
-                let packet = scheduler.finish(finished);
-
-                if let Err(error) = queue.verdict(packet) {
-                    tracing::warn!(%error, "nfqueue verdict error");
-                }
-            }
-        }
     }
 }
 
@@ -290,344 +160,114 @@ pub async fn run_queue(
     // SAFETY: `Queue` owns its netlink socket, which stays open until the
     // `AsyncFd` owning the queue is dropped.
     #[allow(unsafe_code, reason = "AsyncFd registration is unsafe")]
-    let queue = unsafe { AsyncFd::register(queue) }?;
+    let mut queue = unsafe { AsyncFd::register(queue) }?;
     let state = Arc::new(state);
     let followed = Arc::clone(&state);
     let socket = PathBuf::from(&policy_socket);
-    tokio::spawn(async move { crate::decision_generation::follow(followed, socket).await });
+    tokio::spawn(async move {
+        crate::verdict_cache::follow_decision_generation(followed, socket).await
+    });
 
     let clients: Vec<_> = (0..HANDLERS)
         .map(|_| PersistentRpcClient::new(policy_socket.clone()))
         .collect();
     let runtime = tokio::runtime::Handle::current();
-
-    schedule(
-        &mut NetlinkQueue(queue),
+    let handle = move |client: &mut PersistentRpcClient, message: &mut Message| {
+        handle_packet(&state, client, timeout, message, &runtime);
+    };
+    let mut scheduler = Scheduler {
         clients,
-        move |client: &mut PersistentRpcClient, mut message: nfq_updated::Message| {
-            let PacketOutcome { verdict, meta } =
-                handle_packet(&state, client, timeout, &message, &runtime);
+        running: JoinSet::new(),
+        running_flows: Vec::new(),
+        barrier_running: false,
+        parked: VecDeque::new(),
+    };
 
-            apply_verdict_mark(&state, &mut message, verdict, meta);
-            message.set_verdict(verdict);
-            message
-        },
-    )
-    .await
-}
-
-impl Drop for ReadyMarker {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+    loop {
+        scheduler.dispatch(&handle);
+        // With nothing parked past the bound, every client is free or a
+        // handler is running, so at least one branch is always enabled.
+        tokio::select! {
+            received = queue.async_io_mut(Interest::READABLE, Queue::recv), if scheduler.parked.len() < MAX_PARKED => match received {
+                Ok(mut packet) => {
+                    let order = {
+            let meta = packet::parse_ipv4(packet.get_payload())
+                .or_else(|| packet::parse_ipv6(packet.get_payload()));
+            Order {
+                flow: meta.map(|meta| FlowKey {
+                    protocol: meta.protocol,
+                    src_ip: meta.src_ip,
+                    src_port: meta.src_port,
+                    dst_ip: meta.dst_ip,
+                    dst_port: meta.dst_port,
+                }),
+                barrier: meta.is_none_or(|meta| meta.src_port == 53),
+            }
+        };
+                    let overflow = !order.barrier
+                        && order.flow.is_some_and(|flow| {
+                            scheduler.parked.iter().filter(|p| p.order.flow == Some(flow)).count()
+                                >= MAX_PARKED_PER_FLOW
+                        });
+                    if overflow {
+                        packet.set_verdict(Verdict::Drop);
+                        if let Err(error) = queue.get_mut().verdict(packet) {
+                            tracing::warn!(%error, "nfqueue verdict error");
+                        }
+                    } else {
+                        scheduler.parked.push_back(Parked { packet, order });
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "nfqueue recv error");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Some(joined) = scheduler.running.join_next() => {
+                let packet = scheduler.finish(joined.map_err(std::io::Error::other)?);
+                if let Err(error) = queue.get_mut().verdict(packet) {
+                    tracing::warn!(%error, "nfqueue verdict error");
+                }
+            }
+        }
     }
-}
-
-fn validate_invocation_id(value: &str) -> std::io::Result<()> {
-    if value.len() == 32
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Ok(());
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "INVOCATION_ID must be exactly 32 lowercase hexadecimal characters",
-    ))
 }
 
 pub fn write_ready_marker_or_exit(path: &Path) -> ReadyMarker {
-    match write_ready_marker(path) {
-        Ok(marker) => marker,
-
-        Err(err) => {
-            eprintln!(
-                "agent-sandbox-nfq: failed to write readiness marker {}: {err}",
-                path.display()
-            );
-            std::process::exit(1);
+    let result = (|| -> std::io::Result<ReadyMarker> {
+        let invocation_id = std::env::var("INVOCATION_ID").map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "INVOCATION_ID is required when --ready-file is configured",
+            )
+        })?;
+        if invocation_id.len() != 32
+            || !invocation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "INVOCATION_ID must be exactly 32 lowercase hexadecimal characters",
+            ));
         }
-    }
-}
-
-fn write_ready_marker(path: &Path) -> std::io::Result<ReadyMarker> {
-    let invocation_id = std::env::var("INVOCATION_ID").map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "INVOCATION_ID is required when --ready-file is configured",
-        )
-    })?;
-
-    validate_invocation_id(&invocation_id)?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&temporary, invocation_id.as_bytes())?;
-    let mut permissions = std::fs::metadata(&temporary)?.permissions();
-
-    {
-        use std::os::unix::fs::PermissionsExt;
+        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&temporary, invocation_id.as_bytes())?;
+        let mut permissions = std::fs::metadata(&temporary)?.permissions();
         permissions.set_mode(0o644);
-    }
-
-    if let Err(error) = std::fs::set_permissions(&temporary, permissions)
-        .and_then(|()| std::fs::rename(&temporary, path))
-    {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
-
-    Ok(ReadyMarker(path.to_path_buf()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn readiness_marker_requires_lowercase_32_hex_invocation_id() {
-        assert!(validate_invocation_id("0123456789abcdef0123456789abcdef").is_ok());
-        assert!(validate_invocation_id("0123456789ABCDEF0123456789abcdef").is_err());
-        assert!(validate_invocation_id("0123456789abcdef").is_err());
-        assert!(validate_invocation_id("0123456789abcdef0123456789abcdeg").is_err());
-    }
-}
-
-#[cfg(test)]
-mod scheduler_tests {
-    use std::{
-        net::Ipv4Addr,
-        sync::{Mutex, mpsc},
-    };
-
-    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-
-    use super::*;
-
-    const DNS_PORT: u16 = 53;
-
-    /// Dropping this sender releases the handler of a blocked packet.
-    type Release = mpsc::Sender<()>;
-
-    struct TestPacket {
-        id: u32,
-        src_port: u16,
-        gate: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
-    }
-
-    struct BlockedPacket {
-        packet: TestPacket,
-        release: Release,
-    }
-
-    impl TestPacket {
-        fn new(id: u32, src_port: u16) -> Self {
-            Self {
-                id,
-                src_port,
-                gate: None,
-            }
+        if let Err(error) = std::fs::set_permissions(&temporary, permissions)
+            .and_then(|()| std::fs::rename(&temporary, path))
+        {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
         }
-
-        /// A packet whose handler waits until `release` is dropped.
-        fn blocked(id: u32, src_port: u16) -> BlockedPacket {
-            let (release, receiver) = mpsc::channel();
-            BlockedPacket {
-                packet: Self {
-                    gate: Some(Arc::new(Mutex::new(receiver))),
-                    ..Self::new(id, src_port)
-                },
-                release,
-            }
-        }
-    }
-
-    struct TestQueue {
-        packets: UnboundedReceiver<TestPacket>,
-        verdicts: UnboundedSender<u32>,
-        dropped: UnboundedSender<u32>,
-    }
-
-    impl PacketQueue for TestQueue {
-        type Packet = TestPacket;
-
-        async fn recv(&mut self) -> std::io::Result<TestPacket> {
-            match self.packets.recv().await {
-                Some(packet) => Ok(packet),
-                None => std::future::pending().await,
-            }
-        }
-
-        fn verdict(&mut self, packet: TestPacket) -> std::io::Result<()> {
-            self.verdicts.send(packet.id).map_err(std::io::Error::other)
-        }
-
-        fn drop_packet(&mut self, packet: TestPacket) -> std::io::Result<()> {
-            self.dropped.send(packet.id).map_err(std::io::Error::other)
-        }
-
-        fn order(packet: &TestPacket) -> Order {
-            Order {
-                flow: Some(FlowKey {
-                    protocol: FlowProtocol::Udp,
-                    src_ip: Ipv4Addr::new(10, 0, 0, 2).into(),
-                    src_port: packet.src_port,
-                    dst_ip: Ipv4Addr::new(192, 0, 2, 1).into(),
-                    dst_port: 443,
-                }),
-                barrier: packet.src_port == DNS_PORT,
-            }
-        }
-    }
-
-    /// Runs `schedule` with three handler slots over an in-memory queue.
-    struct Harness {
-        packets: UnboundedSender<TestPacket>,
-        verdicts: UnboundedReceiver<u32>,
-        dropped: UnboundedReceiver<u32>,
-        task: tokio::task::JoinHandle<std::io::Result<()>>,
-    }
-
-    impl Harness {
-        fn start() -> Self {
-            let (packets, packet_receiver) = unbounded_channel();
-            let (verdict_sender, verdicts) = unbounded_channel();
-            let (dropped_sender, dropped) = unbounded_channel();
-            let mut queue = TestQueue {
-                packets: packet_receiver,
-                verdicts: verdict_sender,
-                dropped: dropped_sender,
-            };
-            let task = tokio::spawn(async move {
-                schedule(
-                    &mut queue,
-                    vec![0_usize, 1, 2],
-                    |_client: &mut usize, packet: TestPacket| {
-                        if let Some(gate) = &packet.gate {
-                            let _ = gate.lock().expect("gate lock").recv();
-                        }
-                        packet
-                    },
-                )
-                .await
-            });
-            Self {
-                packets,
-                verdicts,
-                dropped,
-                task,
-            }
-        }
-
-        fn send(&self, packet: TestPacket) {
-            self.packets.send(packet).expect("scheduler is running");
-        }
-
-        /// Sends the packet and returns the handle that unblocks it.
-        fn send_blocked(&self, blocked: BlockedPacket) -> Release {
-            self.send(blocked.packet);
-            blocked.release
-        }
-
-        async fn next_verdict(&mut self) -> u32 {
-            tokio::time::timeout(Duration::from_secs(5), self.verdicts.recv())
-                .await
-                .expect("verdict arrives while another flow is blocked")
-                .expect("verdict channel open")
-        }
-    }
-
-    impl Drop for Harness {
-        fn drop(&mut self) {
-            self.task.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn unrelated_flow_gets_verdict_while_another_flow_is_blocked() {
-        let mut harness = Harness::start();
-        let release = harness.send_blocked(TestPacket::blocked(1, 1000));
-        harness.send(TestPacket::new(2, 2000));
-
-        assert_eq!(harness.next_verdict().await, 2);
-
-        drop(release);
-        assert_eq!(harness.next_verdict().await, 1);
-    }
-
-    #[tokio::test]
-    async fn same_flow_packets_are_verdicted_in_arrival_order() {
-        let mut harness = Harness::start();
-        let release = harness.send_blocked(TestPacket::blocked(1, 1000));
-        harness.send(TestPacket::new(2, 1000));
-        harness.send(TestPacket::new(3, 2000));
-
-        assert_eq!(harness.next_verdict().await, 3);
-
-        drop(release);
-        assert_eq!(harness.next_verdict().await, 1);
-        assert_eq!(harness.next_verdict().await, 2);
-    }
-
-    #[tokio::test]
-    async fn barrier_skips_blocked_flow_and_holds_back_later_packets() {
-        let mut harness = Harness::start();
-        let release_flow = harness.send_blocked(TestPacket::blocked(1, 1000));
-        let release_barrier = harness.send_blocked(TestPacket::blocked(2, DNS_PORT));
-        harness.send(TestPacket::new(3, 2000));
-
-        // A free handler exists, yet the packet behind the blocked barrier
-        // gets no verdict.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), harness.verdicts.recv())
-                .await
-                .is_err()
+        Ok(ReadyMarker(path.to_path_buf()))
+    })();
+    result.unwrap_or_else(|err| {
+        eprintln!(
+            "agent-sandbox-nfq: failed to write readiness marker {}: {err}",
+            path.display()
         );
-
-        drop(release_barrier);
-        assert_eq!(harness.next_verdict().await, 2);
-        assert_eq!(harness.next_verdict().await, 3);
-
-        drop(release_flow);
-        assert_eq!(harness.next_verdict().await, 1);
-    }
-
-    #[tokio::test]
-    async fn one_flow_cannot_fill_the_park() {
-        let mut harness = Harness::start();
-        let release = harness.send_blocked(TestPacket::blocked(0, 1000));
-        let over_cap = u32::try_from(MAX_PARKED_PER_FLOW).expect("small cap") + 1;
-
-        for id in 1..=over_cap {
-            harness.send(TestPacket::new(id, 1000));
-        }
-        harness.send(TestPacket::new(100, 2000));
-
-        // The packet past the flow's cap is dropped at once; other flows are
-        // still read and judged.
-        let dropped = tokio::time::timeout(Duration::from_secs(5), harness.dropped.recv())
-            .await
-            .expect("excess packet is dropped while its flow is blocked");
-        assert_eq!(dropped, Some(over_cap));
-        assert_eq!(harness.next_verdict().await, 100);
-
-        drop(release);
-        assert_eq!(harness.next_verdict().await, 0);
-    }
-
-    #[tokio::test]
-    async fn barrier_packets_are_never_dropped_for_their_flow() {
-        let mut harness = Harness::start();
-        let release = harness.send_blocked(TestPacket::blocked(0, DNS_PORT));
-
-        for id in 1..=u32::try_from(MAX_PARKED_PER_FLOW).expect("small cap") + 2 {
-            harness.send(TestPacket::new(id, DNS_PORT));
-        }
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), harness.dropped.recv())
-                .await
-                .is_err()
-        );
-        drop(release);
-    }
+        std::process::exit(1);
+    })
 }

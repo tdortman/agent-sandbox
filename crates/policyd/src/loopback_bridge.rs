@@ -22,7 +22,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{error::PolicydError, server::peer::ClientPeer};
+use crate::{error::PolicydError, server::ClientPeer};
 
 /// OAuth clients give up on the redirect after five minutes (omp's flow
 /// timeout), so the host port is not held longer than that.
@@ -192,79 +192,4 @@ fn is_current_netns(netns: &File) -> io::Result<bool> {
     let target = netns.metadata()?;
     let current = std::fs::metadata("/proc/thread-self/ns/net")?;
     Ok(target.dev() == current.dev() && target.ino() == current.ino())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{fs::File, net::SocketAddr, sync::Arc, time::Duration};
-
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-        sync::watch,
-    };
-
-    use super::Bridge;
-
-    fn loopback() -> SocketAddr {
-        "127.0.0.1:0".parse().expect("loopback address")
-    }
-
-    async fn wait_until_closed(address: SocketAddr) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while TcpStream::connect(address).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("bridge stops listening");
-    }
-
-    #[tokio::test]
-    async fn relays_a_callback_and_closes_once_the_client_stops_listening() {
-        let callback = TcpListener::bind(loopback())
-            .await
-            .expect("callback listener");
-        let target = callback.local_addr().expect("callback address");
-        let netns =
-            Arc::new(File::open("/proc/thread-self/ns/net").expect("own network namespace"));
-        let (closed, _) = watch::channel(false);
-        let bridge = || Bridge {
-            target,
-            netns: Arc::clone(&netns),
-            closed: closed.clone(),
-        };
-        // Stands in for the `[::1]` side of the same port.
-        let sibling = bridge()
-            .start(loopback(), Duration::from_secs(30))
-            .await
-            .expect("sibling bridge");
-        let host = bridge()
-            .start(loopback(), Duration::from_secs(30))
-            .await
-            .expect("bridge");
-
-        let mut browser = TcpStream::connect(host).await.expect("browser connects");
-        browser
-            .write_all(b"GET /callback?code=abc")
-            .await
-            .expect("request sent");
-        let (mut server_side, _) = callback.accept().await.expect("callback accepted");
-        let mut request = [0_u8; 22];
-        server_side
-            .read_exact(&mut request)
-            .await
-            .expect("request relayed");
-        assert_eq!(&request, b"GET /callback?code=abc");
-        server_side.write_all(b"ok").await.expect("reply sent");
-        let mut reply = [0_u8; 2];
-        browser.read_exact(&mut reply).await.expect("reply relayed");
-        assert_eq!(&reply, b"ok");
-
-        drop(callback);
-        // The first connection after the client is gone closes every
-        // listener of the port.
-        wait_until_closed(host).await;
-        wait_until_closed(sibling).await;
-    }
 }

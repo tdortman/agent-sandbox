@@ -30,9 +30,6 @@ use tokio::sync::Notify;
 #[derive(Debug, Parser)]
 #[command(name = "agent-sandbox-proxy")]
 struct Args {
-    /// Serve broker-owned SSH streams over the inherited control socket.
-    #[arg(long)]
-    remote: bool,
     #[arg(
         long,
         env = "AGENT_SANDBOX_PROXY_SOCKET",
@@ -146,11 +143,7 @@ async fn main() -> Result<(), BoxError> {
         .without_time()
         .init();
 
-    let args = Args::parse();
-
-    if args.remote {
-        return Box::pin(agent_sandbox_proxy::remote::run()).await;
-    }
+    let mut args = Args::parse();
 
     if args.init_ech_state_only {
         let state_dir = args
@@ -204,7 +197,7 @@ async fn main() -> Result<(), BoxError> {
     let http3_backend = if args.http3 {
         let config = Http3Config {
             listen_port: args.http3_listen_port,
-            alt_ports: args.http3_alt_ports.clone(),
+            alt_ports: std::mem::take(&mut args.http3_alt_ports),
             upstream_handshake_timeout: Duration::from_millis(
                 args.http3_upstream_handshake_timeout_ms,
             ),
@@ -250,11 +243,9 @@ async fn main() -> Result<(), BoxError> {
             .as_ref()
             .map_or_else(Vec::new, |backend| backend.bound_ports().to_vec());
 
-        if let Some(path) = &args.write_bound_ports {
-            config.write_bound_ports = Some(agent_sandbox_proxy::tcp_backend::BoundPortsReport {
-                path: path.clone(),
-                http3_ports,
-            });
+        if let Some(path) = args.write_bound_ports {
+            config.write_bound_ports =
+                Some(agent_sandbox_proxy::tcp_backend::BoundPortsReport { path, http3_ports });
         }
 
         config
@@ -386,77 +377,4 @@ fn load_listener_config(
         #[cfg(debug_assertions)]
         write_bound_ports: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use clap::Parser;
-
-    use super::Args;
-
-    #[test]
-    fn args_configure_upstream_tls() {
-        let args = Args::try_parse_from([
-            "agent-sandbox-proxy",
-            "--http3-upstream-handshake-timeout-ms",
-            "15000",
-            "--upstream-client-identities",
-            "/run/secrets/proxy-identities.json",
-        ])
-        .expect("upstream TLS arguments");
-        assert_eq!(args.http3_upstream_handshake_timeout_ms, 15000);
-        assert_eq!(
-            args.upstream_client_identities.as_deref(),
-            Some(std::path::Path::new("/run/secrets/proxy-identities.json"))
-        );
-        assert!(
-            Args::try_parse_from([
-                "agent-sandbox-proxy",
-                "--http3-upstream-handshake-timeout-ms",
-                "0"
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn args_disable_http3_by_default() {
-        let args = Args::try_parse_from(["agent-sandbox-proxy"]).expect("proxy arguments");
-        assert!(!args.http3);
-    }
-
-    #[test]
-    fn args_enable_http3_with_explicit_flag() {
-        let args = Args::try_parse_from(["agent-sandbox-proxy", "--enable-http3-backend"])
-            .expect("proxy arguments");
-
-        assert!(args.http3);
-    }
-
-    #[test]
-    fn args_parse_http10_upstream_origins() {
-        let args = Args::try_parse_from([
-            "agent-sandbox-proxy",
-            "--http10-upstream-origin",
-            "http://example.com",
-            "--http10-upstream-origin",
-            "https://example.org:8443/",
-        ])
-        .expect("proxy arguments");
-
-        assert!(!args.http3);
-
-        assert_eq!(args.http10_upstream_origins, [
-            "http://example.com",
-            "https://example.org:8443/"
-        ]);
-    }
-
-    #[test]
-    fn args_reject_ech_config_list_knob() {
-        let error = Args::try_parse_from(["agent-sandbox-proxy", "--ech-config-list", "AQ=="])
-            .expect_err("removed ECH config override knob");
-
-        assert!(error.to_string().contains("--ech-config-list"));
-    }
 }

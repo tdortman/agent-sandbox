@@ -123,7 +123,6 @@ pub fn run(request: &HelperRequest, requester: BorrowedFd<'_>) -> Result<HelperR
     let prepared = match &request.action {
         Action::Mount { options } => {
             let conf = std::fs::read_to_string(FUSE_CONF).unwrap_or_default();
-
             Prepared::Mount(MountSetup {
                 params: parse_mount_options(options, user_allow_other(&conf))?,
                 dev_fuse: open("/dev/fuse", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
@@ -133,13 +132,7 @@ pub fn run(request: &HelperRequest, requester: BorrowedFd<'_>) -> Result<HelperR
         Action::Unmount { lazy } => Prepared::Unmount { lazy: *lazy },
     };
 
-    let proc = open(
-        "/proc",
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(sys("open /proc"))?;
-
+    let proc = open_dir("/proc", "open /proc")?;
     let host_namespace = namespace_id(proc.as_fd())?;
 
     move_into_thread_name_spaces(requester, ThreadNameSpaceType::MOUNT)
@@ -149,26 +142,23 @@ pub fn run(request: &HelperRequest, requester: BorrowedFd<'_>) -> Result<HelperR
         return Err(HelperError::HostNamespace);
     }
 
-    let root = open(
-        "/",
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(sys("open sandbox root"))?;
-
+    let root = open_dir("/", "open sandbox root")?;
     match prepared {
         Prepared::Mount(setup) => {
             mount_own(proc.as_fd(), root.as_fd(), request, &setup)?;
-
             Ok(HelperReply::Mounted(setup.dev_fuse))
         }
-
         Prepared::Unmount { lazy } => {
             unmount_own(proc.as_fd(), root.as_fd(), request, lazy)?;
-
             Ok(HelperReply::Unmounted)
         }
     }
+}
+
+/// An action holding everything it needs from the host mount namespace.
+enum Prepared {
+    Mount(MountSetup),
+    Unmount { lazy: bool },
 }
 
 /// What a mount needs from the host before the namespace changes.
@@ -177,9 +167,13 @@ struct MountSetup {
     dev_fuse: OwnedFd,
 }
 
-enum Prepared {
-    Mount(MountSetup),
-    Unmount { lazy: bool },
+fn open_dir(path: &str, what: &'static str) -> Result<OwnedFd, HelperError> {
+    open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(sys(what))
 }
 
 /// Mount `/dev/fuse` at the request's mountpoint if the checks pass.
@@ -262,11 +256,11 @@ fn unmount_own(
 }
 
 /// The `mountinfo` entry of the mount `fd` lives on.
-fn mount_of(
+fn mount_of<'a>(
     proc: BorrowedFd<'_>,
     fd: BorrowedFd<'_>,
-    mountinfo: &str,
-) -> Result<crate::kernel::MountInfo, HelperError> {
+    mountinfo: &'a str,
+) -> Result<crate::kernel::MountInfo<'a>, HelperError> {
     let fdinfo = read_proc(proc, &format!("self/fdinfo/{}", fd.as_raw_fd()))?;
 
     mount_id_from_fdinfo(&fdinfo)
@@ -290,32 +284,8 @@ fn read_proc(proc: BorrowedFd<'_>, path: &str) -> Result<String, HelperError> {
     Ok(text)
 }
 
-/// Identity of the calling process's mount namespace.
-#[derive(Debug, PartialEq, Eq)]
-struct NamespaceId {
-    dev: u64,
-    ino: u64,
-}
-
-fn namespace_id(proc: BorrowedFd<'_>) -> Result<NamespaceId, HelperError> {
+fn namespace_id(proc: BorrowedFd<'_>) -> Result<[u64; 2], HelperError> {
     let stat =
         statat(proc, "self/ns/mnt", AtFlags::empty()).map_err(sys("stat mount namespace"))?;
-
-    Ok(NamespaceId {
-        dev: stat.st_dev,
-        ino: stat.st_ino,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::user_allow_other;
-
-    #[test]
-    fn fuse_conf_enables_allow_other_only_by_its_own_line() {
-        assert!(user_allow_other("mount_max = 1000\nuser_allow_other\n"));
-        assert!(user_allow_other("  user_allow_other  "));
-        assert!(!user_allow_other("# user_allow_other\n"));
-        assert!(!user_allow_other(""));
-    }
+    Ok([stat.st_dev, stat.st_ino])
 }

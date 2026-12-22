@@ -8,9 +8,9 @@ Run untrusted programs inside a bubblewrap jail on NixOS. Unknown operations blo
 | --- | --- |
 | Network | Gives each sandbox its own network namespace and checks outbound TCP and UDP traffic. |
 | HTTP proxy | Inspects HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3 traffic through a transparent proxy, including WebSocket upgrade relays and WebTransport. |
-| Filesystem | Uses static bubblewrap mount isolation by default. Enabling `gates.filesystem.enable` switches to dynamic fanotify approval for file opens, and `gates.filesystem.ignoreStaticAllows` skips the monitor for statically allowed files that nothing can write. |
+| Filesystem | Asks before a program opens a file no rule allows, using fanotify. `gates.filesystem.ignoreStaticAllows` skips the monitor for statically allowed files that nothing can write. |
 | Resources | Gates Unix-socket operations and device access under `/dev`. `connect` and `send` are separate permissions. |
-| Sudo | Prompts before a command runs as root on the host. A rule such as `["bash"]` grants unrestricted root execution. |
+| Sudo | Prompts before a command runs as root on the host. A rule such as `["bash", "**"]` grants unrestricted root execution. |
 | D-Bus | Filters session and system bus calls through a per-sandbox relay. |
 | Remote hosts | Applies the file, device, and network gates to commands that a sandbox runs on other machines over SSH. |
 
@@ -41,9 +41,7 @@ A pre-push hook checks, builds, and publishes the package to Cachix on pushes to
     enable = true;
     network.enable = true;
     network.httpProxy.enable = true;
-    gates.filesystem.enable = true;
     gates.resources.enable = true;
-    gates.syscalls.enable = true;
 
     packages = [{
       package = inputs.llm-agents.packages.${system}.omp;
@@ -230,11 +228,19 @@ Policy layers load in this order, and denies take precedence across all layers:
 
 Package layers apply only to sandbox instances attributed to that package. Runtime decisions apply after the file layers. The `global`, `global package`, `project`, and `project package` scopes write their rule back to a policy file. The `once` and `session` scopes keep their decision in memory for the current request or session.
 
+A project file's `allow` rules do nothing until you have allowed the file once. The first request that needs them shows the file and what it allows, and after that your edits, or an identical copy in another checkout, apply without asking; `deny` rules apply at once. `sudo.allow` is stricter: allowing a file confirms only the sudo rules it holds then, at that project root, and any other goes to the normal sudo prompt until you approve it with the `project` or `project package` scope.
+
 Before the program starts, the launcher registers the sandbox instance with `policyd` and fixes its package and project root. If registration fails, the sandbox does not start. `policyd` keeps registrations across its own restarts and verifies each one against the launcher process before reusing it. Nothing inside the sandbox can change its package or project root. `policyd` ignores environment variables from inside the sandbox, and naming another sandbox's session ID grants none of that sandbox's state.
 
 `once` and `session` runtime decisions belong only to the sandbox instance that triggered them. The short-lived verdicts `policyd` caches for a second or two follow the same rule. An approval in one sandbox never answers the same request from another, and two sandboxes asking for the same operation get separate prompts. A request from outside any sandbox instance never inherits approvals given inside one.
 
-Filesystem paths, network hosts, HTTP URLs, and D-Bus target string fields accept [globset syntax](https://docs.rs/globset/0.4.19/globset/#syntax) in `literal_separator` mode. In `literal_separator` mode, `*` and `?` do not match `/`, so use `**` for recursive path matching. The sandbox blocks reads and writes to policy files, including access through hardlinks.
+Filesystem paths, network hosts, HTTP URLs, and D-Bus target string fields accept [globset syntax](https://docs.rs/globset/0.4.19/globset/#syntax) in `literal_separator` mode. In `literal_separator` mode, `*` and `?` do not match `/`, so use `**` for recursive path matching.
+
+Each element of a sudo rule's `argv` matches one argument with the same syntax. An `allow` rule covers only the arguments it names: `["systemctl", "restart", "nginx"]` does not allow `systemctl restart nginx sshd`. End it with `"**"` to accept any number of further arguments. A `deny` rule always covers further arguments, so `["rm"]` also blocks `rm -rf build`.
+
+The sandbox blocks reads and writes to the policy files that apply to it, including access through hardlinks.
+
+No allow rule or approval lets a sandbox give a later one a policy. A sandbox cannot create, change, rename, link or remove anything named `.agent-sandbox`, in any directory, so `git checkout` inside a sandbox cannot write a committed `.agent-sandbox` directory. It also cannot write `~/.config/agent-sandbox`, or rename, replace or remove a directory or symlink on the way to a policy file that applies to it. Other files in those directories stay writable. The launcher creates `~/.config/agent-sandbox` if it is missing. These checks on renames and removals need the syscall gate.
 
 ```json
 {
@@ -302,7 +308,6 @@ A sandboxed program can also run commands on other machines over SSH. Enable the
 ```nix
 agent-sandbox = {
   enable = true;
-  gates.filesystem.enable = true;
   gates.resources.enable = true;
   network.enable = true;
   remoteHosts.enable = true;
@@ -320,7 +325,7 @@ agent-sandbox = {
 
 Run `ssh worker 'cat /data/input/report'` inside a wrapped package. When the remote command needs access that no rule covers, it and its children stop until you decide in the local approval UI. HTTP and HTTPS requests from the remote machine pass through the same proxy as local ones.
 
-In the host's `~/.ssh/config`, give `worker` and each jump host an explicit `IdentityFile` and `IdentitiesOnly yes`, and verify their host keys outside the sandbox first. The remote account needs a writable home that permits execution, `/bin/sh`, GNU coreutils, and a kernel with Landlock ABI 6 or later and seccomp user notification. The broker uploads its helper over SSH, so you install nothing on the remote machine.
+In the host's `~/.ssh/config`, give `worker` and each jump host an explicit `IdentityFile` and `IdentitiesOnly yes`, and verify their host keys outside the sandbox first. The remote account needs a writable home that permits execution, `/bin/sh`, GNU coreutils, and Linux 5.19 or later with Landlock and seccomp user notification. Landlock ABI 1 is the minimum, and newer kernels add restrictions up to ABI 6. The broker uploads a static Rust supervisor over SSH, so you install nothing on the remote machine.
 
 Rules can also go under `remote_hosts` in any of the [policy layers](#policy). They use the same glob syntax as local rules, and a path may start with `~/` for the SSH login user's home directory.
 
@@ -343,11 +348,15 @@ Use the remote directory's real path, not a symlink. Changing directories does n
 
 The proxy checks the first bytes of TCP streams on any port, except DNS to a configured resolver. It checks HTTP requests by method and URL. For other TCP streams, it checks the destination before it connects upstream. Ports 80, 443 and ports named by HTTP rules refuse raw TCP. In the prompt, **Host rule** selects the outbound destination. **Save rule for** selects the SSH machines the rule applies to.
 
-Remote builds can create symlinks to approved targets, update timestamps, truncate regular files, set execute bits and remove permissions. They cannot add read or write permissions or move whole directories.
+Remote builds can create symlinks to approved targets, update timestamps, truncate regular files, add execute bits, and remove permissions. They cannot add read or write bits, set setuid, setgid, or sticky bits, move whole directories, or open named pipes. Renaming a file needs both read and write access to it.
+
+Some paths under the remote home are off limits whatever your rules say. Commands cannot read or change credential stores such as `~/.ssh`, `~/.gnupg`, and `~/.aws`, shell startup files, or `~/.local/bin`. They can read and run `~/.gitconfig`, `~/bin`, and `~/.cargo/bin` if a rule allows it, but cannot change them.
 
 Remote clock pausing is off by default, even when local clock pausing is on. Set `agent-sandbox.remoteHosts.pauseClockWhileFrozen = true` to exclude approval waits from remote commands' monotonic and boot-time clock reads and absolute sleeps on those clocks. Each clock read adds a supervisor round trip, so leave it off for timing-sensitive benchmarks. It does not pause wall time, kernel socket timeouts, or SFTP clocks.
 
 Interactive logins, forwarding, and arbitrary SSH options are refused. The gates cover processes started through the broker, not other sessions on the remote machine.
+
+`ssh` to a host that is not listed runs inside the sandbox. There `~/.ssh` is read-only and connections are not shared, whatever `ControlPath` your configuration sets.
 
 ## D-Bus
 
@@ -367,17 +376,21 @@ In Home Manager, import `inputs.agent-sandbox.homeModules.agent-sandbox` and set
 
 Sandboxed programs can mount FUSE filesystems such as `ovnfs`, `gocryptfs`, `bindfs` and `sshfs`. The sandbox cannot run the setuid `fusermount3`, so each sandbox gets a `fusermount3` and `fusermount` replacement on `PATH` and at `/run/wrappers/bin`. The replacement asks `policyd` to mount. A root helper joins the sandbox's mount namespace and mounts there, so the mount exists only inside that sandbox. The host and other sandboxes never see it.
 
-The mountpoint must be a directory the sandbox user owns, reached without symlinks. Every mount gets `nosuid` and `nodev`, and only the mounting user can use it. `allow_other` works only when the host's `/etc/fuse.conf` sets `user_allow_other`. The helper refuses mountpoints in `/proc`, `/sys`, `/dev`, `/nix/store`, `/run/wrappers` and the shared policy directory. With the filesystem gate on, the mountpoint also needs write access under filesystem policy. `fusermount3 -u` and `-u -z` unmount only the user's own FUSE mounts, dead ones included. Set `agent-sandbox.policy.fuse.enable = false` to turn this off.
+The mountpoint must be a directory the sandbox user owns, reached without symlinks. Every mount gets `nosuid` and `nodev`, and only the mounting user can use it. `allow_other` works only when the host's `/etc/fuse.conf` sets `user_allow_other`. The helper refuses mountpoints in `/proc`, `/sys`, `/dev`, `/nix/store`, `/run/wrappers` and the shared policy directory. The mountpoint also needs write access under filesystem policy. `fusermount3 -u` and `-u -z` unmount only the user's own FUSE mounts, dead ones included. Set `agent-sandbox.policy.fuse.enable = false` to turn this off.
 
 ## Approval UI and sandbox lifecycle
 
-`agent-sandbox-ui` shows the packaged Qt dialog and falls back to `zenity`. Dialogs open one at a time in the order requests arrived. On systems without a graphical UI, use `agent-sandbox-approve`.
+`agent-sandbox-ui` shows the packaged Qt dialog. Dialogs open one at a time in the order requests arrived. On systems without a graphical UI, use `agent-sandbox-approve`.
 
 While a filesystem, resource, network, HTTP, D-Bus, or sudo prompt is open, `policyd` freezes the requesting sandbox's systemd scope so the program stays paused until you decide. An approved sudo command runs after the sandbox thaws. If `policyd` cannot freeze the sandbox, it blocks the request instead of prompting.
+
+An approved or allowed sudo command runs in the directory the caller is in, and the prompt shows it. sudo refuses, without prompting, a directory that was deleted or exists only inside the sandbox, such as its private `/tmp`.
 
 A frozen sandbox stops running, but its `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` clocks keep ticking. Without clock pausing, a QUIC idle timer or a DevTools wait can expire the moment you answer. Set `agent-sandbox.policy.pauseClockWhileFrozen = true` to give every sandbox its own time namespace. Just before thawing the scope, `policyd` rewinds that namespace by the time spent frozen. `policyd` counts from the moment the kernel reports the scope frozen, or from one second after the freeze request if the kernel never reports it. Enabling `pauseClockWhileFrozen` loads the out-of-tree `agent_sandbox_timens` kernel module, built for `boot.kernelPackages`, and requires Linux 6.18 or newer with `CONFIG_TIME_NS` and `network.enable`. NixOS loads kernel modules from the booted system, so after you enable the option on a running system the module first loads at the next boot. Until then `policyd` logs an error and sandboxes see the frozen time. If the switch kept the running kernel, `modprobe -d /run/current-system/kernel-modules agent_sandbox_timens` run as root loads it right away. The kernel module and `policyd` must come from the same revision. Wall-clock time still advances. A sleep or timer armed before the freeze keeps its original deadline, so it can fire early by up to the frozen duration.
 
 When a systemd user manager is reachable, each sandbox instance runs in its own systemd scope. When the launcher exits, `policyd` kills every process left in that scope, including daemons that the program detached. A sandbox started without a user manager runs unscoped, and `policyd` logs that it cannot clean up leftover processes.
+
+Each sandbox starts its process ids at a random number, so a pid file left in a shared directory rarely names a live process in another sandbox. A lock held by a program in another sandbox still looks stale, because no sandbox can see another's processes.
 
 ## Architecture
 

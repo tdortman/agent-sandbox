@@ -9,5 +9,4 @@ let
 in
 {
   package = name: selfFlake.packages.${system}.${name};
-  jail-nix = inputs.jail-nix or selfFlake.inputs.jail-nix;
 }

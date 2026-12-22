@@ -87,19 +87,14 @@ impl ObservedNetworkSources {
             {
                 return Err(io::Error::other("invalid epoch syscall program"));
             }
-            for id in info
-                .map_ids()
-                .map_err(io::Error::other)?
-                .unwrap_or_default()
-            {
-                let data = MapData::from_id(id).map_err(io::Error::other)?;
-                let info = data.info().map_err(io::Error::other)?;
-                let name = info.name().to_vec();
+            crate::internal::for_each_program_map(&info, |id, _, map_name| {
+                let name = map_name.to_vec();
                 if maps.get(&name).is_some_and(|previous| *previous != id) {
                     return Err(io::Error::other("epoch programs do not share maps"));
                 }
                 maps.insert(name, id);
-            }
+                Ok(())
+            })?;
             programs.insert(name, info.fd().map_err(io::Error::other)?);
         }
         let identities = array(&maps, b"identities")?;
@@ -369,13 +364,13 @@ where
         .get(name)
         .ok_or_else(|| io::Error::other("missing epoch map"))?;
     let data = MapData::from_id(*id).map_err(io::Error::other)?;
-    let info = data.info().map_err(io::Error::other)?;
-    if info.map_type().map_err(io::Error::other)? != MapType::Array
-        || info.key_size() != 4
-        || usize::try_from(info.value_size()).map_err(io::Error::other)? != N
-        || info.max_entries() != 1
-    {
-        return Err(io::Error::other("invalid epoch map layout"));
-    }
+    crate::internal::check_map_layout(
+        &data,
+        MapType::Array,
+        4,
+        u32::try_from(N).map_err(io::Error::other)?,
+        Some(1),
+        "invalid epoch map layout",
+    )?;
     Array::try_from(Map::Array(data)).map_err(io::Error::other)
 }

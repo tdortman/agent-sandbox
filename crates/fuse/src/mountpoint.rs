@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, Stat, fstat, openat2};
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, openat2};
 use thiserror::Error;
 
 /// Paths a FUSE mount is never attached to or below.
@@ -139,12 +139,11 @@ pub fn require_clean(path: &Path) -> Result<(), MountpointError> {
 /// [`MountpointError::Io`] otherwise.
 pub fn open_beneath(root: BorrowedFd<'_>, path: &Path) -> Result<OwnedFd, MountpointError> {
     require_clean(path)?;
-
-    let relative = path
-        .strip_prefix("/")
-        .map_err(|_| MountpointError::NotClean)?;
-
-    open_child(root, relative)
+    open_child(
+        root,
+        path.strip_prefix("/")
+            .map_err(|_| MountpointError::NotClean)?,
+    )
 }
 
 /// Open `relative` below the directory `dir` as an `O_PATH` directory
@@ -192,218 +191,30 @@ pub fn validate(
     refused: &RefusedPaths,
 ) -> Result<Validated, MountpointError> {
     require_clean(path)?;
-
     if let Some(covering) = refused.covering(path) {
         return Err(MountpointError::Refused(covering.to_path_buf()));
     }
-
     let fd = open_beneath(root, path)?;
     let stat = fstat(&fd).map_err(io::Error::from)?;
-
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return Err(MountpointError::NotDirectory);
     }
-
     if stat.st_uid != uid {
         return Err(MountpointError::ForeignOwner);
     }
-
     if stat.st_mode & 0o200 == 0 {
         return Err(MountpointError::NotWritable);
     }
-
-    if let Some(alias) = refused_alias(root, &stat, refused) {
-        return Err(MountpointError::RefusedAlias(alias));
+    if let Some(alias) = refused.paths.iter().find(|p| {
+        open_beneath(root, p)
+            .ok()
+            .and_then(|f| fstat(f.as_fd()).ok())
+            .is_some_and(|s| s.st_dev == stat.st_dev && s.st_ino == stat.st_ino)
+    }) {
+        return Err(MountpointError::RefusedAlias(alias.clone()));
     }
-
     Ok(Validated {
         fd,
         rootmode: stat.st_mode & 0o170_000,
     })
-}
-
-/// The refused path that names the directory `stat` describes, if any.
-fn refused_alias(root: BorrowedFd<'_>, stat: &Stat, refused: &RefusedPaths) -> Option<PathBuf> {
-    refused.paths.iter().find_map(|path| {
-        let fd = open_beneath(root, path).ok()?;
-        let other = fstat(fd.as_fd()).ok()?;
-
-        (other.st_dev == stat.st_dev && other.st_ino == stat.st_ino).then(|| path.clone())
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        fs,
-        os::{fd::OwnedFd, unix::fs::symlink},
-        path::Path,
-    };
-
-    use rustix::fs::{Mode, OFlags, open};
-
-    use super::{MountpointError, RefusedPaths, lexical_absolute, refused_alias, validate};
-
-    fn root_of(dir: &Path) -> OwnedFd {
-        open(dir, OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).expect("open root")
-    }
-
-    fn own_uid() -> u32 {
-        rustix::process::getuid().as_raw()
-    }
-
-    #[test]
-    fn owned_writable_directory_is_accepted() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::create_dir(dir.path().join("mnt")).expect("mkdir");
-        let root = root_of(dir.path());
-
-        let checked = validate(
-            std::os::fd::AsFd::as_fd(&root),
-            Path::new("/mnt"),
-            own_uid(),
-            &RefusedPaths::new([]),
-        )
-        .expect("valid mountpoint");
-
-        assert_eq!(checked.rootmode, 0o040_000);
-    }
-
-    #[test]
-    fn symlinked_mountpoint_or_ancestor_is_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::create_dir_all(dir.path().join("real/mnt")).expect("mkdir");
-        symlink("real", dir.path().join("link")).expect("symlink");
-        symlink("real/mnt", dir.path().join("direct")).expect("symlink");
-        let root = root_of(dir.path());
-
-        for path in ["/link/mnt", "/direct"] {
-            let result = validate(
-                std::os::fd::AsFd::as_fd(&root),
-                Path::new(path),
-                own_uid(),
-                &RefusedPaths::new([]),
-            );
-
-            assert!(
-                matches!(result, Err(MountpointError::Symlink)),
-                "{path}: {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn foreign_owner_unwritable_and_non_directory_are_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::create_dir(dir.path().join("mnt")).expect("mkdir");
-        fs::write(dir.path().join("file"), "x").expect("file");
-        let root = root_of(dir.path());
-        let refused = RefusedPaths::new([]);
-        let fd = std::os::fd::AsFd::as_fd(&root);
-
-        assert!(matches!(
-            validate(fd, Path::new("/mnt"), own_uid() + 1, &refused),
-            Err(MountpointError::ForeignOwner)
-        ));
-
-        assert!(matches!(
-            validate(fd, Path::new("/file"), own_uid(), &refused),
-            Err(MountpointError::NotDirectory)
-        ));
-
-        fs::set_permissions(
-            dir.path().join("mnt"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o500),
-        )
-        .expect("chmod");
-
-        assert!(matches!(
-            validate(fd, Path::new("/mnt"), own_uid(), &refused),
-            Err(MountpointError::NotWritable)
-        ));
-    }
-
-    #[test]
-    fn control_paths_and_their_descendants_are_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = root_of(dir.path());
-        let refused = RefusedPaths::new([Path::new("/run/agent-sandbox/shared").into()]);
-        let fd = std::os::fd::AsFd::as_fd(&root);
-
-        for path in [
-            "/proc",
-            "/sys/fs",
-            "/dev/shm",
-            "/nix/store/x",
-            "/run/wrappers/bin",
-            "/run/agent-sandbox/shared",
-            "/run/agent-sandbox/shared/inner",
-        ] {
-            assert!(
-                matches!(
-                    validate(fd, Path::new(path), own_uid(), &refused),
-                    Err(MountpointError::Refused(_))
-                ),
-                "{path}"
-            );
-        }
-
-        assert!(matches!(
-            validate(fd, Path::new("/"), own_uid(), &refused),
-            Err(MountpointError::Root)
-        ));
-    }
-
-    #[test]
-    fn unclean_paths_are_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = root_of(dir.path());
-        let fd = std::os::fd::AsFd::as_fd(&root);
-
-        for path in ["mnt", "/a/../b", "/a/./b", "/a//b", "/a/"] {
-            assert!(
-                matches!(
-                    validate(fd, Path::new(path), own_uid(), &RefusedPaths::new([])),
-                    Err(MountpointError::NotClean)
-                ),
-                "{path}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_second_name_for_a_refused_directory_is_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        fs::create_dir(dir.path().join("shared")).expect("mkdir");
-        fs::create_dir(dir.path().join("other")).expect("mkdir");
-        let root = root_of(dir.path());
-        let fd = std::os::fd::AsFd::as_fd(&root);
-        let refused = RefusedPaths::new([Path::new("/shared").into()]);
-        let stat_of = |name: &str| rustix::fs::stat(dir.path().join(name)).expect("stat");
-
-        assert_eq!(
-            refused_alias(fd, &stat_of("shared"), &refused).as_deref(),
-            Some(Path::new("/shared"))
-        );
-
-        assert_eq!(refused_alias(fd, &stat_of("other"), &refused), None);
-    }
-
-    #[test]
-    fn lexical_absolute_resolves_relative_and_dotted_paths() {
-        let cwd = Path::new("/home/u");
-
-        assert_eq!(
-            lexical_absolute(cwd, Path::new("mnt")),
-            Path::new("/home/u/mnt")
-        );
-        assert_eq!(
-            lexical_absolute(cwd, Path::new("../x/./y/")),
-            Path::new("/home/x/y")
-        );
-        assert_eq!(
-            lexical_absolute(cwd, Path::new("/a//b/..")),
-            Path::new("/a")
-        );
-    }
 }

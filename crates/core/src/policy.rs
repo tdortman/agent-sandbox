@@ -5,7 +5,8 @@
 //! (`./foo`). Paths containing glob syntax are compiled with [`globset`].
 
 use std::{
-    cell::RefCell,
+    borrow::Cow,
+    cell::{LazyCell, RefCell},
     collections::HashMap,
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
@@ -56,6 +57,8 @@ pub enum FileAccess {
     All,
 }
 
+impl_as_str_display!(FileAccess, ResourceKind, ResourceAccess);
+
 impl FileAccess {
     /// Return the stable wire / policy-file name of this access level.
     #[must_use]
@@ -86,16 +89,15 @@ impl FileAccess {
     /// rule. `Write` does NOT supersede `ReadWrite` because `ReadWrite`
     /// covers `Read` while `Write` does not.
     #[must_use]
-    pub fn access_superset(self, other: Self) -> bool {
-        [
-            Self::Read,
-            Self::Write,
-            Self::ReadWrite,
-            Self::Execute,
-            Self::All,
-        ]
-        .iter()
-        .all(|&v| !other.covers(v) || self.covers(v))
+    pub const fn access_superset(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::All, _)
+                | (Self::ReadWrite, Self::Read | Self::Write | Self::ReadWrite)
+                | (Self::Read, Self::Read)
+                | (Self::Write, Self::Write)
+                | (Self::Execute, Self::Execute)
+        )
     }
 
     /// Smallest access that conservatively represents both observations.
@@ -105,25 +107,14 @@ impl FileAccess {
     /// `write` through policy coverage semantics.
     #[must_use]
     pub fn combine_observed(self, other: Self) -> Self {
-        if self == other {
-            return self;
-        }
-
-        if self == Self::All || other == Self::All {
-            return Self::All;
-        }
-
-        if self == Self::ReadWrite || other == Self::ReadWrite {
-            return Self::ReadWrite;
-        }
-
-        if matches!(
-            (self, other),
-            (Self::Read, Self::Write) | (Self::Write, Self::Read)
-        ) {
-            Self::ReadWrite
-        } else {
-            Self::All
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::ReadWrite, _)
+            | (_, Self::ReadWrite)
+            | (Self::Read, Self::Write)
+            | (Self::Write, Self::Read) => Self::ReadWrite,
+            _ => Self::All,
         }
     }
 
@@ -142,12 +133,6 @@ impl FileAccess {
         } else {
             Self::All
         }
-    }
-}
-
-impl std::fmt::Display for FileAccess {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -216,6 +201,15 @@ impl FilesystemRuleKey {
             rule.access,
         )
     }
+
+    /// Whether a rule with this path and access matches the given path and
+    /// access request, as [`FilesystemRule::matches`] does, without building
+    /// a rule.
+    #[must_use]
+    pub fn matches(&self, path: &Path, access: FileAccess, project_root: Option<&Path>) -> bool {
+        self.access.covers(access)
+            && rule_path_matches(&self.path, path, project_root, RequestAlias::Entry)
+    }
 }
 
 /// Compiled path matching strategy: literal prefix or glob pattern.
@@ -224,18 +218,21 @@ enum CompiledPath {
     Prefix(PathBuf),
 
     /// Compiled glob matcher.
-    Glob(GlobMatcher),
+    Glob(Arc<GlobMatcher>),
 }
 
-fn expand_match_path(path: &Path, project_root: Option<&Path>, canonicalize: bool) -> PathBuf {
+fn expand_match_path<'a>(
+    path: &'a Path,
+    project_root: Option<&Path>,
+    canonicalize: bool,
+) -> Cow<'a, Path> {
     if canonicalize {
-        return expand_policy_path(path, None, project_root);
+        return expanded_policy_path(path, None, project_root);
     }
 
-    project_root.map_or_else(
-        || expand_home_path(path, None),
-        |root| expand_project_relative(&expand_home_path(path, None), root),
-    )
+    project_root
+        .and_then(|root| project_expansion(path, root))
+        .map_or(Cow::Borrowed(path), Cow::Owned)
 }
 
 impl CompiledPath {
@@ -263,7 +260,7 @@ impl CompiledPath {
             let glob = compile_glob(&expanded_str)?;
             Ok(Self::Glob(glob))
         } else {
-            Ok(Self::Prefix(normalize_rule_path(&expanded)))
+            Ok(Self::Prefix(normalize_rule_path(&expanded).into_owned()))
         }
     }
 }
@@ -311,20 +308,18 @@ const RULE_PATH_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Distinct rule paths cached before the cache is cleared.
 const RULE_PATH_CACHE_CAP: usize = 16_384;
 
-#[derive(PartialEq, Eq, Hash)]
-struct RulePathKey {
-    rule_path: PathBuf,
-    project_root: Option<PathBuf>,
-}
-
-/// A rule path compiled as written and through its symlink aliases.
+/// A rule path compiled as written and through its symlink aliases, for one
+/// project root.
 struct CompiledRulePath {
+    project_root: Option<PathBuf>,
     compiled: Instant,
     raw: Option<CompiledPath>,
     alias: Option<CompiledPath>,
 }
 
-static RULE_PATH_CACHE: LazyLock<Mutex<HashMap<RulePathKey, Arc<CompiledRulePath>>>> =
+/// Compilations per rule path, one for each project root the path was
+/// compiled against. Keyed by the rule path alone so a lookup borrows it.
+static RULE_PATH_CACHE: LazyLock<Mutex<HashMap<PathBuf, Vec<Arc<CompiledRulePath>>>>> =
     LazyLock::new(Mutex::default);
 
 /// Compile `rule_path` both ways, reusing a compilation younger than
@@ -332,19 +327,19 @@ static RULE_PATH_CACHE: LazyLock<Mutex<HashMap<RulePathKey, Arc<CompiledRulePath
 /// dominated policy evaluation; a stale alias keeps the target the rule had
 /// when it was resolved.
 fn compiled_rule_path(rule_path: &Path, project_root: Option<&Path>) -> Arc<CompiledRulePath> {
-    let key = RulePathKey {
-        rule_path: rule_path.to_path_buf(),
-        project_root: project_root.map(Path::to_path_buf),
-    };
-
     if let Ok(cache) = RULE_PATH_CACHE.lock()
-        && let Some(cached) = cache.get(&key)
-        && cached.compiled.elapsed() < RULE_PATH_CACHE_TTL
+        && let Some(cached) = cache.get(rule_path).and_then(|forms| {
+            forms.iter().find(|form| {
+                form.project_root.as_deref() == project_root
+                    && form.compiled.elapsed() < RULE_PATH_CACHE_TTL
+            })
+        })
     {
         return Arc::clone(cached);
     }
 
     let compiled = Arc::new(CompiledRulePath {
+        project_root: project_root.map(Path::to_path_buf),
         compiled: Instant::now(),
         raw: CompiledPath::compile_raw(rule_path, project_root).ok(),
         alias: CompiledPath::compile(rule_path, project_root).ok(),
@@ -353,28 +348,64 @@ fn compiled_rule_path(rule_path: &Path, project_root: Option<&Path>) -> Arc<Comp
         if cache.len() >= RULE_PATH_CACHE_CAP {
             cache.clear();
         }
-        cache.insert(key, Arc::clone(&compiled));
+
+        let forms = cache.entry(rule_path.to_path_buf()).or_default();
+
+        // Replaces this project root's form and drops any that expired.
+        forms.retain(|form| {
+            form.project_root.as_deref() != project_root
+                && form.compiled.elapsed() < RULE_PATH_CACHE_TTL
+        });
+        forms.push(Arc::clone(&compiled));
     }
     compiled
 }
 
-/// Drop every cached rule path compilation, so the next match resolves rule
-/// aliases again.
-#[cfg(test)]
-fn expire_rule_path_cache() {
-    RULE_PATH_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+/// How a request path is resolved when no rule form matches it as written.
+#[derive(Clone, Copy)]
+enum RequestAlias {
+    /// A filesystem request names the directory entry an operation acts on:
+    /// see [`entry_path`].
+    Entry,
+    /// A resource is reached through its final symlink too.
+    Target,
+}
+
+/// `path` with every symlink of its parent directory resolved and its final
+/// name kept, so a final symlink is never followed. A path that is not plain
+/// (relative, or with `..`) is resolved whole.
+fn entry_path<'a>(path: &'a Path, project_root: Option<&Path>) -> Cow<'a, Path> {
+    let project_expanded = project_root.and_then(|root| project_expansion(path, root));
+    let expanded = project_expanded.as_deref().unwrap_or(path);
+
+    let Some(PlainPath { parent, name }) = PlainPath::split(expanded) else {
+        return expanded_policy_path(path, None, project_root);
+    };
+
+    let resolved = with_canonical(parent, |canonical| {
+        canonical
+            .filter(|canonical| canonical.as_os_str() != parent.as_os_str())
+            .map(|canonical| canonical.join(name))
+    });
+
+    match resolved {
+        Some(entry) => Cow::Owned(entry),
+        None => project_expanded.map_or(Cow::Borrowed(path), Cow::Owned),
+    }
 }
 
 /// Whether `rule_path` matches `requested` as written, through the rule's
 /// symlink aliases, or through the request's.
 ///
 /// Rule aliases are those of [`compiled_rule_path`]; the request is resolved
-/// live, and only when both rule forms missed it as written. A malformed glob
-/// saved as a rule (user-typed, free-form) cannot match.
-fn rule_path_matches(rule_path: &Path, requested: &Path, project_root: Option<&Path>) -> bool {
+/// live as `alias` says, and only when both rule forms missed it as written. A
+/// malformed glob saved as a rule (user-typed, free-form) cannot match.
+fn rule_path_matches(
+    rule_path: &Path,
+    requested: &Path,
+    project_root: Option<&Path>,
+    alias: RequestAlias,
+) -> bool {
     let hits = |compiled: &Option<CompiledPath>, path: &Path| {
         compiled
             .as_ref()
@@ -390,14 +421,17 @@ fn rule_path_matches(rule_path: &Path, requested: &Path, project_root: Option<&P
 
     // Symlink alias fallback: e.g. /var/run → /run. Falls back to the raw
     // path if canonicalization fails (socket deleted between checks).
-    let canonical = expand_policy_path(requested, None, project_root);
+    let resolved = match alias {
+        RequestAlias::Entry => entry_path(requested, project_root),
+        RequestAlias::Target => expanded_policy_path(requested, None, project_root),
+    };
 
-    if canonical.as_path() == requested {
+    if &*resolved == requested {
         return false;
     }
 
-    let canonical = normalize_rule_path(&canonical);
-    hits(&rule.raw, &canonical) || hits(&rule.alias, &canonical)
+    let resolved = normalize_rule_path(&resolved);
+    hits(&rule.raw, &resolved) || hits(&rule.alias, &resolved)
 }
 
 /// One allow or deny rule for a filesystem path.
@@ -432,6 +466,16 @@ impl FilesystemRule {
         }
     }
 
+    /// A rule for exactly the entry `path`, nothing below it. `path` is
+    /// matched literally.
+    #[must_use]
+    pub fn exact_entry(path: &str, access: FileAccess, comment: impl Into<String>) -> Self {
+        // The empty alternation makes the path a glob, which matches whole
+        // paths only; the backslash is the one metacharacter `escape` keeps.
+        let literal = globset::escape(&path.replace('\\', r"\\"));
+        Self::new(format!("{literal}{{,}}"), access, comment)
+    }
+
     /// Whether this rule's path matches the requested path (exact, descendant,
     /// or glob).
     ///
@@ -441,7 +485,7 @@ impl FilesystemRule {
     /// field.
     #[must_use]
     pub fn path_matches(&self, requested: &Path, project_root: Option<&Path>) -> bool {
-        rule_path_matches(&self.path, requested, project_root)
+        rule_path_matches(&self.path, requested, project_root, RequestAlias::Entry)
     }
 
     /// Whether this rule matches the given path and access request.
@@ -451,14 +495,32 @@ impl FilesystemRule {
     }
 }
 
-fn normalize_rule_path(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    let trimmed = s.trim_end_matches('/');
+fn normalize_rule_path(path: &Path) -> Cow<'_, Path> {
+    fn trimmed(s: &str) -> &str {
+        let trimmed = s.trim_end_matches('/');
 
-    if trimmed.is_empty() {
-        PathBuf::from("/")
-    } else {
-        PathBuf::from(trimmed)
+        if trimmed.is_empty() { "/" } else { trimmed }
+    }
+
+    match path.to_string_lossy() {
+        Cow::Borrowed(s) => Cow::Borrowed(Path::new(trimmed(s))),
+        Cow::Owned(s) => Cow::Owned(PathBuf::from(trimmed(&s))),
+    }
+}
+
+/// [`normalize_rule_path`], keeping an owned path that is already normalized.
+fn normalize_rule_path_cow(path: Cow<'_, Path>) -> Cow<'_, Path> {
+    match path {
+        Cow::Borrowed(path) => normalize_rule_path(path),
+        Cow::Owned(path) => {
+            let normalized = normalize_rule_path(&path);
+
+            if normalized.as_os_str() == path.as_os_str() {
+                Cow::Owned(path)
+            } else {
+                Cow::Owned(normalized.into_owned())
+            }
+        }
     }
 }
 
@@ -466,29 +528,27 @@ fn normalize_rule_path(path: &Path) -> PathBuf {
 /// Paths outside `home` are returned unchanged.  `home` itself maps to `~`.
 #[must_use]
 pub fn contract_home_path(path: &Path, home: Option<&Path>) -> PathBuf {
-    let Some(home) = home else {
-        return path.to_path_buf();
-    };
+    home_contraction(path, home).unwrap_or_else(|| path.to_path_buf())
+}
 
+/// [`contract_home_path`], or `None` when `path` stays as it is.
+pub(crate) fn home_contraction(path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
     let s = path.to_string_lossy();
     let trimmed = s.trim_end_matches('/');
-    let home_trimmed = home.to_string_lossy().trim_end_matches('/').to_string();
+    let home_str = home.to_string_lossy();
+    let home_trimmed = home_str.trim_end_matches('/');
 
     if trimmed.is_empty() || home_trimmed.is_empty() {
-        return path.to_path_buf();
+        return None;
     }
 
     if trimmed == home_trimmed {
-        return PathBuf::from("~");
+        return Some(PathBuf::from("~"));
     }
 
-    if let Some(rest) = trimmed.strip_prefix(&home_trimmed)
-        && let Some(stripped) = rest.strip_prefix('/')
-    {
-        return PathBuf::from(format!("~/{stripped}"));
-    }
-
-    path.to_path_buf()
+    let stripped = trimmed.strip_prefix(home_trimmed)?.strip_prefix('/')?;
+    Some(PathBuf::from(format!("~/{stripped}")))
 }
 
 /// Convert an absolute path under `project_root` to the `./...` shorthand.
@@ -499,13 +559,13 @@ pub fn contract_project_path(path: &Path, project_root: Option<&Path>) -> PathBu
         return path.to_path_buf();
     };
 
-    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canonical_path = path.canonicalize().map_or(Cow::Borrowed(path), Cow::Owned);
 
     let canonical_root = project_root
         .canonicalize()
-        .unwrap_or_else(|_| project_root.to_path_buf());
+        .map_or(Cow::Borrowed(project_root), Cow::Owned);
 
-    let Some(relative) = canonical_path.strip_prefix(&canonical_root).ok() else {
+    let Ok(relative) = canonical_path.strip_prefix(&canonical_root) else {
         return path.to_path_buf();
     };
 
@@ -521,60 +581,54 @@ pub fn contract_project_path(path: &Path, project_root: Option<&Path>) -> PathBu
 /// are kept as-is (matching will then fail closed).
 #[must_use]
 pub fn expand_home_path(path: &Path, home: Option<&Path>) -> PathBuf {
-    let Some(home) = home else {
-        return path.to_path_buf();
-    };
+    home_expansion(path, home).unwrap_or_else(|| path.to_path_buf())
+}
 
+fn expand_shorthand(path: &Path, base_path: &Path, bare: &str, prefix: &str) -> Option<PathBuf> {
     let s = path.to_string_lossy();
-    let home_str = home.to_string_lossy();
+    let base = base_path.to_string_lossy();
+    let base = base.trim_end_matches('/');
 
+    if s == bare {
+        return Some(PathBuf::from(base));
+    }
+
+    let rest = s.strip_prefix(prefix)?;
+    Some(PathBuf::from(format!("{base}/{rest}")))
+}
+
+/// [`expand_home_path`], or `None` when `path` stays as it is.
+fn home_expansion(path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/")
+        && rest.split('/').any(|part| part == "..")
+    {
+        return None;
+    }
+
+    let expanded = expand_shorthand(path, home, "~", "~/")?;
     if s == "~" {
-        return PathBuf::from(home_str.trim_end_matches('/'));
+        return Some(expanded);
     }
 
-    if let Some(rest) = s.strip_prefix("~/") {
-        if rest.split('/').any(|part| part == "..") {
-            return path.to_path_buf();
-        }
-
-        let base = home_str.trim_end_matches('/');
-        let expanded = PathBuf::from(format!("{base}/{rest}"));
-
-        if let Some(home_canon) = canonicalize_live(home) {
-            match canonicalize_live(&expanded) {
-                Some(canonical) if canonical.starts_with(&home_canon) => return canonical,
-                Some(_) => return path.to_path_buf(),
-                None if rest.split('/').any(|part| part == "..") => return path.to_path_buf(),
-                None => return expanded,
-            }
-        }
-
-        return expanded;
+    if let Some(home_canon) = canonicalize_live(home) {
+        return match canonicalize_live(&expanded) {
+            Some(canonical) if canonical.starts_with(&home_canon) => Some(canonical),
+            Some(_) => None,
+            None => Some(expanded),
+        };
     }
 
-    path.to_path_buf()
+    Some(expanded)
 }
 
 /// Expand a `./...` path to an absolute path under `project_root`.
 ///
-/// Paths that do not start with `./` are returned unchanged. When
-/// `project_root` is `None`, `./` paths are kept as-is (matching will then fail
-/// closed).
-#[must_use]
-fn expand_project_relative(path: &Path, project_root: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    let pr = project_root.to_string_lossy();
-
-    if s == "." {
-        return PathBuf::from(pr.trim_end_matches('/'));
-    }
-
-    if let Some(rest) = s.strip_prefix("./") {
-        let base = pr.trim_end_matches('/');
-        return PathBuf::from(format!("{base}/{rest}"));
-    }
-
-    path.to_path_buf()
+/// Returns `None` when `path` does not start with `./` and is not `.`, so it
+/// stays as it is (matching will then fail closed without a project root).
+fn project_expansion(path: &Path, project_root: &Path) -> Option<PathBuf> {
+    expand_shorthand(path, project_root, ".", "./")
 }
 
 /// Apply home (`~/`), project-relative (`./`), then symlink canonicalization
@@ -589,23 +643,43 @@ pub fn expand_policy_path(
     home: Option<&Path>,
     project_root: Option<&Path>,
 ) -> PathBuf {
-    let expanded = expand_home_path(path, home);
+    expanded_policy_path(path, home, project_root).into_owned()
+}
 
-    let expanded = if let Some(pr) = project_root {
-        expand_project_relative(&expanded, pr)
-    } else {
-        expanded
-    };
-
+/// [`expand_policy_path`], borrowing `path` when the result is spelled the
+/// same.
+pub(crate) fn expanded_policy_path<'a>(
+    path: &'a Path,
+    home: Option<&Path>,
+    project_root: Option<&Path>,
+) -> Cow<'a, Path> {
+    let home_expanded = home_expansion(path, home);
+    let after_home = home_expanded.as_deref().unwrap_or(path);
+    let project_expanded = project_root.and_then(|root| project_expansion(after_home, root));
+    let expanded = project_expanded.as_deref().unwrap_or(after_home);
     let s = expanded.to_string_lossy();
 
     // Only canonicalize absolute literal paths. Glob patterns are left as-is
     // since canonicalize would fail on them.
     if s.starts_with('/') && !contains_glob_syntax(&s) {
-        canonicalize_live(&expanded).unwrap_or(expanded)
-    } else {
-        expanded
+        let canonical = with_canonical(expanded, |canonical| {
+            canonical.map(|canonical| {
+                if canonical.as_os_str() == path.as_os_str() {
+                    Cow::Borrowed(path)
+                } else {
+                    Cow::Owned(canonical.into_owned())
+                }
+            })
+        });
+
+        if let Some(canonical) = canonical {
+            return canonical;
+        }
     }
+
+    project_expanded
+        .or(home_expanded)
+        .map_or(Cow::Borrowed(path), Cow::Owned)
 }
 
 thread_local! {
@@ -653,20 +727,26 @@ pub fn with_canonical_memo<T>(f: impl FnOnce() -> T) -> T {
 
 /// [`std::fs::canonicalize`], memoized inside [`with_canonical_memo`].
 fn canonicalize_live(path: &Path) -> Option<PathBuf> {
+    with_canonical(path, |canonical| canonical.map(Cow::into_owned))
+}
+
+/// Hand `read` the result of [`canonicalize_live`] without copying it out of
+/// the memo. `read` must not resolve another path.
+fn with_canonical<R>(path: &Path, read: impl FnOnce(Option<Cow<'_, Path>>) -> R) -> R {
     CANONICAL_MEMO.with(|memo| match memo.borrow_mut().as_mut() {
-        Some(memo) => memoized_canonicalize(memo, path),
-        None => match agent_sandbox_sysutil::is_canonical_path(path) {
-            Ok(true) => Some(path.to_path_buf()),
+        Some(memo) => read(memoized_canonicalize(memo, path).map(Cow::Borrowed)),
+        None => read(match agent_sandbox_sysutil::is_canonical_path(path) {
+            Ok(true) => Some(Cow::Borrowed(path)),
             Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
                 None
             }
-            Ok(false) | Err(_) => std::fs::canonicalize(path).ok(),
-        },
+            Ok(false) | Err(_) => std::fs::canonicalize(path).ok().map(Cow::Owned),
+        }),
     })
 }
 
-/// A plain absolute path (no `.`, `..`, or redundant separators) split into
-/// its parent directory and final name.
+/// An absolute path without `..` components split into its parent directory
+/// and final name.
 struct PlainPath<'a> {
     parent: &'a Path,
     name: &'a std::ffi::OsStr,
@@ -677,8 +757,7 @@ impl<'a> PlainPath<'a> {
         let plain = path.is_absolute()
             && path
                 .components()
-                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-            && path.components().collect::<PathBuf>() == path;
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
 
         if !plain {
             return None;
@@ -691,38 +770,37 @@ impl<'a> PlainPath<'a> {
     }
 }
 
-fn memoized_canonicalize(
-    memo: &mut HashMap<PathBuf, Option<PathBuf>>,
+fn memoized_canonicalize<'m>(
+    memo: &'m mut HashMap<PathBuf, Option<PathBuf>>,
     path: &Path,
-) -> Option<PathBuf> {
-    if let Some(resolved) = memo.get(path) {
-        return resolved.clone();
+) -> Option<&'m Path> {
+    // Looked up again after a hit: the borrow checker cannot return the first
+    // lookup and still insert on a miss.
+    if !memo.contains_key(path) {
+        // A plain path resolves as its resolved parent plus one `lstat`;
+        // anything else takes the full walk.
+        let resolved = match PlainPath::split(path) {
+            Some(PlainPath { parent, name }) => memoized_canonicalize(memo, parent)
+                .map(|parent| parent.join(name))
+                .and_then(|joined| {
+                    if std::fs::symlink_metadata(&joined)
+                        .ok()?
+                        .file_type()
+                        .is_symlink()
+                    {
+                        std::fs::canonicalize(&joined).ok()
+                    } else {
+                        Some(joined)
+                    }
+                }),
+
+            None => std::fs::canonicalize(path).ok(),
+        };
+
+        memo.insert(path.to_path_buf(), resolved);
     }
 
-    // A plain path resolves as its resolved parent plus one `lstat`; anything
-    // else takes the full walk.
-    let resolved = match PlainPath::split(path) {
-        Some(PlainPath { parent, name }) => {
-            memoized_canonicalize(memo, parent).and_then(|parent| {
-                let joined = parent.join(name);
-
-                if std::fs::symlink_metadata(&joined)
-                    .ok()?
-                    .file_type()
-                    .is_symlink()
-                {
-                    std::fs::canonicalize(&joined).ok()
-                } else {
-                    Some(joined)
-                }
-            })
-        }
-
-        None => std::fs::canonicalize(path).ok(),
-    };
-
-    memo.insert(path.to_path_buf(), resolved.clone());
-    resolved
+    memo.get(path)?.as_deref()
 }
 
 /// Build the ordered list of filesystem paths to present as approval targets.
@@ -740,70 +818,101 @@ pub fn filesystem_approval_paths(path: &Path, home: Option<&Path>) -> Vec<PathBu
         return vec![PathBuf::from("/")];
     }
 
-    let home_trimmed = home.map(|h| h.to_string_lossy().trim_end_matches('/').to_string());
+    let home_str = home.map(Path::to_string_lossy);
+    let home_trimmed = home_str.as_deref().map(|h| h.trim_end_matches('/'));
     let mut result = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut current = norm.to_string();
 
-    loop {
-        if seen.insert(current.clone()) {
-            result.push(PathBuf::from(&current));
-        }
-
-        if home_trimmed.as_deref() == Some(current.as_str()) {
+    for ancestor in Path::new(norm).ancestors() {
+        if ancestor.as_os_str().is_empty() {
             break;
         }
 
-        let parent = match std::path::Path::new(&current).parent() {
-            Some(p) => p.to_string_lossy().to_string(),
-            None => break,
-        };
+        result.push(ancestor.to_path_buf());
 
-        if parent.is_empty() || seen.contains(&parent) {
+        if home_trimmed.is_some_and(|home| ancestor.to_str() == Some(home)) {
             break;
         }
-
-        // Include root when reached, then stop
-        if parent == "/" {
-            if seen.insert("/".to_string()) {
-                result.push(PathBuf::from("/"));
-            }
-
-            break;
-        }
-
-        // Stop at home (include it) when path is under home
-        if let Some(h) = &home_trimmed
-            && parent == *h
-        {
-            if seen.insert(parent.clone()) {
-                result.push(PathBuf::from(&parent));
-            }
-
-            break;
-        }
-
-        current = parent;
     }
 
     result
 }
 
+/// Ordered lists of allow and deny rules for a policy section.
+///
+/// When a request matches, deny rules take precedence over allow rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
+pub struct RuleSection<T> {
+    #[serde(default = "Vec::new")]
+    /// Allow rules.
+    pub allow: Vec<T>,
+
+    #[serde(default = "Vec::new")]
+    /// Deny rules.
+    pub deny: Vec<T>,
+}
+
+impl<T> Default for RuleSection<T> {
+    fn default() -> Self {
+        Self {
+            allow: Vec::new(),
+            deny: Vec::new(),
+        }
+    }
+}
+
+impl<T> RuleSection<T> {
+    /// Total number of allow and deny rules in this section.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.allow.len() + self.deny.len()
+    }
+
+    /// Whether both allow and deny lists are empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.deny.is_empty()
+    }
+
+    /// Iterate over all allow and deny rules in this section.
+    pub fn iter_all(&self) -> impl Iterator<Item = &T> {
+        self.allow.iter().chain(&self.deny)
+    }
+
+    /// Mutably iterate over all allow and deny rules in this section.
+    pub fn iter_all_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.allow.iter_mut().chain(&mut self.deny)
+    }
+
+    /// Sort both allow and deny lists using `key`, computed once per rule.
+    pub fn sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&T) -> K) {
+        self.allow.sort_by_cached_key(&mut key);
+        self.deny.sort_by_cached_key(key);
+    }
+
+    /// Sort and deduplicate both allow and deny lists using `key`.
+    pub fn sort_dedup_by_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K)
+    where
+        T: PartialEq,
+    {
+        self.sort_by_key(key);
+        self.allow.dedup();
+        self.deny.dedup();
+    }
+
+    /// Append rules from `other` that are not already present.
+    pub fn extend_unique(&mut self, other: &Self)
+    where
+        T: Clone + PartialEq,
+    {
+        crate::internal::extend_unique(&mut self.allow, &other.allow);
+        crate::internal::extend_unique(&mut self.deny, &other.deny);
+    }
+}
+
 /// The `filesystem` policy section: ordered lists of allow and deny
 /// [`FilesystemRule`]s.
-///
-/// When a request matches, rules are checked in order; a deny that matches
-/// (after allow rules) is authoritative.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FilesystemSection {
-    #[serde(default)]
-    /// Allow rules.
-    pub allow: Vec<FilesystemRule>,
-
-    #[serde(default)]
-    /// Deny rules.
-    pub deny: Vec<FilesystemRule>,
-}
+pub type FilesystemSection = RuleSection<FilesystemRule>;
 
 /// Kind of capability-granting resource gated by the seccomp broker.
 #[derive(
@@ -827,12 +936,6 @@ impl ResourceKind {
             Self::UnixSocket => "unix_socket",
             Self::Device => "device",
         }
-    }
-}
-
-impl std::fmt::Display for ResourceKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -957,40 +1060,19 @@ impl ResourceAccess {
     }
 }
 
-impl Serialize for ResourceAccess {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
+impl_str_serde!(
+    ResourceAccess,
+    ser = |access: &ResourceAccess| access.as_str(),
+    de = |value: &str| match value {
+        "connect" => Ok(ResourceAccess::Socket(SocketAccess::Connect)),
+        "send" => Ok(ResourceAccess::Socket(SocketAccess::Send)),
+        "all" => Ok(ResourceAccess::Socket(SocketAccess::All)),
+        "open_read" => Ok(ResourceAccess::Device(DeviceAccess::Read)),
+        "open_write" => Ok(ResourceAccess::Device(DeviceAccess::Write)),
+        "open_read_write" => Ok(ResourceAccess::Device(DeviceAccess::ReadWrite)),
+        _ => Err(format!("invalid resource access {value:?}")),
     }
-}
-
-impl<'de> Deserialize<'de> for ResourceAccess {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match String::deserialize(deserializer)?.as_str() {
-            "connect" => Ok(Self::Socket(SocketAccess::Connect)),
-            "send" => Ok(Self::Socket(SocketAccess::Send)),
-            "all" => Ok(Self::Socket(SocketAccess::All)),
-            "open_read" => Ok(Self::Device(DeviceAccess::Read)),
-            "open_write" => Ok(Self::Device(DeviceAccess::Write)),
-            "open_read_write" => Ok(Self::Device(DeviceAccess::ReadWrite)),
-
-            value => Err(serde::de::Error::custom(format!(
-                "invalid resource access {value:?}"
-            ))),
-        }
-    }
-}
-
-impl std::fmt::Display for ResourceAccess {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+);
 
 /// Identity of a resource rule: the resource kind, path, and access level.
 ///
@@ -1027,6 +1109,23 @@ impl ResourceRuleKey {
             rule.path.to_string_lossy().trim_end_matches('/'),
             rule.access,
         )
+    }
+
+    /// Whether a rule with this kind, path, and access matches the given
+    /// kind, path, and access request, as [`ResourceRule::matches`] does,
+    /// without building a rule.
+    #[must_use]
+    pub fn matches(
+        &self,
+        kind: ResourceKind,
+        path: &Path,
+        access: ResourceAccess,
+        project_root: Option<&Path>,
+    ) -> bool {
+        self.kind == kind
+            && self.access.kind() == self.kind
+            && rule_path_matches(&self.path, path, project_root, RequestAlias::Target)
+            && self.access.covers(access)
     }
 }
 
@@ -1079,7 +1178,7 @@ impl ResourceRule {
     /// field.
     #[must_use]
     pub fn path_matches(&self, requested: &Path, project_root: Option<&Path>) -> bool {
-        rule_path_matches(&self.path, requested, project_root)
+        rule_path_matches(&self.path, requested, project_root, RequestAlias::Target)
     }
 
     /// Whether this rule matches the given kind, path, and access request.
@@ -1100,16 +1199,7 @@ impl ResourceRule {
 
 /// The `resources` policy section: ordered lists of allow and deny
 /// [`ResourceRule`]s that gate Unix-domain-socket and device resources.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResourceSection {
-    #[serde(default)]
-    /// Allow rules.
-    pub allow: Vec<ResourceRule>,
-
-    #[serde(default)]
-    /// Deny rules.
-    pub deny: Vec<ResourceRule>,
-}
+pub type ResourceSection = RuleSection<ResourceRule>;
 
 /// D-Bus bus selected by a relay target.
 #[derive(
@@ -1221,6 +1311,38 @@ impl DbusTarget {
             arguments: Vec::new(),
         }
     }
+
+    /// Whether this target, read as a rule pattern, matches the message
+    /// target `request`.
+    ///
+    /// The bus and message kind must match exactly; fd metadata must match
+    /// exactly unless the pattern sets `any_fd_metadata`. The other string
+    /// fields match as globset patterns. A pattern that names arguments
+    /// matches them one to one; a pattern that names none matches any.
+    #[must_use]
+    pub fn matches_request(&self, request: &Self) -> bool {
+        if self.bus != request.bus
+            || self.message_kind != request.message_kind
+            || (!self.any_fd_metadata && self.fd_metadata != request.fd_metadata)
+        {
+            return false;
+        }
+
+        glob_matches(&self.destination, &request.destination)
+            && glob_matches(&self.object_path, &request.object_path)
+            && glob_matches(&self.interface, &request.interface)
+            && glob_matches(&self.member, &request.member)
+            // D-Bus signatures use braces that globset treats as alternation syntax.
+            && (self.signature == request.signature
+                || glob_matches(&self.signature, &request.signature))
+            && (self.arguments.is_empty()
+                || (self.arguments.len() == request.arguments.len()
+                    && self
+                        .arguments
+                        .iter()
+                        .zip(&request.arguments)
+                        .all(|(pattern, argument)| glob_matches(pattern, argument))))
+    }
 }
 
 /// Declarative D-Bus rule. Target string fields accept globset syntax.
@@ -1244,59 +1366,30 @@ impl DbusRule {
         }
     }
 
-    /// Whether this rule matches the given message target.
-    ///
-    /// The bus and message kind must match exactly; fd metadata must match
-    /// exactly unless the rule sets `any_fd_metadata`. The other string fields
-    /// match as globset patterns. A rule that names arguments matches them
-    /// one to one; a rule that names none matches any.
+    /// Whether this rule matches the given message target; see
+    /// [`DbusTarget::matches_request`].
     #[must_use]
     pub fn matches(&self, target: &DbusTarget) -> bool {
-        if self.target.bus != target.bus
-            || self.target.message_kind != target.message_kind
-            || (!self.target.any_fd_metadata && self.target.fd_metadata != target.fd_metadata)
-        {
-            return false;
-        }
-
-        glob_matches(&self.target.destination, &target.destination)
-            && glob_matches(&self.target.object_path, &target.object_path)
-            && glob_matches(&self.target.interface, &target.interface)
-            && glob_matches(&self.target.member, &target.member)
-            // D-Bus signatures use braces that globset treats as alternation syntax.
-            && (self.target.signature == target.signature
-                || glob_matches(&self.target.signature, &target.signature))
-            && (self.target.arguments.is_empty()
-                || (self.target.arguments.len() == target.arguments.len()
-                    && self
-                        .target
-                        .arguments
-                        .iter()
-                        .zip(&target.arguments)
-                        .all(|(pattern, argument)| glob_matches(pattern, argument))))
+        self.target.matches_request(target)
     }
 }
 
 /// The `dbus` policy section: ordered lists of allow and deny [`DbusRule`]s
 /// that gate messages relayed over D-Bus.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DbusSection {
-    #[serde(default)]
-    /// Allow rules.
-    pub allow: Vec<DbusRule>,
-
-    #[serde(default)]
-    /// Deny rules.
-    pub deny: Vec<DbusRule>,
-}
+pub type DbusSection = RuleSection<DbusRule>;
 
 /// The complete on-disk policy document, organized into per-resource sections.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     /// The broker could not establish custody. Never persist this runtime
     /// condition.
     #[serde(skip)]
     pub custody_failed: bool,
+    /// OpenSSH SHA256 fingerprints of custody keys that must never be
+    /// authorized for sandbox use. Never persisted.
+    #[serde(skip)]
+    pub custody_keys: std::collections::BTreeSet<String>,
     /// SSH destinations, grouped by space-separated aliases.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remote_hosts: crate::remote::RemoteHosts,
@@ -1321,29 +1414,21 @@ pub struct Policy {
     /// Resources section: capability-granting resource allow/deny rules.
     pub resources: ResourceSection,
 
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "RuleSection::is_empty")]
     /// D-Bus section: message allow/deny rules.
     pub dbus: DbusSection,
 
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "RuleSection::is_empty")]
     /// Secrets section: durable freedesktop Secret Service allow/deny rules.
     pub secrets: SecretSection,
 }
 
 /// Network rules for direct (host/port) connections.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DirectNetworkSection {
-    #[serde(default)]
-    /// Allow rules.
-    pub allow: Vec<NetworkRule>,
-
-    #[serde(default)]
-    /// Deny rules.
-    pub deny: Vec<NetworkRule>,
-}
+pub type DirectNetworkSection = RuleSection<NetworkRule>;
 
 /// The `network` policy section, split into direct and HTTP rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSection {
     #[serde(default)]
     /// Direct host/port connection rules.
@@ -1355,28 +1440,10 @@ pub struct NetworkSection {
 }
 
 /// HTTP allow and deny rules.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HttpSection {
-    #[serde(default)]
-    /// Allow rules.
-    pub allow: Vec<HttpRule>,
-
-    #[serde(default)]
-    /// Deny rules.
-    pub deny: Vec<HttpRule>,
-}
+pub type HttpSection = RuleSection<HttpRule>;
 
 /// The `sudo` policy section: argv allow and deny rules.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SudoSection {
-    #[serde(default)]
-    /// Allow rules.
-    pub allow: Vec<SudoRule>,
-
-    #[serde(default)]
-    /// Deny rules.
-    pub deny: Vec<SudoRule>,
-}
+pub type SudoSection = RuleSection<SudoRule>;
 
 /// One allow or deny rule for a direct (host/port) connection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1394,13 +1461,12 @@ pub struct NetworkRule {
 
 /// One allow or deny rule for a `sudo` command.
 ///
-/// The rule matches when the requested argv has at least as many arguments as
-/// `argv` and each rule element matches the corresponding requested argument
-/// (exact match or [`globset`] pattern), permitting deny/allow of a command
-/// prefix or wildcarded arguments.
+/// Each element of `argv` stands for one requested argument, as exact text or a
+/// [`globset`] pattern. A final `**` stands for any number of arguments. A deny
+/// also covers further arguments after the ones it names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SudoRule {
-    /// Command and (optionally) argument prefix patterns to match against.
+    /// Patterns for the command and its arguments.
     pub argv: Vec<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1426,32 +1492,29 @@ impl NetworkRule {
 }
 
 impl SudoRule {
-    /// Construct a new rule from an argv and comment.
-    pub fn new(argv: Vec<String>, comment: impl Into<String>) -> Self {
-        Self {
-            argv,
-            comment: Some(comment.into()),
+    /// Whether an allow rule with the argv `pattern` covers `argv`: every
+    /// argument is named, or taken by a final `**`. An empty pattern covers
+    /// nothing.
+    #[must_use]
+    pub fn argv_allows(pattern: &[String], argv: &[String]) -> bool {
+        match pattern.split_last() {
+            None => false,
+            Some((last, named)) if last == "**" => Self::argv_starts_with(named, argv),
+            Some(_) => pattern.len() == argv.len() && Self::argv_starts_with(pattern, argv),
         }
     }
 
-    /// Return the argv as a stable key, or `None` when the argv is empty.
+    /// Whether a deny rule with the argv `pattern` covers `argv`, which may
+    /// have further arguments. An empty pattern covers nothing.
     #[must_use]
-    pub fn key(&self) -> Option<Vec<String>> {
-        if self.argv.is_empty() {
-            None
-        } else {
-            Some(self.argv.clone())
-        }
+    pub fn argv_denies(pattern: &[String], argv: &[String]) -> bool {
+        Self::argv_allows(pattern, argv)
+            || (!pattern.is_empty() && Self::argv_starts_with(pattern, argv))
     }
 
-    /// Whether this rule matches the given argv (as a prefix, with globset
-    /// pattern support per argument).
-    #[must_use]
-    pub fn matches(&self, argv: &[String]) -> bool {
-        !self.argv.is_empty()
-            && argv.len() >= self.argv.len()
-            && self
-                .argv
+    fn argv_starts_with(pattern: &[String], argv: &[String]) -> bool {
+        argv.len() >= pattern.len()
+            && pattern
                 .iter()
                 .zip(argv)
                 .all(|(pattern, arg)| pattern == arg || glob_matches(pattern, arg))
@@ -1483,172 +1546,19 @@ impl InodeIdentity {
             })
             .ok()
     }
-}
 
-#[cfg(test)]
-mod dbus_tests {
-    use super::{DbusBus, DbusFdMetadata, DbusMessageKind, DbusRule, DbusTarget};
+    /// The identity of the directory entry `path` itself: a final symlink is
+    /// not followed.
+    #[must_use]
+    pub fn of_entry(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
 
-    fn target(member: &str) -> DbusTarget {
-        DbusTarget::session(
-            "org.example.Service",
-            "/org/example/Object",
-            "org.example.Interface",
-            member,
-            DbusMessageKind::MethodCall,
-            "s",
-            Vec::new(),
-        )
-    }
-
-    #[test]
-    fn dbus_rules_accept_globs_by_default() {
-        let rule = DbusRule::new(target("Read*"), "glob");
-        assert!(rule.matches(&target("Read")));
-        assert!(rule.matches(&target("ReadAll")));
-        assert!(!rule.matches(&target("Write")));
-    }
-
-    #[test]
-    fn dbus_globset_supports_question_mark_and_character_classes() {
-        let question = DbusRule::new(target("Read?"), "");
-        assert!(question.matches(&target("Read1")));
-        assert!(!question.matches(&target("Read12")));
-        let class = DbusRule::new(target("[RW]ead"), "");
-        assert!(class.matches(&target("Read")));
-        assert!(class.matches(&target("Wead")));
-        assert!(!class.matches(&target("Xead")));
-    }
-
-    #[test]
-    fn dbus_rule_arguments_match_one_to_one_or_any() {
-        let call = |arguments: &[&str]| DbusTarget {
-            arguments: arguments.iter().map(ToString::to_string).collect(),
-            ..target("Get")
-        };
-
-        let any = DbusRule::new(call(&[]), "");
-        assert!(any.matches(&call(&[])));
-        assert!(any.matches(&call(&["org.example.Interface", "Volume"])));
-
-        let narrowed = DbusRule::new(call(&["org.example.*", "Volume"]), "");
-        assert!(narrowed.matches(&call(&["org.example.Interface", "Volume"])));
-        assert!(!narrowed.matches(&call(&["org.example.Interface", "Password"])));
-        assert!(!narrowed.matches(&call(&["org.other.Interface", "Volume"])));
-
-        // A call whose arguments went unread is not the call the rule names.
-        assert!(!narrowed.matches(&call(&[])));
-        assert!(!narrowed.matches(&call(&["org.example.Interface"])));
-    }
-
-    #[test]
-    fn dbus_globset_supports_alternates_and_escapes() {
-        let alternate = DbusRule::new(target("{Read,Write}"), "");
-        assert!(alternate.matches(&target("Read")));
-        assert!(alternate.matches(&target("Write")));
-        assert!(!alternate.matches(&target("Close")));
-        let escaped = DbusRule::new(target(r"Read\*"), "");
-        assert!(escaped.matches(&target("Read*")));
-        assert!(!escaped.matches(&target("ReadAll")));
-    }
-
-    #[test]
-    fn dbus_rules_match_literal_signatures_with_braces() {
-        let base_target = target("SearchItems");
-
-        let rule = DbusRule::new(
-            DbusTarget {
-                signature: "a{ss}".into(),
-                ..base_target
-            },
-            "",
-        );
-
-        let requested = DbusTarget {
-            signature: "a{ss}".into(),
-            ..target("SearchItems")
-        };
-
-        assert!(rule.matches(&requested));
-    }
-
-    #[test]
-    fn dbus_globset_literal_separator_requires_double_star_for_paths() {
-        let single = DbusRule::new(
-            DbusTarget {
-                object_path: "/org/*/Object".into(),
-                ..target("Read")
-            },
-            "",
-        );
-
-        let star = DbusRule::new(
-            DbusTarget {
-                object_path: "*".into(),
-                ..target("Read")
-            },
-            "",
-        );
-
-        let double = DbusRule::new(
-            DbusTarget {
-                object_path: "/org/**/Object".into(),
-                ..target("Read")
-            },
-            "",
-        );
-
-        let nested = DbusTarget {
-            object_path: "/org/example/team/Object".into(),
-            ..target("Read")
-        };
-
-        assert!(!single.matches(&nested));
-        assert!(!star.matches(&nested));
-        assert!(double.matches(&nested));
-    }
-
-    #[test]
-    fn dbus_bus_is_structured() {
-        let mut system = target("Read");
-        system.bus = DbusBus::System;
-        assert!(!DbusRule::new(target("Read"), "").matches(&system));
-    }
-
-    #[test]
-    fn dbus_rules_match_all_structured_fields() {
-        let mut rule_target = target("Read");
-        rule_target.object_path = "/org/example/*".into();
-        rule_target.interface = "org.example.*".into();
-        rule_target.signature = "s*".into();
-
-        rule_target.fd_metadata = vec![DbusFdMetadata {
-            kind: "memfd".into(),
-            read_only: true,
-        }];
-
-        let fd_metadata = rule_target.fd_metadata.clone();
-        let rule = DbusRule::new(rule_target, "structured");
-
-        let matching = DbusTarget {
-            fd_metadata,
-            ..target("Read")
-        };
-
-        assert!(rule.matches(&matching));
-
-        let mutations: [fn(&mut DbusTarget); 4] = [
-            |target| target.object_path = "/other".into(),
-            |target| target.interface = "org.other.Interface".into(),
-            |target| target.signature = "a{sv}".into(),
-            |target| target.fd_metadata.clear(),
-        ];
-
-        for mutate in mutations {
-            let mut non_matching = matching.clone();
-            mutate(&mut non_matching);
-            assert!(!rule.matches(&non_matching));
-        }
+        std::fs::symlink_metadata(path)
+            .map(|m| Self {
+                inode: m.ino(),
+                device: m.dev(),
+            })
+            .ok()
     }
 }
 
@@ -1671,14 +1581,190 @@ pub struct FilesystemCheck {
     pub access: FileAccess,
 }
 
+/// Static filesystem allow rules from a merged policy snapshot.
+///
+/// Matches path and access against immutable allow and deny rules. Every
+/// alias-derived grant is confirmed by [`FilesystemRule::matches`]. A matching
+/// deny always wins over an allow in this snapshot; deny rule aliases are
+/// resolved when the snapshot is built.
+///
+/// Callers own snapshot refresh and any checks outside these rules, including
+/// policyd's deny-inode defense; `policy_replica` keeps a copy fresh and
+/// carries the inode defense. A snapshot may carry a sandbox's Session
+/// runtime decisions as rules; once decisions are never in one.
+pub struct StaticPolicyAllow {
+    rules: Vec<StaticRule>,
+    deny: Vec<StaticRule>,
+    project_root: Option<PathBuf>,
+}
+
+struct StaticRule {
+    rule: FilesystemRule,
+    // The rule path compiled as written.
+    literal: Option<CompiledPath>,
+    // The rule path compiled with its symlink aliases resolved at load. For
+    // allows only a prefilter: hits are confirmed by `FilesystemRule::matches`,
+    // whose aliases are at most `RULE_PATH_CACHE_TTL` old, so a retargeted
+    // alias soon grants nothing locally (policyd decides it). For denies it is
+    // the alias as of load; callers rebuild the snapshot to follow a
+    // retargeted alias.
+    alias: Option<CompiledPath>,
+}
+
+impl StaticRule {
+    fn compile(rule: FilesystemRule, project_root: Option<&Path>) -> Self {
+        Self {
+            literal: CompiledPath::compile_raw(&rule.path, project_root).ok(),
+            alias: CompiledPath::compile(&rule.path, project_root).ok(),
+            rule,
+        }
+    }
+
+    fn hits(&self, requested: &Path) -> bool {
+        [&self.literal, &self.alias].into_iter().any(|compiled| {
+            compiled
+                .as_ref()
+                .is_some_and(|compiled| compiled_matches(compiled, requested, false))
+        })
+    }
+
+    /// Whether the request matches as given or, failing that, resolved.
+    fn hits_either<'p>(
+        &self,
+        requested: &Path,
+        canonical: &LazyCell<Option<Cow<'p, Path>>, impl FnOnce() -> Option<Cow<'p, Path>>>,
+    ) -> bool {
+        self.hits(requested) || canonical.as_deref().is_some_and(|path| self.hits(path))
+    }
+}
+
+impl StaticPolicyAllow {
+    /// Build the evaluator from an already merged policy.
+    #[must_use]
+    pub fn from_policy(policy: Policy, project_root: Option<PathBuf>) -> Self {
+        let compile = |rules: Vec<FilesystemRule>| {
+            rules
+                .into_iter()
+                .map(|rule| StaticRule::compile(rule, project_root.as_deref()))
+                .collect()
+        };
+
+        Self {
+            rules: compile(policy.filesystem.allow),
+            deny: compile(policy.filesystem.deny),
+            project_root,
+        }
+    }
+
+    /// Whether a deny rule matches, so the request must go to policyd. Deny
+    /// rule aliases are those resolved at load; an unresolved request is
+    /// canonicalized live.
+    fn denied<'p>(
+        &self,
+        requested: &Path,
+        access: FileAccess,
+        canonical: &LazyCell<Option<Cow<'p, Path>>, impl FnOnce() -> Option<Cow<'p, Path>>>,
+    ) -> bool {
+        self.deny
+            .iter()
+            .any(|deny| deny.rule.access.covers(access) && deny.hits_either(requested, canonical))
+    }
+
+    /// The request with its parent's symlinks resolved, when that differs
+    /// from the path as given.
+    fn canonical_request<'p>(
+        &self,
+        path: &'p Path,
+        resolution: PathResolution,
+    ) -> Option<Cow<'p, Path>> {
+        match resolution {
+            PathResolution::Canonical => None,
+            PathResolution::Unresolved => Some(normalize_rule_path_cow(entry_path(
+                path,
+                self.project_root.as_deref(),
+            ))),
+        }
+    }
+
+    /// Whether the static snapshot allows the given path and access mode.
+    #[must_use]
+    pub fn allows(&self, path: &Path, access: FileAccess, resolution: PathResolution) -> bool {
+        let requested = normalize_rule_path(path);
+        let canonical = LazyCell::new(|| self.canonical_request(path, resolution));
+
+        if self.denied(&requested, access, &canonical) {
+            return false;
+        }
+
+        if self.literal_grant(&requested, access) {
+            return true;
+        }
+
+        let project_root = self.project_root.as_deref();
+
+        self.rules.iter().any(|static_rule| {
+            static_rule.rule.access.covers(access)
+                && static_rule.hits_either(&requested, &canonical)
+                && static_rule.rule.matches(path, access, project_root)
+        })
+    }
+
+    /// Whether a rule grants access without resolving filesystem aliases in
+    /// the allow rules. A miss does not exclude a grant through a live
+    /// symlink alias.
+    #[must_use]
+    pub fn allows_literal(
+        &self,
+        path: &Path,
+        access: FileAccess,
+        resolution: PathResolution,
+    ) -> bool {
+        let requested = normalize_rule_path(path);
+        let canonical = LazyCell::new(|| self.canonical_request(path, resolution));
+
+        self.literal_grant(&requested, access) && !self.denied(&requested, access, &canonical)
+    }
+
+    /// Whether a rule matches the normalized request as written.
+    fn literal_grant(&self, requested: &Path, access: FileAccess) -> bool {
+        self.rules.iter().any(|static_rule| {
+            static_rule.rule.access.covers(access)
+                && static_rule
+                    .literal
+                    .as_ref()
+                    .is_some_and(|compiled| compiled_matches(compiled, requested, false))
+        })
+    }
+
+    /// The allow rules the evaluator was built from, in order.
+    pub(crate) fn allow_rules(&self) -> impl Iterator<Item = &FilesystemRule> {
+        self.rules.iter().map(|static_rule| &static_rule.rule)
+    }
+
+    /// The deny rules the evaluator was built from, in order.
+    pub(crate) fn deny_rules(&self) -> impl Iterator<Item = &FilesystemRule> {
+        self.deny.iter().map(|static_rule| &static_rule.rule)
+    }
+
+    /// Whether the static snapshot allows every path/access pair.
+    #[must_use]
+    pub fn allows_all(&self, checks: &[FilesystemCheck]) -> bool {
+        checks
+            .iter()
+            .all(|check| self.allows(&check.path, check.access, PathResolution::Unresolved))
+    }
+
+    /// Whether the snapshot holds no usable rules (load failed or empty
+    /// policy), so every event must round-trip policyd.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
 mod secrets;
-mod static_allow;
 
 pub use secrets::{
     RESERVED_SECRET_ATTRIBUTE_PREFIX, SecretAccess, SecretBatchInfo, SecretOperation,
     SecretPartition, SecretRequest, SecretRule, SecretRuleKey, SecretSection, SecretTarget,
 };
-pub use static_allow::StaticPolicyAllow;
-
-#[cfg(test)]
-mod tests;

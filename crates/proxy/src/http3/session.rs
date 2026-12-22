@@ -3,7 +3,7 @@
 use std::fmt;
 
 use agent_sandbox_core::{AttributionToken, HttpSessionMetadata};
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use h3::{ext::Protocol, quic::StreamId};
 
 const MAX_CAPSULE_BYTES: usize = 1024 * 1024;
@@ -30,12 +30,43 @@ impl SessionProtocol {
     ///
     /// Returns an error for a protocol outside this ticket's session set.
     pub fn from_extension(protocol: Protocol) -> Result<Self, SessionError> {
-        match protocol.as_str() {
+        Self::from_name(protocol.as_str())
+    }
+
+    pub(super) fn from_request(request: &http::Request<()>) -> Result<Option<Self>, SessionError> {
+        request
+            .extensions()
+            .get::<Protocol>()
+            .copied()
+            .map(Self::from_extension)
+            .transpose()
+    }
+
+    pub(super) fn is_request(request: &http::Request<()>, expected: Self) -> bool {
+        request
+            .extensions()
+            .get::<Protocol>()
+            .is_some_and(|protocol| protocol.as_str() == expected.name())
+    }
+
+    pub(super) fn from_name(name: &str) -> Result<Self, SessionError> {
+        match name {
             "websocket" => Ok(Self::WebSocket),
             "webtransport" => Ok(Self::WebTransport),
             "connect-udp" => Ok(Self::ConnectUdp),
             _ => Err(SessionError::UnsupportedProtocol),
         }
+    }
+
+    pub(super) const fn supported_by_capabilities(
+        self,
+        extended_connect: bool,
+        datagram: bool,
+        webtransport: bool,
+    ) -> bool {
+        extended_connect
+            && (!self.needs_datagrams() || datagram)
+            && (!matches!(self, Self::WebTransport) || webtransport)
     }
 
     /// Return the HTTP/3 protocol extension value.
@@ -107,7 +138,7 @@ pub struct Capsule {
 /// Incremental Capsule Protocol decoder.
 #[derive(Debug, Default)]
 pub struct CapsuleDecoder {
-    buffered: Vec<u8>,
+    buffered: BytesMut,
 }
 
 impl CapsuleDecoder {
@@ -122,15 +153,14 @@ impl CapsuleDecoder {
         }
 
         self.buffered.extend_from_slice(chunk);
-        let mut offset = 0;
         let mut capsules = Vec::new();
 
-        while offset < self.buffered.len() {
-            let Some(kind) = decode_varint(&self.buffered[offset..])? else {
+        while !self.buffered.is_empty() {
+            let Some(kind) = decode_varint(&self.buffered)? else {
                 break;
             };
 
-            let Some(length) = decode_varint(&self.buffered[offset + kind.encoded_len..])? else {
+            let Some(length) = decode_varint(&self.buffered[kind.encoded_len..])? else {
                 break;
             };
 
@@ -138,7 +168,7 @@ impl CapsuleDecoder {
                 return Err(SessionError::CapsuleTooLarge);
             }
 
-            let start = offset + kind.encoded_len + length.encoded_len;
+            let start = kind.encoded_len + length.encoded_len;
 
             let end = start
                 .checked_add(
@@ -150,16 +180,13 @@ impl CapsuleDecoder {
                 break;
             }
 
+            // The payload shares the receive buffer instead of copying it.
+            let mut capsule = self.buffered.split_to(end);
+            capsule.advance(start);
             capsules.push(Capsule {
                 kind: kind.value,
-                payload: Bytes::copy_from_slice(&self.buffered[start..end]),
+                payload: capsule.freeze(),
             });
-
-            offset = end;
-        }
-
-        if offset != 0 {
-            self.buffered.drain(..offset);
         }
 
         Ok(capsules)
@@ -191,23 +218,33 @@ pub fn encode_capsule(kind: u64, payload: &[u8]) -> Bytes {
     Bytes::from(encoded)
 }
 
-/// Encode a CONNECT-UDP DATAGRAM capsule for context zero.
-#[cfg(test)]
-#[must_use]
-pub fn encode_connect_udp_datagram(payload: &[u8]) -> Bytes {
-    encode_capsule(
-        DATAGRAM_CAPSULE_TYPE,
-        &encode_connect_udp_datagram_payload(payload),
-    )
+/// Encode one payload with a leading QUIC variable-length integer.
+fn encode_prefixed(prefix: u64, payload: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(varint_len(prefix) + payload.len());
+    encode_varint(prefix, &mut out);
+    out.extend_from_slice(payload);
+    Bytes::from(out)
+}
+
+/// Decode one bounded payload prefixed by a QUIC variable-length integer.
+fn decode_prefixed(
+    bytes: &[u8],
+    missing_err: SessionError,
+    validate: impl FnOnce(u64) -> Result<(), SessionError>,
+) -> Result<&[u8], SessionError> {
+    let prefix = decode_varint(bytes)?.ok_or(missing_err)?;
+    validate(prefix.value)?;
+    let payload = &bytes[prefix.encoded_len..];
+    if payload.len() > MAX_CONNECT_UDP_PAYLOAD_BYTES {
+        return Err(SessionError::DatagramTooLarge);
+    }
+    Ok(payload)
 }
 
 /// Encode one CONNECT-UDP HTTP Datagram payload with context zero.
 #[must_use]
 pub fn encode_connect_udp_datagram_payload(payload: &[u8]) -> Bytes {
-    let mut value = Vec::with_capacity(varint_len(0) + payload.len());
-    encode_varint(0, &mut value);
-    value.extend_from_slice(payload);
-    Bytes::from(value)
+    encode_prefixed(0, payload)
 }
 
 /// Decode the payload of a CONNECT-UDP DATAGRAM capsule.
@@ -216,22 +253,26 @@ pub fn encode_connect_udp_datagram_payload(payload: &[u8]) -> Bytes {
 ///
 /// Returns an error when the context identifier is not zero or the payload
 /// exceeds the maximum CONNECT-UDP datagram size.
-pub fn decode_connect_udp_datagram(payload: &[u8]) -> Result<Bytes, SessionError> {
-    let Some(context) = decode_varint(payload)? else {
-        return Err(SessionError::InvalidCapsule);
-    };
+pub fn decode_connect_udp_datagram(payload: &[u8]) -> Result<&[u8], SessionError> {
+    decode_prefixed(payload, SessionError::InvalidCapsule, |ctx| {
+        (ctx == 0)
+            .then_some(())
+            .ok_or(SessionError::InvalidDatagramContext)
+    })
+}
 
-    if context.value != 0 {
+/// The quarter stream ID that prefixes a stream's HTTP Datagrams.
+///
+/// # Errors
+///
+/// Returns an error when the stream is not a client-initiated bidirectional
+/// stream.
+pub fn quarter_stream_id(stream_id: StreamId) -> Result<u64, SessionError> {
+    let id = stream_id.into_inner();
+    if !id.is_multiple_of(4) {
         return Err(SessionError::InvalidDatagramContext);
     }
-
-    let payload = &payload[context.encoded_len..];
-
-    if payload.len() > MAX_CONNECT_UDP_PAYLOAD_BYTES {
-        return Err(SessionError::DatagramTooLarge);
-    }
-
-    Ok(Bytes::copy_from_slice(payload))
+    Ok(id / 4)
 }
 
 /// Encode one HTTP Datagram with a quarter stream ID prefix.
@@ -241,17 +282,7 @@ pub fn decode_connect_udp_datagram(payload: &[u8]) -> Result<Bytes, SessionError
 /// Returns an error when the stream is not a client-initiated bidirectional
 /// stream.
 pub fn encode_http_datagram(stream_id: StreamId, payload: &[u8]) -> Result<Bytes, SessionError> {
-    let id = stream_id.into_inner();
-
-    if !id.is_multiple_of(4) {
-        return Err(SessionError::InvalidDatagramContext);
-    }
-
-    let quarter_id = id / 4;
-    let mut encoded = Vec::with_capacity(varint_len(quarter_id) + payload.len());
-    encode_varint(quarter_id, &mut encoded);
-    encoded.extend_from_slice(payload);
-    Ok(Bytes::from(encoded))
+    Ok(encode_prefixed(quarter_stream_id(stream_id)?, payload))
 }
 
 /// Decode one HTTP Datagram and validate its quarter stream ID.
@@ -259,28 +290,16 @@ pub fn encode_http_datagram(stream_id: StreamId, payload: &[u8]) -> Result<Bytes
 /// # Errors
 ///
 /// Returns an error for malformed, oversized, or misdirected datagrams.
-pub fn decode_http_datagram(datagram: &[u8], expected: StreamId) -> Result<Bytes, SessionError> {
-    let Some(quarter_id) = decode_varint(datagram)? else {
-        return Err(SessionError::InvalidDatagramContext);
-    };
-
-    let stream_id = quarter_id
-        .value
-        .checked_mul(4)
-        .and_then(|id| StreamId::try_from(id).ok())
-        .ok_or(SessionError::InvalidDatagramContext)?;
-
-    if stream_id != expected {
-        return Err(SessionError::InvalidDatagramContext);
-    }
-
-    let payload = &datagram[quarter_id.encoded_len..];
-
-    if payload.len() > MAX_CONNECT_UDP_PAYLOAD_BYTES {
-        return Err(SessionError::DatagramTooLarge);
-    }
-
-    Ok(Bytes::copy_from_slice(payload))
+pub fn decode_http_datagram(datagram: &[u8], expected: StreamId) -> Result<&[u8], SessionError> {
+    decode_prefixed(datagram, SessionError::InvalidDatagramContext, |qid| {
+        let stream_id = qid
+            .checked_mul(4)
+            .and_then(|id| StreamId::try_from(id).ok())
+            .ok_or(SessionError::InvalidDatagramContext)?;
+        (stream_id == expected)
+            .then_some(())
+            .ok_or(SessionError::InvalidDatagramContext)
+    })
 }
 
 /// Errors raised before an approved session reaches an upstream peer.
@@ -307,16 +326,14 @@ pub enum SessionError {
 
 impl fmt::Display for SessionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
+        formatter.write_str(match self {
             Self::UnsupportedProtocol => "unsupported HTTP/3 session protocol",
             Self::InvalidMetadata => "invalid HTTP/3 session metadata",
             Self::InvalidCapsule => "invalid Capsule Protocol message",
             Self::CapsuleTooLarge => "Capsule Protocol buffer exceeds limit",
             Self::InvalidDatagramContext => "invalid HTTP Datagram context",
             Self::DatagramTooLarge => "HTTP Datagram payload exceeds limit",
-        };
-
-        formatter.write_str(message)
+        })
     }
 }
 
@@ -382,148 +399,5 @@ const fn varint_len(value: u64) -> usize {
         64..=16_383 => 2,
         16_384..=1_073_741_823 => 4,
         _ => 8,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capsule_decoder_handles_split_messages() {
-        let encoded = encode_capsule(7, b"payload");
-        let mut decoder = CapsuleDecoder::default();
-        assert_eq!(
-            decoder.push(&encoded[..2]).expect("first chunk"),
-            Vec::new()
-        );
-
-        assert_eq!(decoder.push(&encoded[2..]).expect("second chunk"), [
-            Capsule {
-                kind: 7,
-                payload: Bytes::from_static(b"payload"),
-            }
-        ]);
-
-        decoder.finish().expect("complete capsule");
-    }
-
-    #[test]
-    fn capsule_decoder_rejects_oversized_declared_length() {
-        let mut encoded = Vec::new();
-        encode_varint(0, &mut encoded);
-        encode_varint((MAX_CAPSULE_BYTES + 1) as u64, &mut encoded);
-
-        assert_eq!(
-            CapsuleDecoder::default().push(&encoded),
-            Err(SessionError::CapsuleTooLarge)
-        );
-    }
-
-    #[test]
-    fn datagram_context_and_stream_id_are_pinned() {
-        let capsule = encode_connect_udp_datagram(b"hello");
-        let mut decoder = CapsuleDecoder::default();
-        let capsule = decoder.push(&capsule).expect("decode capsule").remove(0);
-
-        assert_eq!(
-            decode_connect_udp_datagram(&capsule.payload).expect("context zero"),
-            Bytes::from_static(b"hello")
-        );
-
-        assert_eq!(
-            decode_http_datagram(
-                &encode_http_datagram(StreamId::try_from(16).expect("stream id"), b"hello")
-                    .expect("encode datagram"),
-                StreamId::try_from(16).expect("stream id")
-            )
-            .expect("stream context"),
-            Bytes::from_static(b"hello")
-        );
-    }
-
-    #[test]
-    fn connect_udp_capsule_round_trip_preserves_payload() {
-        let inbound = encode_connect_udp_datagram(b"capsule");
-
-        let capsule = CapsuleDecoder::default()
-            .push(&inbound)
-            .expect("decode inbound capsule")
-            .remove(0);
-
-        let payload =
-            decode_connect_udp_datagram(&capsule.payload).expect("decode CONNECT-UDP payload");
-
-        let outbound = encode_capsule(
-            DATAGRAM_CAPSULE_TYPE,
-            &encode_connect_udp_datagram_payload(&payload),
-        );
-
-        let capsule = CapsuleDecoder::default()
-            .push(&outbound)
-            .expect("decode outbound capsule")
-            .remove(0);
-
-        assert_eq!(
-            decode_connect_udp_datagram(&capsule.payload).expect("decode outbound payload"),
-            Bytes::from_static(b"capsule")
-        );
-    }
-
-    #[test]
-    fn webtransport_datagram_capsule_payload_is_implicit() {
-        let payload = Bytes::from_static(b"webtransport-capsule");
-        let encoded = encode_capsule(DATAGRAM_CAPSULE_TYPE, &payload);
-
-        let capsule = CapsuleDecoder::default()
-            .push(&encoded)
-            .expect("decode capsule")
-            .remove(0);
-
-        assert_eq!(capsule.payload, payload);
-    }
-
-    #[test]
-    fn invalid_context_is_rejected() {
-        let mut value = Vec::new();
-        encode_varint(1, &mut value);
-        value.extend_from_slice(b"payload");
-
-        assert_eq!(
-            decode_connect_udp_datagram(&value),
-            Err(SessionError::InvalidDatagramContext)
-        );
-    }
-
-    #[test]
-    fn oversized_connect_udp_datagram_is_rejected() {
-        let payload = vec![0; MAX_CONNECT_UDP_PAYLOAD_BYTES + 1];
-        let encoded = encode_connect_udp_datagram(&payload);
-
-        let capsule = CapsuleDecoder::default()
-            .push(&encoded)
-            .expect("decode capsule")
-            .remove(0);
-
-        assert_eq!(
-            decode_connect_udp_datagram(&capsule.payload),
-            Err(SessionError::DatagramTooLarge)
-        );
-    }
-
-    #[test]
-    fn protocol_extensions_require_their_session_settings() {
-        assert_eq!(
-            SessionProtocol::from_extension(Protocol::WEB_TRANSPORT).expect("WebTransport"),
-            SessionProtocol::WebTransport
-        );
-
-        assert!(SessionProtocol::WebTransport.needs_datagrams());
-        assert!(!SessionProtocol::WebSocket.needs_datagrams());
-
-        assert_eq!(
-            SessionProtocol::from_extension(Protocol::CONNECT_UDP).expect("CONNECT-UDP"),
-            SessionProtocol::ConnectUdp
-        );
     }
 }

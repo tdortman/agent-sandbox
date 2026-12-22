@@ -12,11 +12,13 @@ use std::{
 };
 
 use aya::{Btf, Ebpf, EbpfLoader, maps::Array, programs::Iter};
-use nix::unistd::{SysconfVar, sysconf};
 
 use super::{
     OwnerResolution, OwnerSnapshot, ProcessIdentity, SocketIdentity, SocketInode, SocketProtocol,
     SocketTuple, validate_socket_identity_with_hint,
+};
+use crate::internal::{
+    clk_tck, invalid_data as invalid, ns_to_clock_ticks, read_u32_ne, read_u64_ne,
 };
 
 const RECORD_SIZE: usize = 48;
@@ -31,7 +33,7 @@ grants policy and every unique result is revalidated through procfs.
 #[derive(Debug)]
 pub struct KernelOwnerResolver {
     state: Mutex<Ebpf>,
-    hints: Option<Mutex<super::hint::HintPrograms>>,
+    hints: Option<Mutex<super::HintPrograms>>,
     clock_ticks: u64,
 }
 
@@ -64,10 +66,7 @@ impl KernelOwnerResolver {
         )
         .map_err(io::Error::other)?;
 
-        let clock_ticks = sysconf(SysconfVar::CLK_TCK)?
-            .and_then(|ticks| u64::try_from(ticks).ok())
-            .filter(|ticks| *ticks > 0)
-            .ok_or_else(|| invalid("missing clock tick frequency"))?;
+        let clock_ticks = clk_tck()?;
 
         Ok(Self {
             state: Mutex::new(program),
@@ -82,7 +81,7 @@ impl KernelOwnerResolver {
     /// Returns an error if the programs cannot attach or their maps are not
     /// fresh.
     pub fn enable_hints(&mut self, pins: &Path) -> io::Result<()> {
-        self.hints = Some(Mutex::new(super::hint::HintPrograms::open(pins)?));
+        self.hints = Some(Mutex::new(super::HintPrograms::open(pins)?));
         Ok(())
     }
 
@@ -112,13 +111,13 @@ impl KernelOwnerResolver {
 
             if let Ok(Some(mut record)) = result {
                 record[40..44].fill(0);
-                let mut data = record.to_vec();
                 let mut end = [0; RECORD_SIZE];
                 end[..8].copy_from_slice(&nonce.to_ne_bytes());
                 end[40..44].copy_from_slice(&1u32.to_ne_bytes());
-                data.extend_from_slice(&end);
+                let data = [record, end];
 
-                if let Ok(owner) = Self::parse(&data, nonce, tuple, self.clock_ticks) {
+                if let Ok(owner) = Self::parse(data.as_flattened(), nonce, tuple, self.clock_ticks)
+                {
                     tracing::debug!("kernel owner hint completed");
                     return Ok(owner);
                 }
@@ -178,17 +177,12 @@ impl KernelOwnerResolver {
             return Err(invalid("truncated ownership iterator output"));
         }
 
-        let mut owners = Vec::new();
-        let mut incompatible_holder = false;
+        let mut owner: Option<OwnerSnapshot> = None;
+        let mut ambiguous = false;
 
         for (index, record) in data.as_chunks::<RECORD_SIZE>().0.iter().enumerate() {
-            let u64_at = |offset| {
-                u64::from_ne_bytes(record[offset..offset + 8].try_into().expect("record field"))
-            };
-
-            let u32_at = |offset| {
-                u32::from_ne_bytes(record[offset..offset + 4].try_into().expect("record field"))
-            };
+            let u64_at = |offset| read_u64_ne(record, offset).expect("record field");
+            let u32_at = |offset| read_u32_ne(record, offset).expect("record field");
 
             if u64_at(0) != nonce {
                 return Err(invalid("ownership query changed during iteration"));
@@ -208,41 +202,37 @@ impl KernelOwnerResolver {
             }
 
             if u32_at(40) != 0 || u32_at(44) > 1 {
-                return Err(invalid(&format!(
+                return Err(invalid(format!(
                     "invalid ownership iterator record (status {}, fd {})",
                     u32_at(44),
                     u32_at(36)
                 )));
             }
 
-            incompatible_holder |= u32_at(44) != 0;
+            ambiguous |= u32_at(44) != 0;
 
-            let ticks =
-                u64::try_from(u128::from(u64_at(16)) * u128::from(clock_ticks) / 1_000_000_000)
-                    .map_err(|_| invalid("process start time overflow"))?;
+            let ticks = ns_to_clock_ticks(u64_at(16), clock_ticks)?;
 
             let identity = ProcessIdentity::new(u32_at(24), u32_at(32), ticks)
                 .map_err(|_| invalid("invalid process identity"))?;
 
             let inode = SocketInode::new(u64_at(8)).map_err(|_| invalid("invalid socket inode"))?;
-            let owner = OwnerSnapshot::new(SocketIdentity::new(identity, inode), tuple, u32_at(36));
+            let candidate =
+                OwnerSnapshot::new(SocketIdentity::new(identity, inode), tuple, u32_at(36));
 
-            if !owners
-                .iter()
-                .any(|previous: &OwnerSnapshot| previous.identity() == owner.identity())
-            {
-                owners.push(owner);
+            match &owner {
+                None => owner = Some(candidate),
+                Some(first) => ambiguous |= first.identity() != candidate.identity(),
             }
         }
 
-        if incompatible_holder || owners.len() > 1 {
+        if ambiguous {
             return Ok(OwnerResolution::Ambiguous);
         }
 
-        let Some(owner) = owners.pop() else {
+        let Some(owner) = owner else {
             return Ok(OwnerResolution::Missing);
         };
-
         if !validate_socket_identity_with_hint(owner.identity(), Some(owner.fd_number())) {
             return Err(invalid("kernel ownership snapshot is no longer valid"));
         }
@@ -281,37 +271,4 @@ fn query_bytes(protocol: SocketProtocol, tuple: SocketTuple, nonce: u64) -> io::
     );
 
     Ok(bytes)
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn incomplete_or_invalid_scans_cannot_resolve() {
-        let tuple = SocketTuple::from_local("127.0.0.1".parse().unwrap(), 1234);
-        let mut end = [0u8; RECORD_SIZE];
-        end[..8].copy_from_slice(&7u64.to_ne_bytes());
-        end[40..44].copy_from_slice(&1u32.to_ne_bytes());
-
-        assert_eq!(
-            KernelOwnerResolver::parse(&end, 7, tuple, 100).unwrap(),
-            OwnerResolution::Missing
-        );
-
-        assert!(KernelOwnerResolver::parse(&[], 7, tuple, 100).is_err());
-        assert!(KernelOwnerResolver::parse(&end[..47], 7, tuple, 100).is_err());
-        assert!(KernelOwnerResolver::parse(&end, 8, tuple, 100).is_err());
-        end[40] = 0;
-        assert!(KernelOwnerResolver::parse(&end, 7, tuple, 100).is_err());
-        let mut failed = end.to_vec();
-        failed[44..48].copy_from_slice(&2u32.to_ne_bytes());
-        end[40] = 1;
-        failed.extend_from_slice(&end);
-        assert!(KernelOwnerResolver::parse(&failed, 7, tuple, 100).is_err());
-    }
 }

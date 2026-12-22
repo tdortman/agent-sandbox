@@ -7,19 +7,13 @@ set -euo pipefail
 pin_root=@verdictMapDir@
 cgroup=/sys/fs/cgroup
 
-detach() {
-    local attach_type="$1"
-    local program="$2"
-    [[ -e "$pin_root/$program" ]] || return 0
-    bpftool cgroup detach "$cgroup" "$attach_type" pinned "$pin_root/$program" 2>/dev/null || true
-}
-
 cleanup() {
-    detach cgroup_inet4_connect asbx_gate_connect4
-    detach cgroup_inet6_connect asbx_gate_connect6
-    rm -f \
-        "$pin_root/asbx_gate_connect4" \
-        "$pin_root/asbx_gate_connect6"
+    local entry prog
+    for entry in cgroup_inet4_connect:asbx_gate_connect4 cgroup_inet6_connect:asbx_gate_connect6; do
+        prog="$pin_root/${entry#*:}"
+        [[ -e "$prog" ]] && bpftool cgroup detach "$cgroup" "${entry%%:*}" pinned "$prog" 2>/dev/null || true
+        rm -f "$prog"
+    done
     rm -f "$pin_root/verdicts" "$pin_root/namespace_state"
     rmdir "$pin_root" 2>/dev/null || true
 }
@@ -38,13 +32,6 @@ fail_soft() {
 
 cleanup
 mkdir -p "$pin_root" || fail_soft "cannot create pin directory $pin_root"
-
-if ! bpftool prog loadall @bpfObject@ "$pin_root" pinmaps "$pin_root"; then
-    fail_soft "bpftool prog loadall failed"
-fi
-if ! bpftool cgroup attach "$cgroup" cgroup_inet4_connect pinned "$pin_root/asbx_gate_connect4" multi; then
-    fail_soft "cgroup_inet4_connect attach failed"
-fi
-if ! bpftool cgroup attach "$cgroup" cgroup_inet6_connect pinned "$pin_root/asbx_gate_connect6" multi; then
-    fail_soft "cgroup_inet6_connect attach failed"
-fi
+bpftool prog loadall @bpfObject@ "$pin_root" pinmaps "$pin_root" || fail_soft "bpftool prog loadall failed"
+bpftool cgroup attach "$cgroup" cgroup_inet4_connect pinned "$pin_root/asbx_gate_connect4" multi || fail_soft "cgroup_inet4_connect attach failed"
+bpftool cgroup attach "$cgroup" cgroup_inet6_connect pinned "$pin_root/asbx_gate_connect6" multi || fail_soft "cgroup_inet6_connect attach failed"

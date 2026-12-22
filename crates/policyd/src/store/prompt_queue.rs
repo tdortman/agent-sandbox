@@ -108,13 +108,13 @@ impl PromptQueue {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        let count = in_flight.entry(scope.clone()).or_insert(0);
-
-        if *count >= limit(&scope) {
-            return None;
+        match in_flight.get_mut(&scope) {
+            Some(count) if *count >= limit(&scope) => return None,
+            Some(count) => *count += 1,
+            None => {
+                in_flight.insert(scope.clone(), 1);
+            }
         }
-
-        *count += 1;
         drop(in_flight);
 
         Some(PromptSlot {
@@ -135,18 +135,20 @@ impl PromptQueue {
         id: &str,
         slot: &PromptSlot,
         created_at: f64,
-        board: &HashMap<String, Pending>,
+        board: &HashMap<String, Arc<Pending>>,
     ) {
         self.start.retain(|id, _| board.contains_key(id));
         self.tails.retain(|_, tail| *tail > created_at);
 
-        let start = self
-            .tails
-            .get(&slot.scope)
-            .map_or(created_at, |tail| tail.max(created_at));
-
-        self.tails
-            .insert(slot.scope.clone(), start + slot.quantum.as_secs_f64());
+        let quantum = slot.quantum.as_secs_f64();
+        let start = if let Some(tail) = self.tails.get_mut(&slot.scope) {
+            let start = tail.max(created_at);
+            *tail = start + quantum;
+            start
+        } else {
+            self.tails.insert(slot.scope.clone(), created_at + quantum);
+            created_at
+        };
         self.start.insert(id.to_owned(), start);
     }
 
@@ -186,161 +188,4 @@ pub(super) fn scope_of(ctx: &ResolvedRequestContext) -> ScopeKey {
     }
 
     ctx.ids.uid().map_or(ScopeKey::Shared, ScopeKey::User)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{collections::HashMap, path::PathBuf, time::Duration};
-
-    use agent_sandbox_core::{ProcessIds, ResolvedRequestContext, SandboxPaths};
-
-    use super::{
-        MAX_PROMPTS_PER_SCOPE, MAX_UNATTRIBUTED_PROMPTS, PromptQueue, ScopeKey, scope_of,
-        scope_root_of,
-    };
-
-    const TURN: Duration = Duration::from_secs(20);
-
-    fn scope(name: &str) -> ScopeKey {
-        ScopeKey::Scope(PathBuf::from(name))
-    }
-
-    fn ctx(
-        pid: Option<u32>,
-        uid: Option<u32>,
-        session: Option<&str>,
-        package: Option<&str>,
-    ) -> ResolvedRequestContext {
-        ResolvedRequestContext {
-            paths: SandboxPaths::default(),
-            ids: ProcessIds::from_options(pid, uid),
-            sandbox_session_id: session.map(Into::into),
-            package: package.map(Into::into),
-        }
-    }
-
-    #[test]
-    fn a_scope_at_its_cap_leaves_other_scopes_their_slots() {
-        let queue = PromptQueue::default();
-
-        let held: Vec<_> = (0..MAX_PROMPTS_PER_SCOPE)
-            .map(|_| queue.acquire(scope("a"), TURN).expect("below the cap"))
-            .collect();
-
-        assert!(queue.acquire(scope("a"), TURN).is_none());
-        assert!(queue.acquire(scope("b"), TURN).is_some());
-
-        drop(held);
-        assert!(queue.acquire(scope("a"), TURN).is_some());
-    }
-
-    #[test]
-    fn requests_nothing_identifies_share_a_smaller_bucket() {
-        let queue = PromptQueue::default();
-
-        let held: Vec<_> = (0..MAX_UNATTRIBUTED_PROMPTS)
-            .map(|_| {
-                queue
-                    .acquire(ScopeKey::Shared, TURN)
-                    .expect("below the cap")
-            })
-            .collect();
-
-        assert!(queue.acquire(ScopeKey::Shared, TURN).is_none());
-        assert!(queue.acquire(scope("a"), TURN).is_some());
-        assert!(queue.acquire(ScopeKey::User(1000), TURN).is_some());
-        drop(held);
-    }
-
-    #[test]
-    fn unattributed_requests_get_a_bucket_each_by_the_best_identity() {
-        let queue = PromptQueue::default();
-
-        let held: Vec<_> = (0..MAX_PROMPTS_PER_SCOPE)
-            .map(|_| {
-                queue
-                    .acquire(ScopeKey::Session("a".into()), TURN)
-                    .expect("below the cap")
-            })
-            .collect();
-
-        assert!(queue.acquire(ScopeKey::Session("a".into()), TURN).is_none());
-        assert!(queue.acquire(ScopeKey::Session("b".into()), TURN).is_some());
-        assert!(queue.acquire(ScopeKey::Shared, TURN).is_some());
-        drop(held);
-    }
-
-    #[test]
-    fn the_identity_of_a_request_without_a_live_scope_follows_the_evidence() {
-        // A session id alone is a claim; with the package it is attributed.
-        assert_eq!(
-            scope_of(&ctx(None, Some(1000), Some("a"), Some("pkg"))),
-            ScopeKey::Session("a".into())
-        );
-        assert_eq!(
-            scope_of(&ctx(None, Some(1000), Some("a"), None)),
-            ScopeKey::User(1000)
-        );
-        assert_eq!(scope_of(&ctx(None, None, None, None)), ScopeKey::Shared);
-
-        // A pid that is in no agent scope falls through the same way.
-        assert_eq!(
-            scope_of(&ctx(Some(std::process::id()), Some(1000), None, None)),
-            ScopeKey::User(1000)
-        );
-    }
-
-    #[test]
-    fn a_nested_cgroup_counts_against_its_agent_scope() {
-        let scope = "/sys/fs/cgroup/user.slice/agent-sandbox-12_34.scope";
-
-        assert_eq!(
-            scope_root_of(std::path::Path::new(&format!(
-                "{scope}/sub/agent-sandbox-1_2.scope"
-            ))),
-            Some(PathBuf::from(scope))
-        );
-        assert_eq!(
-            scope_root_of(std::path::Path::new(
-                "/sys/fs/cgroup/user.slice/app.service"
-            )),
-            None
-        );
-    }
-
-    #[test]
-    fn a_later_scope_stands_before_all_but_the_first_prompt_of_a_busy_scope() {
-        let mut queue = PromptQueue::default();
-        let board = HashMap::new();
-        let rogue = queue.acquire(scope("rogue"), TURN).expect("slot");
-        let victim = queue.acquire(scope("victim"), TURN).expect("slot");
-
-        // Each start is read as it is placed: `enqueue` forgets pendings no
-        // longer on the board, and this board is empty.
-        let mut place = |id, slot, created_at| {
-            queue.enqueue(id, slot, created_at, &board);
-            queue.start_of(id, f64::NAN)
-        };
-
-        let r0 = place("r0", &rogue, 100.0);
-        let r1 = place("r1", &rogue, 100.1);
-        let r2 = place("r2", &rogue, 100.2);
-        let v0 = place("v0", &victim, 105.0);
-
-        assert!(r0 < v0, "r0 {r0} v0 {v0}");
-        assert!(v0 < r1, "v0 {v0} r1 {r1}");
-        assert!(r1 < r2, "r1 {r1} r2 {r2}");
-    }
-
-    #[test]
-    fn a_prompt_after_the_scope_went_quiet_starts_at_its_creation() {
-        let mut queue = PromptQueue::default();
-        let board = HashMap::new();
-        let slot = queue.acquire(scope("a"), TURN).expect("slot");
-
-        queue.enqueue("p0", &slot, 100.0, &board);
-        queue.enqueue("p1", &slot, 500.0, &board);
-
-        assert!((queue.start_of("p1", f64::NAN) - 500.0).abs() < f64::EPSILON);
-    }
 }

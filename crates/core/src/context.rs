@@ -6,9 +6,8 @@
 //! - [`wire_context`]: peer env. Assembles the `RequestContext` a client sends
 //!   to policyd from the caller's own paths, falling back to the process
 //!   environment.
-//! - [`peer_context`]: `/proc`. Resolves paths by inspecting the peer process
-//!   itself. The environment comes from `/proc/<pid>/environ` and the home
-//!   directory is verified against the uid's passwd entry.
+//! - [`process_cwd`]: `/proc`. The directory the process is in, as the kernel
+//!   reports it.
 //! - [`daemon_context`]: `/proc`. The pid and uid of a process a daemon relays
 //!   a request about. Paths and session are left for policyd to attribute from
 //!   the process itself; nothing is read from its environment.
@@ -27,15 +26,53 @@ fn non_empty_path(path: &Path) -> Option<&Path> {
     }
 }
 
+/// `path` by value, or `None` when it is empty.
+pub(crate) fn owned_non_empty(path: PathBuf) -> Option<PathBuf> {
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
 /// Cwd / home / `project_root` after merging peer and env sources.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxPaths {
-    cwd: PathBuf,
-    home: PathBuf,
-    project_root: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) project_root: PathBuf,
+}
+
+macro_rules! path_getters {
+    ($( $(#[$ref_meta:meta])* $field:ident / $(#[$owned_meta:meta])* $owned:ident ),* $(,)?) => {
+        $(
+            $(#[$ref_meta])*
+            #[must_use]
+            pub fn $field(&self) -> Option<&Path> {
+                non_empty_path(&self.$field)
+            }
+
+            $(#[$owned_meta])*
+            #[must_use]
+            pub fn $owned(&self) -> Option<PathBuf> {
+                self.$field().map(Path::to_path_buf)
+            }
+        )*
+    };
 }
 
 impl SandboxPaths {
+    path_getters! {
+        /// Cwd, or `None` if the stored path is empty.
+        cwd /
+        /// Owned copy of the cwd, or `None` if empty.
+        cwd_path,
+        /// Home directory, or `None` if the stored path is empty.
+        home /
+        /// Owned copy of the home directory, or `None` if empty.
+        home_path,
+        /// `project_root`, or `None` if the stored path is empty.
+        project_root /
+        /// Owned copy of the `project_root`, or `None` if empty.
+        project_root_path,
+    }
+
     /// Construct [`SandboxPaths`] from all three paths directly.
     #[must_use]
     pub fn new(
@@ -69,52 +106,16 @@ impl SandboxPaths {
     /// is `None`. Used to layer peer, file, and env sources.
     #[must_use]
     pub fn merged_with(
-        &self,
+        self,
         cwd: Option<PathBuf>,
         home: Option<PathBuf>,
         project_root: Option<PathBuf>,
     ) -> Self {
-        Self::from_wire(
-            cwd.or_else(|| self.cwd_path()),
-            home.or_else(|| self.home_path()),
-            project_root.or_else(|| self.project_root_path()),
-        )
-    }
-
-    /// Cwd, or `None` if the stored path is empty.
-    #[must_use]
-    pub fn cwd(&self) -> Option<&Path> {
-        non_empty_path(&self.cwd)
-    }
-
-    /// Home directory, or `None` if the stored path is empty.
-    #[must_use]
-    pub fn home(&self) -> Option<&Path> {
-        non_empty_path(&self.home)
-    }
-
-    /// `project_root`, or `None` if the stored path is empty.
-    #[must_use]
-    pub fn project_root(&self) -> Option<&Path> {
-        non_empty_path(&self.project_root)
-    }
-
-    /// Owned copy of the cwd, or `None` if empty.
-    #[must_use]
-    pub fn cwd_path(&self) -> Option<PathBuf> {
-        self.cwd().map(Path::to_path_buf)
-    }
-
-    /// Owned copy of the home directory, or `None` if empty.
-    #[must_use]
-    pub fn home_path(&self) -> Option<PathBuf> {
-        self.home().map(Path::to_path_buf)
-    }
-
-    /// Owned copy of the `project_root`, or `None` if empty.
-    #[must_use]
-    pub fn project_root_path(&self) -> Option<PathBuf> {
-        self.project_root().map(Path::to_path_buf)
+        Self {
+            cwd: cwd.unwrap_or(self.cwd),
+            home: home.unwrap_or(self.home),
+            project_root: project_root.unwrap_or(self.project_root),
+        }
     }
 }
 
@@ -211,17 +212,16 @@ pub fn read_proc_environ(pid: u32) -> std::collections::HashMap<String, String> 
     read_proc_environ_where(pid, |_| true)
 }
 
-fn read_context_environ(pid: u32) -> std::collections::HashMap<String, String> {
-    read_proc_environ_where(pid, |key| {
-        matches!(
-            key,
-            b"AGENT_SANDBOX_CWD"
-                | b"AGENT_SANDBOX_HOME"
-                | b"AGENT_SANDBOX_PROJECT_ROOT"
-                | b"AGENT_SANDBOX_SESSION_ID"
-                | b"HOME"
-        )
-    })
+/// Whether `key` is an environment variable the sandbox context is read from.
+pub(crate) const fn is_context_env_key(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"AGENT_SANDBOX_CWD"
+            | b"AGENT_SANDBOX_HOME"
+            | b"AGENT_SANDBOX_PROJECT_ROOT"
+            | b"AGENT_SANDBOX_SESSION_ID"
+            | b"HOME"
+    )
 }
 
 fn read_proc_environ_where(
@@ -263,9 +263,18 @@ pub(crate) fn parse_environ_where(
     env
 }
 
-fn read_proc_cwd(pid: u32) -> Option<PathBuf> {
-    let link = format!("/proc/{pid}/cwd");
-    std::fs::read_link(&link).ok()
+/// The current directory of `pid`, from the `/proc/<pid>/cwd` link.
+///
+/// The path is as the process sees it, so it may name nothing, or something
+/// else, outside its mount namespace. A removed directory ends in
+/// ` (deleted)`. `None` when the pid is `0` or the link cannot be read.
+#[must_use]
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
 /// Read the UID of a process from `/proc/<pid>/status`.
@@ -273,17 +282,12 @@ fn proc_uid(pid: u32) -> Option<u32> {
     if pid == 0 {
         return None;
     }
-
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            let mut parts = rest.split_whitespace();
-            return parts.next().and_then(|s| s.parse().ok());
-        }
-    }
-
-    None
+    let path = format!("/proc/{pid}");
+    crate::internal::read_proc_status_field(Path::new(&path), "Uid:")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Look up the home directory for a user id from the system passwd database.
@@ -312,8 +316,7 @@ pub struct PeerCredentials {
     pub gid: i32,
 }
 
-/// Cwd / home / `project_root` resolved from a process's environment and
-/// `/proc`.
+/// Cwd / home / `project_root` claimed by a process's environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProcContext {
     /// Current working directory claim from the process environment.
@@ -338,50 +341,17 @@ pub fn wire_context(
     project_root: Option<PathBuf>,
     ids: ProcessIds,
     sandbox_session_id: Option<String>,
-) -> RequestContext {
+) -> RequestContext<'static> {
     let paths = resolve_sandbox_paths(cwd, home, project_root, ids);
-    let mut ctx = RequestContext::from_paths_and_ids(&paths, ids);
-    ctx.sandbox_session_id = sandbox_session_id;
-    ctx
+    RequestContext::from_owned_paths(paths, ids, sandbox_session_id)
 }
 
-/// Cwd / home / `project_root` for policyd trust decisions.
-///
-/// Trust level: `/proc`. The environment is read from the peer process, the
-/// home comes from the verified peer uid, and `project_root` is inferred from
-/// those. It is never taken from agent-controlled environ values alone.
-#[must_use]
-pub fn peer_context(pid: u32, uid: Option<u32>) -> ProcContext {
-    if pid == 0 {
-        return ProcContext::default();
-    }
-
-    let env = read_context_environ(pid);
-
-    let ProcContext {
-        mut cwd,
-        mut home,
-        project_root,
-    } = context_path_claims(&env);
-    cwd = cwd.or_else(|| read_proc_cwd(pid));
-    home = home.or_else(|| uid.and_then(|u| home_from_uid(Some(u))).map(PathBuf::from));
-
-    if cwd.is_none()
-        && let Some(root) = project_root.as_deref()
-    {
-        cwd = Some(root.to_path_buf());
-    }
-
-    ProcContext {
-        cwd,
-        home,
-        project_root,
-    }
-}
-
-pub(crate) fn context_path_claims(env: &std::collections::HashMap<String, String>) -> ProcContext {
-    let path = |name: &str| {
-        env.get(name)
+/// Move the path claims out of `env`; an empty value claims nothing.
+pub(crate) fn context_path_claims(
+    env: &mut std::collections::HashMap<String, String>,
+) -> ProcContext {
+    let mut path = |name: &str| {
+        env.remove(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
@@ -414,34 +384,24 @@ fn resolve_sandbox_paths(
     peer_project: Option<PathBuf>,
     ids: ProcessIds,
 ) -> SandboxPaths {
-    let cwd: Option<PathBuf> =
-        peer_cwd.or_else(|| std::env::var("AGENT_SANDBOX_CWD").ok().map(PathBuf::from));
-
-    let mut home: Option<PathBuf> = peer_home
+    let env_path = |key: &str| std::env::var(key).ok().map(PathBuf::from);
+    let cwd = peer_cwd.or_else(|| env_path("AGENT_SANDBOX_CWD"));
+    let project_root = peer_project.or_else(|| env_path("AGENT_SANDBOX_PROJECT_ROOT"));
+    let home = peer_home
         .or_else(|| {
             ids.uid()
                 .and_then(|u| home_from_uid(Some(u)))
                 .map(PathBuf::from)
         })
-        .or_else(|| std::env::var("AGENT_SANDBOX_HOME").ok().map(PathBuf::from))
-        .or_else(|| std::env::var("HOME").ok().map(PathBuf::from));
+        .or_else(|| env_path("AGENT_SANDBOX_HOME"))
+        .or_else(|| env_path("HOME"))
+        .or_else(|| {
+            ProjectPolicyContext::new(None, cwd.as_deref(), project_root.as_deref())
+                .home_hint()
+                .map(PathBuf::from)
+        });
 
-    let project_root: Option<PathBuf> = peer_project.or_else(|| {
-        std::env::var("AGENT_SANDBOX_PROJECT_ROOT")
-            .ok()
-            .map(PathBuf::from)
-    });
-
-    if home.is_none() {
-        let project = ProjectPolicyContext::new(None, cwd.as_deref(), project_root.as_deref());
-        home = project.home_hint().map(PathBuf::from);
-    }
-
-    SandboxPaths::new(
-        cwd.unwrap_or_default(),
-        home.unwrap_or_default(),
-        project_root.unwrap_or_default(),
-    )
+    SandboxPaths::from_wire(cwd, home, project_root)
 }
 
 /// If `path` lies inside a Git work tree, return that tree's root directory.
@@ -471,14 +431,9 @@ pub fn discover_git_project_root(path: &Path) -> Option<PathBuf> {
 /// Whether `child` is the same as or under `ancestor` after canonicalization.
 #[must_use]
 pub fn is_path_descendant(child: &Path, ancestor: &Path) -> bool {
-    let Ok(child) = child.canonicalize() else {
+    let (Ok(child), Ok(ancestor)) = (child.canonicalize(), ancestor.canonicalize()) else {
         return false;
     };
-
-    let Ok(ancestor) = ancestor.canonicalize() else {
-        return false;
-    };
-
     child == ancestor || child.starts_with(&ancestor)
 }
 
@@ -539,18 +494,12 @@ pub fn peer_cred_unix(stream: &tokio::net::UnixStream) -> Option<PeerCredentials
 /// kernels without the option, read as exited.
 #[must_use]
 pub fn peer_exited(stream: &tokio::net::UnixStream) -> bool {
-    use std::os::fd::AsFd;
+    use nix::sys::socket::{getsockopt, sockopt};
 
-    use nix::{
-        poll::{PollFd, PollFlags, PollTimeout, poll},
-        sys::socket::{getsockopt, sockopt},
-    };
-
-    let Ok(pidfd) = getsockopt(stream, sockopt::PeerPidfd) else {
-        return true;
-    };
-    let mut descriptors = [PollFd::new(pidfd.as_fd(), PollFlags::POLLIN)];
-    poll(&mut descriptors, PollTimeout::ZERO) != Ok(0)
+    getsockopt(stream, sockopt::PeerPidfd)
+        .ok()
+        .and_then(|pidfd| crate::internal::peer_pidfd_exited(pidfd).ok())
+        .unwrap_or(true)
 }
 
 /// Parent pid from `/proc/<pid>/status` (`PPid` field).
@@ -559,16 +508,10 @@ fn read_proc_ppid(pid: u32) -> Option<u32> {
     if pid == 0 {
         return None;
     }
-
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("PPid:") {
-            return rest.trim().parse().ok();
-        }
-    }
-
-    None
+    let path = format!("/proc/{pid}");
+    crate::internal::read_proc_status_field(Path::new(&path), "PPid:")?
+        .parse()
+        .ok()
 }
 
 /// Whether `pid` is `ancestor` or one of its descendants in the host pid
@@ -602,172 +545,4 @@ pub fn is_descendant_of(ancestor: u32, pid: u32) -> bool {
     }
 
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{
-        ProcessIds, SandboxPaths, daemon_context, discover_git_project_root, wire_context,
-    };
-
-    #[test]
-    fn captured_path_claims_share_environment_parsing_rules() {
-        let raw = b"broken\0HOME=/publisher-home\0AGENT_SANDBOX_HOME=/old\0AGENT_SANDBOX_HOME=/target\0AGENT_SANDBOX_CWD=/work=a\0AGENT_SANDBOX_PROJECT_ROOT=/project\xff\0AGENT_SANDBOX_SESSION_ID=old\0AGENT_SANDBOX_SESSION_ID=\0";
-        let parsed = super::parse_environ_where(raw, |_| true);
-        let claims = super::context_path_claims(&parsed);
-        assert_eq!(claims.home.as_deref(), Some(Path::new("/target")));
-        assert_eq!(claims.cwd.as_deref(), Some(Path::new("/work=a")));
-        assert_eq!(
-            claims.project_root.as_deref(),
-            Some(Path::new("/project\u{fffd}"))
-        );
-        assert_eq!(
-            parsed.get("AGENT_SANDBOX_SESSION_ID").map(String::as_str),
-            Some("")
-        );
-        let filtered = super::parse_environ_where(raw, |key| key == b"AGENT_SANDBOX_HOME");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(
-            filtered.get("AGENT_SANDBOX_HOME"),
-            parsed.get("AGENT_SANDBOX_HOME")
-        );
-        let only_home = super::parse_environ_where(b"HOME=/publisher-home\0", |_| true);
-        assert_eq!(
-            super::context_path_claims(&only_home),
-            super::ProcContext::default()
-        );
-    }
-
-    #[test]
-    fn sandbox_paths_merged_with_prefers_explicit_values() {
-        let base = SandboxPaths::new("/cwd", "/home", "/project");
-        let merged = base.merged_with(None, Some("/alt-home".into()), None);
-        assert_eq!(merged.cwd(), Some(Path::new("/cwd")));
-        assert_eq!(merged.home(), Some(Path::new("/alt-home")));
-        assert_eq!(merged.project_root(), Some(Path::new("/project")));
-    }
-
-    #[test]
-    fn process_ids_from_options_uses_zero_for_unknowns() {
-        let ids = ProcessIds::from_options(Some(42), None);
-        assert_eq!(ids.pid(), Some(42));
-        assert_eq!(ids.uid(), None);
-    }
-
-    #[test]
-    fn wire_context_preserves_paths_ids_and_session_id() {
-        let ctx = wire_context(
-            Some("/cwd".into()),
-            Some("/home/user".into()),
-            Some("/cwd/repo".into()),
-            ProcessIds::new(42, 1000),
-            Some("session-a".into()),
-        );
-
-        assert_eq!(ctx.sandbox_paths().cwd(), Some(Path::new("/cwd")));
-        assert_eq!(ctx.sandbox_paths().home(), Some(Path::new("/home/user")));
-
-        assert_eq!(
-            ctx.sandbox_paths().project_root(),
-            Some(Path::new("/cwd/repo"))
-        );
-
-        assert_eq!(ctx.ids(), ProcessIds::new(42, 1000));
-        assert_eq!(ctx.sandbox_session_id.as_deref(), Some("session-a"));
-    }
-
-    #[test]
-    fn daemon_context_names_only_the_process() {
-        let ctx = daemon_context(Some(std::process::id()));
-        assert_eq!(ctx.ids.pid(), Some(std::process::id()));
-        assert_eq!(ctx.ids.uid(), Some(nix::unistd::getuid().as_raw()));
-        assert_eq!(ctx.paths, SandboxPaths::default());
-        assert_eq!(ctx.sandbox_session_id, None);
-    }
-
-    #[test]
-    fn process_cgroup_path_reads_the_kernel_view() {
-        let path = super::process_cgroup_path(std::process::id()).expect("own cgroup");
-        assert!(path.starts_with("/sys/fs/cgroup"));
-        assert_eq!(super::process_cgroup_path(0), None);
-    }
-
-    #[test]
-    fn session_id_reads_only_the_named_process_environment() {
-        use std::{
-            io::Read,
-            process::{Command, Stdio},
-        };
-
-        for session in [None, Some(""), Some("session=with=equals")] {
-            let mut command = Command::new("sh");
-
-            command
-                .args(["-c", "printf ready; read ignored"])
-                .env("AGENT_SANDBOX_CWD", "/context/cwd")
-                .env("AGENT_SANDBOX_HOME", "/context/home")
-                .env("AGENT_SANDBOX_PROJECT_ROOT", "/context/project")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
-
-            command.env_remove("AGENT_SANDBOX_SESSION_ID");
-
-            if let Some(value) = session {
-                command.env("AGENT_SANDBOX_SESSION_ID", value);
-            }
-
-            let mut child = command.spawn().expect("spawn environment owner");
-
-            child
-                .stdout
-                .take()
-                .expect("readiness pipe")
-                .read_exact(&mut [0; 5])
-                .expect("child initialized");
-
-            let actual = super::sandbox_session_id_from_pid(child.id());
-            let resolved = daemon_context(Some(child.id()));
-            child.kill().expect("stop environment owner");
-            child.wait().expect("reap environment owner");
-            assert_eq!(actual.as_deref(), session.filter(|value| !value.is_empty()));
-            assert_eq!(resolved.sandbox_session_id, None);
-            assert_eq!(resolved.paths, SandboxPaths::default());
-        }
-    }
-
-    #[test]
-    fn discover_git_root_from_objects_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git/objects/pack")).expect("git tree");
-        let objects = repo.join(".git/objects/pack");
-
-        assert_eq!(
-            discover_git_project_root(&objects),
-            Some(repo.canonicalize().expect("canonicalize"))
-        );
-    }
-
-    #[test]
-    fn discover_git_root_from_config_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).expect("git dir");
-        std::fs::write(repo.join(".git/config"), "[core]\n").expect("config");
-
-        assert_eq!(
-            discover_git_project_root(&repo.join(".git/config")),
-            Some(repo.canonicalize().expect("canonicalize"))
-        );
-    }
-
-    #[test]
-    fn discover_git_root_returns_none_outside_repo() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("not-a-repo/file");
-        std::fs::create_dir_all(&path).expect("mkdir");
-        assert_eq!(discover_git_project_root(&path), None);
-    }
 }

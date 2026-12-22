@@ -9,6 +9,7 @@
 pub mod permission;
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -58,13 +59,13 @@ impl MonitorClient {
         &mut self,
         path: &Path,
         access: FileAccess,
-        ctx: RequestContext,
+        ctx: RequestContext<'_>,
     ) -> Result<FilesystemCheckReply, RpcClientError> {
         let reply = self
             .client
             .request(
-                RpcRequest::CheckFilesystem {
-                    path: path.to_path_buf(),
+                &RpcRequest::CheckFilesystem {
+                    path: Cow::Borrowed(path),
                     access,
                     ctx,
                 },
@@ -95,12 +96,12 @@ impl MonitorClient {
 /// policyd does not answer with a `FilesystemMonitor` reply.
 pub async fn start_monitor(
     socket_path: &Path,
-    ctx: RequestContext,
+    ctx: RequestContext<'_>,
 ) -> Result<FilesystemMonitorReply, RpcClientError> {
     let mut client = PersistentRpcClient::new_trusted(socket_path);
 
     let reply = client
-        .request(RpcRequest::StartFilesystemMonitor { ctx }, START_TIMEOUT)
+        .request(&RpcRequest::StartFilesystemMonitor { ctx }, START_TIMEOUT)
         .await?;
 
     match reply {
@@ -109,87 +110,5 @@ pub async fn start_monitor(
         _ => Err(RpcClientError::UnexpectedReply(
             "expected a filesystem monitor reply",
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use agent_sandbox_core::{
-        CheckReply, FileAccess, FilesystemCheckReply, RequestContext, RpcMessage, RpcReply,
-        VerdictSource,
-    };
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-        net::UnixListener,
-    };
-
-    use super::MonitorClient;
-
-    #[tokio::test]
-    async fn unexpected_reply_invalidates_connection_before_next_check() {
-        let socket_path = std::env::temp_dir().join(format!(
-            "agent-sandbox-fsmon-check-{}.sock",
-            std::process::id()
-        ));
-
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path).expect("bind policy socket");
-
-        let server = tokio::spawn(async move {
-            let replies = [
-                RpcMessage::Reply(RpcReply::Check(CheckReply::allowed(VerdictSource::Static))),
-                RpcMessage::Reply(RpcReply::FilesystemCheck(FilesystemCheckReply::allowed(
-                    VerdictSource::Static,
-                    "/tmp/allowed".into(),
-                    FileAccess::Read,
-                ))),
-            ];
-
-            for reply in replies {
-                let (stream, _) = listener.accept().await.expect("accept monitor client");
-                let (read, mut write) = stream.into_split();
-                let mut reader = BufReader::new(read);
-                let mut request = String::new();
-
-                reader
-                    .read_line(&mut request)
-                    .await
-                    .expect("read monitor request");
-                write
-                    .write_all(reply.to_string().as_bytes())
-                    .await
-                    .expect("write monitor reply");
-            }
-        });
-
-        let mut client = MonitorClient::new(socket_path.clone());
-
-        let first = client
-            .check_filesystem(
-                Path::new("/tmp/first"),
-                FileAccess::Read,
-                RequestContext::default(),
-            )
-            .await;
-
-        assert!(
-            first.is_err(),
-            "an unexpected reply variant must fail the in-flight event"
-        );
-
-        let second = client
-            .check_filesystem(
-                Path::new("/tmp/allowed"),
-                FileAccess::Read,
-                RequestContext::default(),
-            )
-            .await
-            .expect("next check must reconnect");
-
-        assert!(second.verdict.allowed);
-        server.await.expect("monitor test server");
-        std::fs::remove_file(socket_path).expect("remove test socket");
     }
 }

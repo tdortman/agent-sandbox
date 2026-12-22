@@ -68,7 +68,6 @@
     };
 
   inputs = {
-    jail-nix.url = "sourcehut:~alexdavid/jail.nix";
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     pedantix = {

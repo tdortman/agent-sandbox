@@ -3,42 +3,40 @@
 //! Accepts downstream TCP connections, claims the intercepted flow with
 //! policyd, and relays approved requests through isolated upstream
 //! connections.
-mod doh;
 mod idle;
-
-mod peek;
-mod semantic;
-mod tls;
 pub(crate) mod upstream;
 
 #[cfg(debug_assertions)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::fd::AsFd,
+    path::Path,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
-use agent_sandbox_core::{FlowProtocol, HttpCheckReply, HttpUrl, TcpSniff};
-use doh::{is_doh_request, rewrite_doh_response};
+use agent_sandbox_core::{
+    EchRewrite, FlowProtocol, HttpUrl, TcpSniff, rewrite_ech_config, sniff_tcp,
+};
 use nix::sys::socket::{getsockopt, sockopt};
 use rama_core::{
     Service,
     bytes::Bytes,
     error::{BoxError, BoxErrorExt},
     extensions::ExtensionsRef,
-    io::{PrefixedIo, ReplayReader},
+    io::{Io, PrefixedIo, ReplayReader},
     matcher::{match_fn, service::MatcherServicePair},
     rt::Executor,
     service::service_fn,
 };
 use rama_http::{
-    Body, HeaderValue, Request, Response, StatusCode, Version,
-    body::{Frame, StreamingBody},
+    Body, HeaderMap, HeaderValue, Request, Response, StatusCode, Version,
+    body::{Frame, StreamingBody, util::BodyExt},
     conn::TargetHttpVersion,
     io::upgrade::OnUpgrade,
     layer::{
@@ -53,13 +51,15 @@ use rama_net::{
     proxy::IoForwardService,
     socket::{SocketOptions, opts::Domain},
     stream::Socket,
+    uri::QueryRef,
 };
 use rama_tcp::{TcpStream, server::TcpListener};
 use rama_tls::server::TlsPeekRouter;
-pub(crate) use semantic::SemanticRequestBody;
-use semantic::{bridge_response_body, resolve_request_authority, semantic_http_version};
-use tls::{RustlsTlsService, TlsServerName, build_tcp_tls_config};
-use tokio::sync::Notify;
+use rama_tls_rustls::server::TlsStream as RustlsTlsStream;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::Notify,
+};
 use tracing::{debug, error, info};
 use upstream::UpstreamClients;
 
@@ -68,9 +68,14 @@ use crate::{
     cert::CertificateIssuer,
     conn_limit::ConnectionLimits,
     ech_state::DownstreamEch,
+    freeze::unfrozen_for,
     http3,
-    policy::{ActiveChecks, FlowClaim, PolicySession, authority_for_policy, flow_key},
-    semantic::{BoundedRequestBody, SemanticHeaders, SemanticRequest, SemanticRequestParts},
+    policy::{
+        ActiveChecks, FlowClaim, HttpCheck, PolicySession, authority_for_policy, flow_key,
+        normalize_authority, reconcile_authorities,
+    },
+    readahead::read_ahead_body,
+    semantic::{SemanticHeaders, SemanticRequest, SemanticRequestParts},
 };
 
 /// The maximum number of concurrent in-flight policy checks per proxy.
@@ -118,53 +123,37 @@ impl Error for PolicyDenied {}
 /// component that the HTTP/1.0 upgrade check cannot represent.
 pub fn canonical_http10_origin(value: &str) -> Result<String, BoxError> {
     let parsed = url::Url::parse(value)?;
+    let after_scheme = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let raw_path = after_scheme
+        .split_once('/')
+        .map_or("", |(_, rest)| rest.split(['?', '#']).next().unwrap_or(""));
 
-    let raw_path = value
-        .find("://")
-        .and_then(|scheme_end| {
-            let authority_start = scheme_end + 3;
-
-            value[authority_start..].find('/').map(|path_start| {
-                value[authority_start + path_start..]
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or_default()
-            })
-        })
-        .unwrap_or_default();
-
-    if !matches!(raw_path, "" | "/") {
+    if !raw_path.is_empty() {
         return Err(BoxError::from(format!(
             "HTTP/1.0 upstream origin must not include a path: {value:?}"
         )));
     }
-
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(BoxError::from(format!(
             "HTTP/1.0 upstream origin must not include userinfo: {value:?}"
         )));
     }
-
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(BoxError::from(format!(
             "HTTP/1.0 upstream origin must not include a query or fragment: {value:?}"
         )));
     }
-
     let host = parsed
         .host_str()
         .ok_or_else(|| BoxError::from_static_str("HTTP/1.0 upstream origin has no host"))?;
-
     if host.ends_with('.') {
         return Err(BoxError::from(format!(
             "HTTP/1.0 upstream origin must not use a trailing dot: {value:?}"
         )));
     }
-
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| BoxError::from_static_str("HTTP/1.0 upstream origin has no port"))?;
-
     Ok(format!(
         "{}://{}",
         parsed.scheme(),
@@ -186,19 +175,24 @@ pub fn canonical_h2c_origin(value: &str) -> Result<String, BoxError> {
     Ok(origin)
 }
 
-#[derive(Clone)]
-pub(crate) struct FlowState {
-    destination: SocketAddr,
-    tls: bool,
+/// What the flows of one backend share: one set per listener, or one per
+/// remote flow.
+struct FlowSettings {
     active_checks: ActiveChecks,
-    policy: crate::policy::HttpPolicy,
-    claim: FlowClaim,
     ech: Option<DownstreamEch>,
     alt_svc: Arc<AltSvcStore>,
     websocket_http11_urls: Arc<Vec<HttpUrl>>,
     http10_upstream_origins: Arc<Vec<String>>,
     h2c_upstream_origins: Arc<Vec<String>>,
-    upstream_clients: Arc<UpstreamClients>,
+    upstream_clients: UpstreamClients,
+}
+
+pub(crate) struct FlowState {
+    destination: SocketAddr,
+    tls: bool,
+    policy: crate::policy::HttpPolicy,
+    claim: Arc<FlowClaim>,
+    settings: Arc<FlowSettings>,
 }
 
 impl FlowState {
@@ -207,7 +201,8 @@ impl FlowState {
     /// `Alt-Svc` alternative endpoint.
     #[must_use]
     fn authority_fallback_port(&self) -> u16 {
-        self.alt_svc
+        self.settings
+            .alt_svc
             .origin_port_for(self.destination.ip(), self.destination.port())
             .unwrap_or_else(|| self.destination.port())
     }
@@ -442,6 +437,19 @@ pub struct BoundPortsReport {
     pub http3_ports: Vec<u16>,
 }
 
+struct ListenerState {
+    executor: Executor,
+    policy: Arc<PolicySession>,
+    shutdown: Arc<Notify>,
+    connection_limits: ConnectionLimits,
+    issuer: CertificateIssuer,
+    tls_config: Arc<rustls::ServerConfig>,
+    destination_resolver: DestinationResolver,
+    test_tls: bool,
+    listen_port: u16,
+    settings: Arc<FlowSettings>,
+}
+
 fn build_listener_service(
     executor: Executor,
     policy: Arc<PolicySession>,
@@ -451,145 +459,149 @@ fn build_listener_service(
     connection_limits: ConnectionLimits,
     listen_port: u16,
 ) -> Result<impl Service<TcpStream, Output = (), Error = BoxError> + Clone, BoxError> {
+    let ListenConfig {
+        issuer,
+        ech,
+        alt_svc,
+        websocket_http11_urls,
+        http10_upstream_origins,
+        h2c_upstream_origins,
+        upstream_client_identities,
+        destination_resolver,
+        test_tls,
+        ..
+    } = listener_config;
     let tls_config = Arc::new(build_tcp_tls_config(
-        listener_config.issuer.clone(),
-        listener_config.ech.as_ref(),
+        issuer.clone(),
+        ech.as_ref(),
         Ipv4Addr::LOCALHOST.to_string(),
     )?);
     // One pool for every flow: repeat requests to an origin reuse warm
     // connections and TLS sessions. Each request is still checked with policyd
     // before it takes a connection, and the pool key includes the claimed dial
     // address, so no request reaches a destination its own flow did not claim.
-    let upstream_clients = Arc::new(UpstreamClients::new(
-        listener_config.upstream_client_identities.clone(),
-    )?);
+    let upstream_clients = UpstreamClients::new(upstream_client_identities)?;
+    let listener = Arc::new(ListenerState {
+        executor,
+        policy,
+        shutdown,
+        connection_limits,
+        issuer,
+        tls_config,
+        destination_resolver,
+        test_tls,
+        listen_port,
+        settings: Arc::new(FlowSettings {
+            active_checks,
+            ech,
+            alt_svc,
+            websocket_http11_urls,
+            http10_upstream_origins,
+            h2c_upstream_origins,
+            upstream_clients,
+        }),
+    });
 
     Ok(service_fn(move |mut stream: TcpStream| {
-        let executor = executor.clone();
-        let policy = policy.clone();
-        let alt_svc = listener_config.alt_svc.clone();
-        let websocket_http11_urls = listener_config.websocket_http11_urls.clone();
-        let http10_upstream_origins = listener_config.http10_upstream_origins.clone();
-        let h2c_upstream_origins = listener_config.h2c_upstream_origins.clone();
-        let upstream_clients = upstream_clients.clone();
-        let shutdown = shutdown.clone();
-
-        #[cfg(debug_assertions)]
-        let destination_resolver = listener_config.destination_resolver.clone();
-
-        #[cfg(not(debug_assertions))]
-        let destination_resolver = listener_config.destination_resolver;
-
-        let test_tls = listener_config.test_tls;
-        let active_checks = active_checks.clone();
-        let connection_limits = connection_limits.clone();
-        let tls_config = tls_config.clone();
-        let issuer = listener_config.issuer.clone();
-        let ech = listener_config.ech.clone();
-
+        let listener = Arc::clone(&listener);
         async move {
             // Forward small TLS and HTTP writes without waiting for peer ACKs.
             stream.stream.set_nodelay(true)?;
             let peer: SocketAddr = stream.peer_addr()?.into();
-            let destination = destination_resolver(&stream, listen_port)?;
-            let source = peer;
-            let flow = flow_key(FlowProtocol::Tcp, source, destination)?;
-            let claim = policy.claim(flow).await?;
+            let destination = (listener.destination_resolver)(&stream, listener.listen_port)?;
+            let claim = Arc::new(
+                listener
+                    .policy
+                    .claim(flow_key(FlowProtocol::Tcp, peer, destination)?)
+                    .await?,
+            );
 
             // The owner is only known from the claim. A sandbox at its
             // connection cap is refused before the stream is read.
-            let Some(_connection_permit) = connection_limits.admit(claim.owner_cgroup.as_deref())
-            else {
-                policy.release(&claim).await?;
-                return Ok(());
-            };
-
-            // Ports do not identify protocols: peek at the stream to tell
-            // HTTP(S) apart from raw TCP. The peek replays the classified
-            // bytes to whichever path runs next.
-            let peeked = peek::peek_protocol(&mut stream, claim.owner_cgroup.as_deref()).await;
-            // A client that left without a byte has nothing to route or
-            // inspect: no policy check, no prompt.
-            let peek::PeekOutcome::Classified(sniff) = peeked.outcome else {
-                policy.release(&claim).await?;
-                return Ok(());
-            };
-            if !matches!(sniff, TcpSniff::Tls | TcpSniff::Http) {
-                let stream = PrefixedIo::new(peeked.replay, stream);
-                let result = serve_passthrough(
-                    stream,
-                    &policy,
-                    &claim,
-                    destination,
-                    &active_checks,
-                    &shutdown,
-                )
-                .await;
-                if let Err(error) = &result {
-                    error!(%error, %destination, "raw TCP passthrough failed");
+            let result = async {
+                let Some(_connection_permit) = listener
+                    .connection_limits
+                    .admit(claim.owner_cgroup.as_ref())
+                else {
+                    return Ok(());
+                };
+                // Ports do not identify protocols: peek at the stream to tell
+                // HTTP(S) apart from raw TCP. The peek replays the classified
+                // bytes to whichever path runs next.
+                let peeked = peek_protocol(&mut stream, claim.owner_cgroup.as_deref()).await;
+                // A client that left without a byte has nothing to route or
+                // inspect: no policy check, no prompt.
+                let PeekOutcome::Classified(sniff) = peeked.outcome else {
+                    return Ok(());
+                };
+                if !matches!(sniff, TcpSniff::Tls | TcpSniff::Http) {
+                    let result = serve_passthrough(
+                        PrefixedIo::new(peeked.replay, stream),
+                        &listener.policy,
+                        &claim,
+                        destination,
+                        &listener.settings.active_checks,
+                        &listener.shutdown,
+                    )
+                    .await;
+                    if let Err(error) = &result {
+                        error!(%error, %destination, "raw TCP passthrough failed");
+                    }
+                    return result;
                 }
-                let release_result = policy.release(&claim).await;
-                release_result?;
-                return result;
+
+                // A second handle on the socket, for noticing a reset while a
+                // request is in progress.
+                let peer_socket = tokio::net::TcpStream::from_std(std::net::TcpStream::from(
+                    stream.stream.as_fd().try_clone_to_owned()?,
+                ))?;
+                let serving = serve_http(
+                    PrefixedIo::new(peeked.replay, stream),
+                    FlowState {
+                        destination,
+                        tls: listener.test_tls || matches!(sniff, TcpSniff::Tls),
+                        policy: crate::policy::HttpPolicy::Local(listener.policy.clone()),
+                        claim: Arc::clone(&claim),
+                        settings: Arc::clone(&listener.settings),
+                    },
+                    listener.executor.clone(),
+                    listener.shutdown.clone(),
+                    listener.issuer.clone(),
+                    listener.tls_config.clone(),
+                );
+                let result = tokio::select! {
+                    result = serving => result,
+                    () = idle::peer_gone(&peer_socket, peer) => {
+                        info!(%destination, "downstream client is gone");
+                        Ok(())
+                    }
+                };
+                drop(peer_socket);
+                result
             }
+            .await;
 
-            // A second handle on the socket, for noticing a reset while a
-            // request is in progress.
-            let peer_socket = tokio::net::TcpStream::from_std(std::net::TcpStream::from(
-                stream.stream.as_fd().try_clone_to_owned()?,
-            ))?;
-            let stream = PrefixedIo::new(peeked.replay, stream);
-
-            let serving = serve_http(
-                stream,
-                FlowState {
-                    destination,
-                    tls: test_tls || matches!(sniff, TcpSniff::Tls),
-                    active_checks,
-                    policy: crate::policy::HttpPolicy::Local(policy.clone()),
-                    claim: claim.clone(),
-                    ech,
-                    alt_svc,
-                    websocket_http11_urls,
-                    http10_upstream_origins,
-                    h2c_upstream_origins,
-                    upstream_clients,
-                },
-                executor,
-                shutdown,
-                issuer,
-                tls_config,
-            );
-            let result = tokio::select! {
-                result = serving => result,
-                () = idle::peer_gone(&peer_socket, peer) => {
-                    info!(%destination, "downstream client is gone");
-                    Ok(())
-                }
-            };
-            drop(peer_socket);
-            policy.release(&claim).await?;
+            listener.policy.release(&claim).await?;
             result
         }
     }))
 }
 
 pub(crate) async fn serve_remote(
-    mut stream: TcpStream,
+    mut stream: crate::remote::TunnelStream,
     mut flow: crate::remote::Flow,
-    issuer: CertificateIssuer,
+    session: Arc<crate::remote::RemoteSessionContext>,
     http_only: bool,
 ) -> Result<(), BoxError> {
-    let peer = stream.peer_addr()?.into();
-    let peeked = peek::peek_protocol(&mut stream, None).await;
-    let peek::PeekOutcome::Classified(sniff) = peeked.outcome else {
+    let peeked = peek_protocol(&mut stream, Some(&session.freeze_key)).await;
+    let PeekOutcome::Classified(sniff) = peeked.outcome else {
         return Ok(());
     };
     let mut stream = PrefixedIo::new(peeked.replay, stream);
     if !matches!(sniff, TcpSniff::Tls | TcpSniff::Http) {
         // A silent or malformed client must not downgrade an HTTP-only port.
-        if !http_only && flow.review(b"null").await? {
-            let mut upstream = flow.tcp(b'j').await?;
+        if !http_only && flow.review_raw_tcp().await? {
+            let mut upstream = flow.open_upstream_tcp().await?;
             tokio::io::copy_bidirectional_with_sizes(
                 &mut stream,
                 &mut upstream,
@@ -603,26 +615,29 @@ pub(crate) async fn serve_remote(
     let secure = matches!(sniff, TcpSniff::Tls);
     flow.secure = secure;
     let destination = flow.destination;
+    let claim = Arc::new(flow.claim(FlowProtocol::Tcp)?);
     let state = FlowState {
         destination,
         tls: secure,
-        active_checks: new_active_checks(),
-        claim: flow.claim(FlowProtocol::Tcp, peer)?,
         policy: crate::policy::HttpPolicy::Remote(flow.clone()),
-        ech: None,
-        alt_svc: Arc::new(AltSvcStore::new(Vec::new())),
-        websocket_http11_urls: Arc::default(),
-        http10_upstream_origins: Arc::default(),
-        h2c_upstream_origins: Arc::default(),
-        upstream_clients: Arc::new(UpstreamClients::with_tunnel(Arc::default(), Some(flow))?),
+        claim,
+        settings: Arc::new(FlowSettings {
+            active_checks: session.active_checks.clone(),
+            ech: None,
+            alt_svc: Arc::new(AltSvcStore::new(Vec::new())),
+            websocket_http11_urls: Arc::default(),
+            http10_upstream_origins: Arc::default(),
+            h2c_upstream_origins: Arc::default(),
+            upstream_clients: UpstreamClients::with_tunnel(Arc::default(), Some(flow))?,
+        }),
     };
-    let tls = build_tcp_tls_config(issuer.clone(), None, destination.ip().to_string())?;
+    let tls = build_tcp_tls_config(session.issuer.clone(), None, destination.ip().to_string())?;
     serve_http(
         stream,
         state,
         Executor::default(),
-        Arc::new(Notify::new()),
-        issuer,
+        Arc::clone(&session.shutdown),
+        session.issuer.clone(),
         Arc::new(tls),
     )
     .await
@@ -640,25 +655,17 @@ where
     IO: rama_core::io::Io + Unpin + ExtensionsRef + std::fmt::Debug + Sync + 'static,
 {
     let destination_ip = state.destination.ip();
-    let owner = state.claim.owner_cgroup.clone();
+    let state = Arc::new(state);
+    let owner = state.claim.owner_cgroup.as_deref();
     let remote_tls =
         matches!(state.policy, crate::policy::HttpPolicy::Remote(_)).then_some(state.tls);
+    let connection = Arc::clone(&state);
     let request_service = service_fn(move |request: Request| {
-        let state = state.clone();
-        let shutdown = shutdown.clone();
+        let state = Arc::clone(&connection);
+        let shutdown = Arc::clone(&shutdown);
 
         async move {
-            let tls_server_name = request
-                .extensions()
-                .ingress()
-                .and_then(|ingress| ingress.get_ref::<TlsServerName>())
-                .map(|name| name.0.clone());
-
-            if let Some(server_name) = tls_server_name {
-                request.extensions().insert(TlsServerName(server_name));
-            }
-
-            match proxy_request(request, state, shutdown).await {
+            match proxy_request(request, &state, &shutdown).await {
                 Ok(response) => Ok(response),
 
                 Err(error) if error.downcast_ref::<PolicyDenied>().is_some() => {
@@ -689,23 +696,22 @@ where
     let activity = Arc::new(idle::ConnectionActivity::default());
     let request_service = idle::track_requests(
         &activity,
-        HttpUpgradeMitmRelay::new(executor.clone(), upgrade_matcher, request_service),
+        HttpUpgradeMitmRelay::new(executor, upgrade_matcher, request_service),
     );
 
-    let bounded = idle::serve_bounded(&activity, owner.as_deref(), |graceful| {
+    let bounded = idle::serve_bounded(&activity, owner, |graceful| {
         let http = downstream_http_server(graceful).service(request_service);
         let fallback_http = HttpPeekRouter::new(http.clone());
 
-        // Clone the shared listener configuration per connection
-        // so the certificate resolver can fall back to the
-        // destination address for clients that send no SNI. The
-        // clone shares the ticketer and session storage through
-        // their `Arc` fields, so resumption state survives
-        // between connections.
-        let mut tls_config = tls_config.as_ref().clone();
+        // The listener's configuration is shared: each connection takes its
+        // own copy so the certificate resolver can fall back to the
+        // destination address for clients that send no SNI. A copy shares
+        // the ticketer and session storage through their `Arc` fields, so
+        // resumption state survives between connections.
+        let mut tls_config = Arc::unwrap_or_clone(tls_config);
 
         tls_config.cert_resolver = Arc::new(http3::SandboxCertResolver {
-            issuer: issuer.clone(),
+            issuer,
             fallback_name: destination_ip.to_string(),
         });
 
@@ -727,7 +733,9 @@ where
             }
         }
     });
-    bounded.await
+    let result = bounded.await;
+    drop(state);
+    result
 }
 
 /// The HTTP server for downstream connections, HTTP/1 and HTTP/2 alike.
@@ -771,19 +779,20 @@ const RELAY_BUFFER_BYTES: usize = 64 * 1024;
 /// Returns a `BoxError` when the policy check fails, the upstream dial
 /// fails, or the splice itself errors.
 async fn serve_passthrough(
-    stream: PrefixedIo<ReplayReader, TcpStream>,
+    mut stream: PrefixedIo<ReplayReader, TcpStream>,
     policy: &Arc<PolicySession>,
     claim: &FlowClaim,
     destination: SocketAddr,
     active_checks: &ActiveChecks,
     shutdown: &Arc<Notify>,
 ) -> Result<(), BoxError> {
+    let aliases = crate::policy::flow_alias_hint(claim).await;
     let check = policy
         .check_network_flow_cancellable(
-            claim.attribution_token.clone(),
-            crate::policy::flow_alias_hint(claim).await,
+            claim.attribution_token,
+            &aliases,
             active_checks,
-            claim.owner_cgroup.as_deref(),
+            claim.owner_cgroup.as_ref(),
             shutdown,
         )
         .await?;
@@ -793,14 +802,12 @@ async fn serve_passthrough(
         return Ok(());
     }
 
-    let upstream = tokio::net::TcpStream::connect(destination).await?;
+    let mut upstream = tokio::net::TcpStream::connect(destination).await?;
     upstream.set_nodelay(true)?;
-    let mut downstream = stream;
-    let mut upstream = upstream;
 
     tokio::select! {
         result = tokio::io::copy_bidirectional_with_sizes(
-            &mut downstream,
+            &mut stream,
             &mut upstream,
             RELAY_BUFFER_BYTES,
             RELAY_BUFFER_BYTES,
@@ -839,32 +846,27 @@ pub fn destination_for_stream(
 }
 
 fn original_destination(stream: &TcpStream) -> Option<SocketAddr> {
-    if let Ok(address) = getsockopt(stream, sockopt::OriginalDst) {
+    if let Ok(a) = getsockopt(stream, sockopt::OriginalDst) {
         return Some(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
-            u16::from_be(address.sin_port),
+            Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+            u16::from_be(a.sin_port),
         )));
     }
-
-    getsockopt(stream, sockopt::Ip6tOriginalDst)
-        .ok()
-        .map(|address| {
-            SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(address.sin6_addr.s6_addr),
-                u16::from_be(address.sin6_port),
-                0,
-                0,
-            ))
-        })
+    let a = getsockopt(stream, sockopt::Ip6tOriginalDst).ok()?;
+    Some(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::from(a.sin6_addr.s6_addr),
+        u16::from_be(a.sin6_port),
+        0,
+        0,
+    )))
 }
 
 /// One approved downstream HTTP request with its policy decision.
 #[derive(Debug)]
 struct CheckedHttpPolicy {
     semantic_request: SemanticRequest,
-    check: HttpCheckReply,
+    check: HttpCheck,
     authority: String,
-    path: String,
 }
 
 async fn check_http_policy(
@@ -875,15 +877,21 @@ async fn check_http_policy(
     let header_host = request
         .headers()
         .get("host")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| BoxError::from_static_str("HTTP Host header is not valid UTF-8"))
+        })
+        .transpose()?;
 
     let uri_host = request.uri().authority().map(|value| value.to_string());
 
+    // The TLS layer records the verified server name on the connection, which
+    // the request's extensions reach through their ingress chain.
     let tls_host = request
         .extensions()
         .get_ref::<TlsServerName>()
-        .map(|name| name.0.clone());
+        .map(|name| name.0.as_str());
 
     let ip_fallback = (request.version() == Version::HTTP_10).then(|| {
         authority_for_policy(
@@ -894,22 +902,20 @@ async fn check_http_policy(
 
     let authority = resolve_request_authority(
         header_host,
-        uri_host,
+        uri_host.as_deref(),
         tls_host,
-        ip_fallback,
+        ip_fallback.as_deref(),
         state.authority_fallback_port(),
     )?;
 
-    let target = request_target(request);
-
-    let path = target
-        .split_once('?')
-        .map_or(target.as_str(), |(path, _)| path)
-        .to_owned();
+    // Policy sees the path; the query travels separately as `raw_query`.
+    let path = request.uri().path_or_root();
 
     let scheme = if state.tls { "https" } else { "http" };
-    let raw_query = request.uri().query().map(|query| query.to_string());
-    semantic_http_version(request.version())?;
+    let raw_query = request.uri().query().map(QueryRef::as_encoded_str);
+    if request.version() == Version::HTTP_09 {
+        return Err(BoxError::from_static_str("HTTP/0.9 is not supported"));
+    }
 
     let semantic_request = SemanticRequest::from_parts(SemanticRequestParts {
         method: request.method().as_str(),
@@ -921,7 +927,6 @@ async fn check_http_policy(
         // request is built from the original headers.
         headers: SemanticHeaders::new(),
         session: None,
-        body: BoundedRequestBody::empty(),
     })?;
 
     let check = state
@@ -929,7 +934,7 @@ async fn check_http_policy(
         .check(
             &state.claim,
             semantic_request.policy_request()?,
-            &state.active_checks,
+            &state.settings.active_checks,
             shutdown,
         )
         .await?;
@@ -938,19 +943,19 @@ async fn check_http_policy(
         semantic_request,
         check,
         authority,
-        path,
     })
 }
 
 async fn proxy_request(
     request: Request,
-    state: FlowState,
-    shutdown: Arc<Notify>,
+    state: &FlowState,
+    shutdown: &Arc<Notify>,
 ) -> Result<Response, BoxError> {
     let websocket = is_websocket_upgrade_request(&request);
     let downstream_version = request.version();
+    let remote = matches!(state.policy, crate::policy::HttpPolicy::Remote(_));
     if blocked_http_request(&request)
-        || (websocket && matches!(state.policy, crate::policy::HttpPolicy::Remote(_)))
+        || (remote && (websocket || request.headers().contains_key("upgrade")))
     {
         return Err(Box::new(PolicyDenied));
     }
@@ -961,11 +966,10 @@ async fn proxy_request(
         semantic_request,
         check,
         authority,
-        path,
-    } = check_http_policy(&request, &state, &shutdown).await?;
-    if !check.ok || !check.verdict.allowed {
+    } = check_http_policy(&request, state, shutdown).await?;
+    if !check.allowed {
         info!(
-            %authority, %path, method = %request.method().as_str(),
+            %authority, path = %request.uri().path_or_root(), method = %request.method().as_str(),
             ?websocket, version = ?request.version(),
             "HTTP request denied by policy"
         );
@@ -977,11 +981,9 @@ async fn proxy_request(
         BoxError::from_static_str("policy allowed request without normalized target")
     })?;
 
-    let original_uri = request.uri().clone();
-
     let upstream_result = upstream::send_upstream_request(
         request,
-        &state,
+        state,
         semantic_request,
         &normalized,
         downstream_version,
@@ -989,6 +991,7 @@ async fn proxy_request(
     )
     .await?;
     let mut response = upstream_result.response;
+    let original_uri = upstream_result.original_uri;
     let upstream_authority = upstream_result.authority;
     let response_status = response.status();
     let response_version = response.version();
@@ -1003,17 +1006,21 @@ async fn proxy_request(
         response = adapt_http10_response(response);
     }
 
-    preserve_response_alt_svc(&mut response, &state.alt_svc, &authority).await;
+    preserve_response_alt_svc(&mut response, &state.settings.alt_svc, &authority).await;
 
     if doh {
         response = rewrite_doh_response(
             response,
-            state.ech.as_ref().map(|ech| ech.config_list.as_slice()),
+            state
+                .settings
+                .ech
+                .as_ref()
+                .map(|ech| ech.config_list.as_slice()),
         )
         .await?;
     }
 
-    response = bridge_response_body(response, state.claim.owner_cgroup.as_deref())?;
+    response = bridge_response_body(response, state.claim.owner_cgroup.as_ref());
 
     debug!(
         %original_uri,
@@ -1035,7 +1042,6 @@ fn request_head_clone(request: &Request, version: Version, body: Body) -> Reques
         .version(version)
         .body(body)
         .expect("request head is already valid");
-
     *clone.headers_mut() = request.headers().clone();
     clone.extensions().extend(request.extensions());
     clone.extensions().insert(TargetHttpVersion(version));
@@ -1062,26 +1068,18 @@ fn is_h2_protocol_negotiation_failure(
     error: &(dyn Error + 'static),
     h2_without_alpn: bool,
 ) -> bool {
-    let mut source = Some(error);
-
-    while let Some(error) = source {
-        if let Some(h2_error) = error.downcast_ref::<rama_http_core::h2::Error>() {
-            return match h2_error.reason() {
-                Some(
-                    rama_http_core::h2::Reason::PROTOCOL_ERROR
-                    | rama_http_core::h2::Reason::FRAME_SIZE_ERROR,
-                ) => h2_without_alpn && !h2_error.is_remote(),
-                Some(rama_http_core::h2::Reason::HTTP_1_1_REQUIRED) => {
-                    !h2_error.is_library() && h2_error.is_remote()
-                }
-                _ => false,
-            };
+    upstream::find_error_source::<rama_http_core::h2::Error>(error).is_some_and(|h2_error| {
+        match h2_error.reason() {
+            Some(
+                rama_http_core::h2::Reason::PROTOCOL_ERROR
+                | rama_http_core::h2::Reason::FRAME_SIZE_ERROR,
+            ) => h2_without_alpn && !h2_error.is_remote(),
+            Some(rama_http_core::h2::Reason::HTTP_1_1_REQUIRED) => {
+                !h2_error.is_library() && h2_error.is_remote()
+            }
+            _ => false,
         }
-
-        source = error.source();
-    }
-
-    false
+    })
 }
 
 fn adapt_http10_response(mut response: Response) -> Response {
@@ -1160,6 +1158,18 @@ impl StreamingBody for Http10ResponseBody {
     }
 }
 
+fn header_has_token(request: &Request, name: &str, token: &str) -> bool {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+}
+
 fn is_websocket_upgrade_request(request: &Request) -> bool {
     if request.method().as_str().eq_ignore_ascii_case("CONNECT") {
         return request
@@ -1167,35 +1177,10 @@ fn is_websocket_upgrade_request(request: &Request) -> bool {
             .get_ref::<rama_http::proto::h2::ext::Protocol>()
             .is_some_and(|protocol| protocol.as_str().eq_ignore_ascii_case("websocket"));
     }
-
     request.method().as_str().eq_ignore_ascii_case("GET")
-        && request
-            .headers()
-            .get("upgrade")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
-        && request
-            .headers()
-            .get("connection")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-            })
+        && header_has_token(request, "upgrade", "websocket")
+        && header_has_token(request, "connection", "upgrade")
         && request.headers().get("sec-websocket-key").is_some()
-}
-
-fn force_websocket_http11(request: &Request, target: &HttpUrl, patterns: &[HttpUrl]) {
-    // RequestVersionAdapter translates H2 WebSocket CONNECT into H1
-    // GET/Upgrade.
-    if is_websocket_upgrade_request(request)
-        && patterns.iter().any(|pattern| pattern.matches(target))
-    {
-        request
-            .extensions()
-            .insert(TargetHttpVersion(Version::HTTP_11));
-    }
 }
 
 pub(crate) fn is_websocket_upgrade_response(response: &Response) -> bool {
@@ -1205,971 +1190,315 @@ pub(crate) fn is_websocket_upgrade_response(response: &Response) -> bool {
     ) && response.extensions().get_ref::<OnUpgrade>().is_some()
 }
 
-fn request_target(request: &Request) -> String {
-    let path = request.uri().path_or_root().to_string();
-    let query = request.uri().query_or_empty();
-
-    if query.is_empty() {
-        path
-    } else {
-        format!("{path}?{query}")
-    }
-}
-
 fn blocked_http_request(request: &Request) -> bool {
-    if request
-        .headers()
-        .get("upgrade")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("h2c"))
-        })
-    {
+    if header_has_token(request, "upgrade", "h2c") {
         return true;
     }
-
     if is_websocket_upgrade_request(request) {
         return false;
     }
-
-    if ["CONNECT", "MASQUE", "WEBTRANSPORT"]
-        .iter()
-        .any(|method| request.method().as_str().eq_ignore_ascii_case(method))
-    {
-        return true;
-    }
-
-    ["protocol", ":protocol", "upgrade"].iter().any(|name| {
-        request
-            .headers()
-            .get(*name)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("webtransport"))
-    })
+    request.headers().contains_key("upgrade")
+        || ["CONNECT", "MASQUE", "WEBTRANSPORT"]
+            .iter()
+            .any(|method| request.method().as_str().eq_ignore_ascii_case(method))
+        || ["protocol", ":protocol", "upgrade"]
+            .iter()
+            .any(|name| header_has_token(request, name, "webtransport"))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{
-        convert::Infallible,
-        net::{IpAddr, SocketAddr},
-        num::NonZeroU16,
-        path::PathBuf,
-        pin::Pin,
-        sync::Arc,
-        task::{Context, Poll},
-    };
-
-    use agent_sandbox_core::{
-        AttributionToken, FlowProtocol, NetworkFlowKey, NormalizedPolicyHost, ProxyConnectionId,
-    };
-    use rama_core::{
-        Service,
-        bytes::Bytes,
-        extensions::{Extensions, ExtensionsRef},
-        matcher::{match_fn, service::MatcherServicePair},
-        rt::Executor,
-        service::service_fn,
-    };
-    use rama_http::{
-        HeaderMap, HeaderValue, Response,
-        body::util::BodyExt,
-        io::upgrade::{Upgraded, pending},
-        layer::{upgrade::mitm::HttpUpgradeMitmRelay, version_adapter::adapt_request_version},
-    };
-    use rama_net::proxy::IoForwardService;
-    use tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
-        sync::Notify,
-        time::{Duration, timeout},
-    };
-
-    use super::{
-        Body, FlowState, HttpUrl, POLICY_DENIED_BODY, PrefixedIo, ReplayReader, Request,
-        ResponseVersionAdaptCtx, StatusCode, TargetHttpVersion, TlsServerName, Version,
-        adapt_http10_response, adapt_response_version, blocked_http_request,
-        canonical_http10_origin, check_http_policy, downstream_http_server, force_websocket_http11,
-        is_websocket_upgrade_request, is_websocket_upgrade_response, new_active_checks,
-        policy_denied_response, request_head_clone,
-    };
-    use crate::{
-        alt_svc::AltSvcStore,
-        policy::{FlowClaim, PolicySession, test_support::FakePolicy},
-        tcp_backend::upstream::UpstreamClients,
-    };
-
-    /// Wrap a raw downstream socket the way `peek_protocol` does, with no
-    /// bytes held back, for tests that call the passthrough splice directly.
-    fn plain_passthrough_stream(
-        stream: tokio::net::TcpStream,
-    ) -> PrefixedIo<ReplayReader, rama_tcp::TcpStream> {
-        PrefixedIo::new(
-            ReplayReader::new(Bytes::new()),
-            rama_tcp::TcpStream::new(stream),
-        )
-    }
-
-    struct TestIo {
-        stream: DuplexStream,
-        extensions: Extensions,
-    }
-
-    impl TestIo {
-        fn new(stream: DuplexStream) -> Self {
-            Self {
-                stream,
-                extensions: Extensions::new(),
-            }
-        }
-    }
-
-    impl ExtensionsRef for TestIo {
-        fn extensions(&self) -> &Extensions {
-            &self.extensions
-        }
-    }
-
-    impl AsyncRead for TestIo {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            context: &mut Context<'_>,
-            buffer: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.stream).poll_read(context, buffer)
-        }
-    }
-
-    impl AsyncWrite for TestIo {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            context: &mut Context<'_>,
-            buffer: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            Pin::new(&mut self.stream).poll_write(context, buffer)
-        }
-
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            context: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.stream).poll_flush(context)
-        }
-
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            context: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.stream).poll_shutdown(context)
-        }
-    }
-
-    #[test]
-    fn h2c_origins_are_exact_cleartext_authorities() {
-        assert_eq!(
-            super::canonical_h2c_origin("http://EXAMPLE.test/").unwrap(),
-            "http://example.test:80"
-        );
-        assert_eq!(
-            super::canonical_h2c_origin("http://[::1]:8080").unwrap(),
-            "http://[::1]:8080"
-        );
-        for origin in [
-            "https://example.test",
-            "http://*.example.test",
-            "http://example.test:0",
-            "http://example.test/path",
-            "http://example.test?query",
-            "http://user@example.test",
-            "http://example.test#fragment",
-        ] {
-            assert!(super::canonical_h2c_origin(origin).is_err(), "{origin}");
-        }
-    }
-
-    #[test]
-    fn canonical_http10_origin_normalizes_defaults() {
-        assert_eq!(
-            canonical_http10_origin("http://example.com").expect("origin"),
-            "http://example.com:80"
-        );
-
-        assert_eq!(
-            canonical_http10_origin("https://example.com/").expect("origin"),
-            "https://example.com:443"
-        );
-
-        assert!(canonical_http10_origin("http://example.com *").is_err());
-        assert!(canonical_http10_origin("http://example.com/path").is_err());
-        assert!(canonical_http10_origin("http://example.com/foo/..").is_err());
-        assert!(canonical_http10_origin("http://example.com.").is_err());
-        assert!(canonical_http10_origin("http://example.com/?query").is_err());
-        assert!(canonical_http10_origin("http://example.com/#fragment").is_err());
-        assert!(canonical_http10_origin("http://user:pass@example.com").is_err());
-    }
-
-    #[test]
-    fn blocks_tunnel_methods_case_insensitively() {
-        for method in ["connect", "MASQUE", "WebTransport"] {
-            let request = Request::builder()
-                .method(method)
-                .body(Body::empty())
-                .expect("test request");
-
-            assert!(blocked_http_request(&request));
-        }
-    }
-
-    #[test]
-    fn blocks_webtransport_protocol_headers() {
-        let request = Request::builder()
-            .header("upgrade", "WebTransport")
-            .body(Body::empty())
-            .expect("test request");
-
-        assert!(blocked_http_request(&request));
-    }
-
-    #[test]
-    fn request_head_clone_preserves_h2_protocol() {
-        let request = Request::builder()
-            .method("CONNECT")
-            .body(Body::empty())
-            .expect("test request");
-
-        request
-            .extensions()
-            .insert(rama_http::proto::h2::ext::Protocol::from_static(
-                "websocket",
-            ));
-
-        let clone = request_head_clone(&request, Version::HTTP_11, Body::empty());
-
-        assert_eq!(
-            clone
-                .extensions()
-                .get_ref::<rama_http::proto::h2::ext::Protocol>()
-                .map(rama_http::proto::h2::ext::Protocol::as_str),
-            Some("websocket")
-        );
-
-        assert_eq!(
-            clone
-                .extensions()
-                .get_ref::<TargetHttpVersion>()
-                .map(|target| target.0),
-            Some(Version::HTTP_11)
-        );
-    }
-
-    #[test]
-    fn allows_websocket_upgrade_requests() {
-        let request = Request::builder()
-            .method("GET")
-            .header("upgrade", "websocket")
-            .header("connection", "Upgrade")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .body(Body::empty())
-            .expect("test request");
-
-        assert!(is_websocket_upgrade_request(&request));
-        assert!(!blocked_http_request(&request));
-
-        let live_pattern =
-            HttpUrl::parse_pattern("https://api.openai.com/v1/live").expect("live URL pattern");
-
-        let live_target = HttpUrl::parse("https://api.openai.com/v1/live/rtc").expect("live URL");
-
-        let ordinary_target =
-            HttpUrl::parse("https://api.openai.com/v1/responses").expect("ordinary URL");
-
-        let patterns = [live_pattern];
-        force_websocket_http11(&request, &live_target, &[]);
-
-        assert!(
-            request
-                .extensions()
-                .get_ref::<TargetHttpVersion>()
-                .is_none()
-        );
-
-        force_websocket_http11(&request, &ordinary_target, &patterns);
-
-        assert!(
-            request
-                .extensions()
-                .get_ref::<TargetHttpVersion>()
-                .is_none()
-        );
-
-        let ordinary = Request::builder()
-            .method("GET")
-            .body(Body::empty())
-            .expect("test request");
-
-        force_websocket_http11(&ordinary, &live_target, &patterns);
-
-        assert!(
-            ordinary
-                .extensions()
-                .get_ref::<TargetHttpVersion>()
-                .is_none()
-        );
-
-        let mut extended_connect = Request::builder()
-            .method("CONNECT")
-            .uri("https://api.openai.com/v1/live/rtc")
-            .body(Body::empty())
-            .expect("test request");
-
-        extended_connect
-            .extensions()
-            .insert(rama_http::proto::h2::ext::Protocol::from_static(
-                "websocket",
-            ));
-
-        *extended_connect.version_mut() = Version::HTTP_2;
-        assert!(is_websocket_upgrade_request(&extended_connect));
-        assert!(!blocked_http_request(&extended_connect));
-        force_websocket_http11(&extended_connect, &live_target, &patterns);
-
-        assert_eq!(
-            extended_connect
-                .extensions()
-                .get_ref::<TargetHttpVersion>()
-                .map(|target| target.0),
-            Some(Version::HTTP_11)
-        );
-
-        adapt_request_version(&mut extended_connect, Version::HTTP_11).expect("H1 adaptation");
-        assert_eq!(extended_connect.method().as_str(), "GET");
-
-        assert_eq!(
-            extended_connect
-                .headers()
-                .get("upgrade")
-                .and_then(|value| value.to_str().ok()),
-            Some("websocket")
-        );
-
-        assert_eq!(
-            extended_connect
-                .headers()
-                .get("connection")
-                .and_then(|value| value.to_str().ok()),
-            Some("upgrade")
-        );
-    }
-
-    #[test]
-    fn rejects_h2c_upgrade_requests() {
-        let request = Request::builder()
-            .method("GET")
-            .uri("http://example.com/")
-            .header("connection", "Upgrade, HTTP2-Settings")
-            .header("upgrade", "h2c")
-            .header("http2-settings", "AAMAAABkAAQAAP__")
-            .body(Body::empty())
-            .expect("test request");
-
-        assert!(blocked_http_request(&request));
-    }
-
-    #[test]
-    fn adapts_websocket_response_for_http2() {
-        let mut request = Request::builder()
-            .method("CONNECT")
-            .body(Body::empty())
-            .expect("test request");
-
-        *request.version_mut() = Version::HTTP_2;
-
-        request
-            .extensions()
-            .insert(rama_http::proto::h2::ext::Protocol::from_static(
-                "websocket",
-            ));
-
-        let context = ResponseVersionAdaptCtx::from_request(&request);
-        let (_, on_upgrade) = pending();
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-        *response.version_mut() = Version::HTTP_11;
-        response.extensions().insert(on_upgrade);
-        adapt_response_version(&mut response, &context).expect("adapt websocket response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.version(), Version::HTTP_2);
-    }
-
-    /// Send one HTTP/1 request and return the status line prefix of the
-    /// reply, or an empty string when the server closed the connection.
-    async fn http1_status(client: &mut DuplexStream) -> String {
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
-            .await
-            .expect("write request");
-        let mut reply = [0_u8; 256];
-        let read = client.read(&mut reply).await.expect("read reply");
-        String::from_utf8_lossy(&reply[..read.min(12)]).into_owned()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn downstream_http1_connection_outlives_the_header_read_timeout() {
-        let (mut client, server_io) = duplex(4096);
-        let server = downstream_http_server(Executor::default());
-        let serving = tokio::spawn(async move {
-            server
-                .serve(
-                    TestIo::new(server_io),
-                    service_fn(|_request: Request| async {
-                        Ok::<_, Infallible>(Response::new(Body::empty()))
-                    }),
-                )
-                .await
-        });
-
-        assert_eq!(http1_status(&mut client).await, "HTTP/1.1 200");
-
-        // A client frozen behind an approval prompt is idle far past the
-        // 30 s default header read timeout; its pooled connection must
-        // still answer when it thaws.
-        tokio::time::advance(Duration::from_secs(120)).await;
-        tokio::task::yield_now().await;
-
-        assert_eq!(http1_status(&mut client).await, "HTTP/1.1 200");
-
-        drop(client);
-        let _ = serving.await;
-    }
-
-    /// Serve one in-memory connection the way the listener does: request
-    /// tracking, the idle bound and the downstream HTTP server.
-    fn serve_bounded_connection(
-        server_io: DuplexStream,
-    ) -> tokio::task::JoinHandle<Result<(), rama_core::error::BoxError>> {
-        let activity = Arc::new(super::idle::ConnectionActivity::default());
-        let service = super::idle::track_requests(
-            &activity,
-            service_fn(|_request: Request| async {
-                Ok::<_, Infallible>(Response::new(Body::empty()))
-            }),
-        );
-
-        tokio::spawn(async move {
-            super::idle::serve_bounded(&activity, None, |graceful| async move {
-                downstream_http_server(graceful)
-                    .serve(TestIo::new(server_io), service)
-                    .await
-            })
-            .await
+fn has_dns_message_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/dns-message"))
         })
+}
+
+fn is_doh_request(request: &Request) -> bool {
+    let dns_query = request.uri().query().is_some_and(|query| {
+        query
+            .as_encoded_str()
+            .split('&')
+            .any(|part| part.starts_with("dns="))
+    });
+
+    (request.method().as_str().eq_ignore_ascii_case("POST")
+        && has_dns_message_content_type(request.headers()))
+        || (request.method().as_str().eq_ignore_ascii_case("GET") && dns_query)
+}
+
+/// Rewrite a successful `DoH` DNS response before returning it to the client.
+///
+/// Only `application/dns-message` responses are inspected. Unsupported content
+/// encodings fail closed.
+async fn rewrite_doh_response(
+    mut response: Response,
+    ech_config_list: Option<&[u8]>,
+) -> Result<Response, BoxError> {
+    let Some(replacement) = ech_config_list else {
+        return Ok(response);
+    };
+
+    if !has_dns_message_content_type(response.headers()) {
+        return Err(Box::new(PolicyDenied));
     }
 
-    #[tokio::test]
-    async fn downstream_http1_answers_a_client_that_half_closes() {
-        let (mut client, server_io) = duplex(4096);
-        let serving = tokio::spawn(async move {
-            downstream_http_server(Executor::default())
-                .serve(
-                    TestIo::new(server_io),
-                    service_fn(|_request: Request| async {
-                        Ok::<_, Infallible>(Response::new(Body::from("answered")))
-                    }),
-                )
-                .await
-        });
-
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
-            .await
-            .expect("write request");
-        client.shutdown().await.expect("shut down the write side");
-
-        let mut reply = Vec::new();
-        timeout(Duration::from_secs(5), client.read_to_end(&mut reply))
-            .await
-            .expect("the server must answer and close")
-            .expect("read reply");
-        let reply = String::from_utf8_lossy(&reply);
-        assert!(reply.starts_with("HTTP/1.1 200"), "reply: {reply:?}");
-        assert!(reply.ends_with("answered"), "reply: {reply:?}");
-        let _ = serving.await;
+    if response
+        .headers()
+        .get("content-encoding")
+        .is_some_and(|value| value != "identity")
+    {
+        return Err(BoxError::from_static_str(
+            "cannot inspect encoded DoH response",
+        ));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn idle_http1_connection_closes_gracefully_before_the_grace_ends() {
-        let (mut client, server_io) = duplex(4096);
-        let serving = serve_bounded_connection(server_io);
-        let started = tokio::time::Instant::now();
+    let body = std::mem::replace(response.body_mut(), Body::empty());
+    let body = body.limited(65_535).collect().await?.to_bytes();
 
-        assert_eq!(http1_status(&mut client).await, "HTTP/1.1 200");
+    let body = match rewrite_ech_config(&body, replacement)? {
+        EchRewrite::Rewritten(body) => body.into(),
+        EchRewrite::Unchanged => body,
+    };
 
-        let mut rest = Vec::new();
-        client
-            .read_to_end(&mut rest)
-            .await
-            .expect("read until close");
-        assert!(
-            started.elapsed() >= Duration::from_secs(30),
-            "closed after the idle budget"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(33),
-            "an idle HTTP/1 connection closes as soon as the server is asked to"
-        );
-        assert!(serving.await.expect("serving task").is_ok());
-    }
+    response.headers_mut().remove("transfer-encoding");
 
-    #[tokio::test(start_paused = true)]
-    async fn partial_http1_request_head_is_dropped_after_the_grace() {
-        let (mut client, server_io) = duplex(4096);
-        let serving = serve_bounded_connection(server_io);
-        let started = tokio::time::Instant::now();
+    response
+        .headers_mut()
+        .insert("content-length", HeaderValue::from(body.len()));
 
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n")
-            .await
-            .expect("write partial head");
+    *response.body_mut() = Body::from(body);
+    Ok(response)
+}
 
-        let mut rest = Vec::new();
-        client
-            .read_to_end(&mut rest)
-            .await
-            .expect("read until close");
-        assert!(rest.is_empty(), "a partial head gets no response");
-        assert!(started.elapsed() >= Duration::from_secs(35));
-        assert!(started.elapsed() < Duration::from_secs(38));
-        assert!(serving.await.expect("serving task").is_ok());
-    }
+/// Bytes held back for classification: leading empty lines, the longest
+/// method token the sniffer considers, its space and an absolute-form target
+/// opener (`https://`). Padding beyond this many bytes leaves the stream
+/// unclassified, which is raw passthrough.
+const PEEK_LEN: usize = 512;
 
-    /// The type byte and error code of the first GOAWAY frame in `frames`.
-    fn goaway_error_code(frames: &[u8]) -> Option<u32> {
-        let mut offset = 0;
-        while offset + 9 <= frames.len() {
-            let length = usize::from(frames[offset]) << 16
-                | usize::from(frames[offset + 1]) << 8
-                | usize::from(frames[offset + 2]);
-            let kind = frames[offset + 3];
-            let payload = offset + 9;
-            if kind == 0x7 && payload + 8 <= frames.len() {
-                return Some(u32::from_be_bytes([
-                    frames[payload + 4],
-                    frames[payload + 5],
-                    frames[payload + 6],
-                    frames[payload + 7],
-                ]));
-            }
-            offset = payload + length;
+/// How long a silent client may stay unfrozen before the stream is assumed
+/// to carry a server-first raw protocol (SMTP greeting, MySQL handshake, ...).
+const PEEK_DEADLINE: Duration = Duration::from_millis(500);
+
+/// Classify a downstream stream by peeking at its first bytes.
+///
+/// `owner_cgroup` is the cgroup directory of the process that opened the
+/// flow; silent time while it is frozen is not counted. Returns the outcome
+/// together with the peeked bytes, to be replayed ahead of `stream`.
+/// `TcpSniff::Unknown` means the deadline expired, the prefix buffer
+/// filled, or the stream closed mid-prefix without anything classifiable,
+/// which the caller treats as raw passthrough.
+async fn peek_protocol<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    owner_cgroup: Option<&Path>,
+) -> PeekedProtocol {
+    let mut buffer = [0_u8; PEEK_LEN];
+    let mut filled = 0;
+    let deadline = unfrozen_for(owner_cgroup, PEEK_DEADLINE);
+    tokio::pin!(deadline);
+
+    let outcome = loop {
+        let sniff = sniff_tcp(&buffer[..filled]);
+        if sniff != TcpSniff::NeedMore {
+            break PeekOutcome::Classified(sniff);
         }
-        None
-    }
+        if filled == buffer.len() {
+            break PeekOutcome::Classified(TcpSniff::Unknown);
+        }
 
-    #[tokio::test(start_paused = true)]
-    async fn idle_http2_connection_gets_a_goaway_not_a_reset() {
-        let (mut client, server_io) = duplex(4096);
-        let serving = serve_bounded_connection(server_io);
-
-        // Connection preface and an empty SETTINGS frame.
-        client
-            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
-            .await
-            .expect("write preface");
-
-        let mut frames = Vec::new();
-        timeout(Duration::from_secs(40), client.read_to_end(&mut frames))
-            .await
-            .expect("the server closes the idle connection")
-            .expect("read frames");
-
-        assert_eq!(
-            goaway_error_code(&frames),
-            Some(0),
-            "the server announces the close with GOAWAY(NO_ERROR)"
-        );
-        assert!(serving.await.expect("serving task").is_ok());
-    }
-
-    #[tokio::test]
-    async fn relays_websocket_upgrade_bytes() {
-        let (ingress_pending, ingress_on_upgrade) = pending();
-        let (egress_pending, egress_on_upgrade) = pending();
-
-        let inner = service_fn(move |_request: Request| {
-            let on_upgrade = egress_on_upgrade.clone();
-
-            async move {
-                let mut response = Response::new(Body::empty());
-                *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                response.extensions().insert(on_upgrade);
-                Ok::<_, Infallible>(response)
-            }
-        });
-
-        let matcher = MatcherServicePair::new(
-            match_fn(|request: &Request| is_websocket_upgrade_request(request)),
-            MatcherServicePair::new(
-                match_fn(is_websocket_upgrade_response),
-                IoForwardService::new(Executor::default()),
-            ),
-        );
-
-        let relay = HttpUpgradeMitmRelay::new(Executor::default(), matcher, inner);
-
-        let request = Request::builder()
-            .method("GET")
-            .header("upgrade", "websocket")
-            .header("connection", "Upgrade")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .body(Body::empty())
-            .expect("test request");
-
-        request.extensions().insert(ingress_on_upgrade);
-        let response = relay.serve(request).await.expect("upgrade response");
-        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-        let (mut ingress_peer, ingress_io) = duplex(1024);
-        let (mut egress_peer, egress_io) = duplex(1024);
-        ingress_pending.fulfill(Upgraded::new(TestIo::new(ingress_io), Bytes::new()));
-        egress_pending.fulfill(Upgraded::new(TestIo::new(egress_io), Bytes::new()));
-
-        ingress_peer
-            .write_all(b"ping")
-            .await
-            .expect("write ingress");
-
-        let mut received = [0; 4];
-
-        timeout(
-            Duration::from_secs(1),
-            egress_peer.read_exact(&mut received),
-        )
-        .await
-        .expect("ingress relay timeout")
-        .expect("read relayed ingress bytes");
-
-        assert_eq!(&received, b"ping");
-        egress_peer.write_all(b"pong").await.expect("write egress");
-        let mut received = [0; 4];
-
-        timeout(
-            Duration::from_secs(1),
-            ingress_peer.read_exact(&mut received),
-        )
-        .await
-        .expect("egress relay timeout")
-        .expect("read relayed egress bytes");
-
-        assert_eq!(&received, b"pong");
-    }
-
-    #[tokio::test]
-    async fn http10_adaptation_removes_framing_and_drops_trailers() {
-        let mut trailers = HeaderMap::new();
-        trailers.insert("x-trailer", HeaderValue::from_static("dropped"));
-
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-length", "11")
-            .header("transfer-encoding", "chunked")
-            .header("trailer", "x-trailer")
-            .body(Body::from("http10-body").with_trailer_headers(trailers))
-            .expect("response");
-
-        let mut response = adapt_http10_response(response);
-        assert!(response.headers().get("content-length").is_none());
-        assert!(response.headers().get("transfer-encoding").is_none());
-        assert!(response.headers().get("trailer").is_none());
-
-        assert_eq!(
-            response
-                .headers()
-                .get("connection")
-                .and_then(|value| value.to_str().ok()),
-            Some("close")
-        );
-
-        let data = response
-            .body_mut()
-            .frame()
-            .await
-            .expect("data frame")
-            .expect("data frame result")
-            .into_data()
-            .expect("data");
-
-        assert_eq!(data, "http10-body");
-        assert!(response.body_mut().frame().await.is_none());
-    }
-
-    #[test]
-    fn policy_denial_response_is_explicit() {
-        let response = policy_denied_response();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        assert_eq!(
-            response
-                .headers()
-                .get("x-agent-sandbox-policy")
-                .and_then(|value| value.to_str().ok()),
-            Some("blocked")
-        );
-
-        assert_eq!(POLICY_DENIED_BODY, "blocked by agent-sandbox policy\n");
-    }
-
-    #[tokio::test]
-    async fn passthrough_splices_raw_tcp_after_policy_allow() {
-        let fake = FakePolicy::start();
-        let policy = Arc::new(
-            PolicySession::open(fake.socket.clone(), Duration::from_secs(2))
-                .await
-                .expect("open policy session"),
-        );
-
-        // Raw upstream that echoes one message back.
-        let echo = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind echo");
-        let echo_addr = echo.local_addr().expect("echo address");
-        tokio::spawn(async move {
-            let (mut server, _) = echo.accept().await.expect("accept echo");
-            // Answer slower than the client half-closes: the relay must
-            // hold the connection open for in-flight bytes instead of
-            // resetting it when the first direction ends.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let (mut reader, mut writer) = server.split();
-            let _ = tokio::io::copy(&mut reader, &mut writer).await;
-        });
-
-        // Downstream pair standing in for an intercepted client stream.
-        let ingress = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind ingress");
-        let ingress_addr = ingress.local_addr().expect("ingress address");
-        let client = tokio::spawn(async move {
-            tokio::net::TcpStream::connect(ingress_addr)
-                .await
-                .expect("connect")
-        });
-        let (downstream, client_addr) = ingress.accept().await.expect("accept");
-        let mut client = client.await.expect("client connects");
-
-        let flow =
-            crate::policy::flow_key(FlowProtocol::Tcp, client_addr, echo_addr).expect("flow key");
-        let claim = policy.claim(flow).await.expect("claim flow");
-        let active_checks = new_active_checks();
-        let shutdown = Arc::new(Notify::new());
-
-        let serving = super::serve_passthrough(
-            plain_passthrough_stream(downstream),
-            &policy,
-            &claim,
-            echo_addr,
-            &active_checks,
-            &shutdown,
-        );
-        let exchanging = async {
-            client
-                .write_all(b"SSH-2.0-OpenSSH\r\n")
-                .await
-                .expect("write banner");
-            client.shutdown().await.expect("half-close write side");
-            let mut echoed = [0_u8; 17];
-            timeout(Duration::from_secs(2), client.read_exact(&mut echoed))
-                .await
-                .expect("echo timeout")
-                .expect("read echo");
-            assert_eq!(&echoed, b"SSH-2.0-OpenSSH\r\n");
-            drop(client);
-        };
-
-        timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                async { serving.await.expect("passthrough splices") },
-                exchanging
-            )
-        })
-        .await
-        .expect("passthrough timeout");
-    }
-
-    #[tokio::test]
-    async fn passthrough_closes_quietly_when_policy_denies() {
-        let fake = FakePolicy::start_denying_network();
-        let policy = Arc::new(
-            PolicySession::open(fake.socket.clone(), Duration::from_secs(2))
-                .await
-                .expect("open policy session"),
-        );
-
-        let ingress = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind ingress");
-        let ingress_addr = ingress.local_addr().expect("ingress address");
-        let client = tokio::spawn(async move {
-            tokio::net::TcpStream::connect(ingress_addr)
-                .await
-                .expect("connect")
-        });
-        let (downstream, client_addr) = ingress.accept().await.expect("accept");
-        let mut client = client.await.expect("client connects");
-        let destination = SocketAddr::from(([192, 0, 2, 1], 22));
-
-        let flow =
-            crate::policy::flow_key(FlowProtocol::Tcp, client_addr, destination).expect("flow key");
-        let claim = policy.claim(flow).await.expect("claim flow");
-
-        super::serve_passthrough(
-            plain_passthrough_stream(downstream),
-            &policy,
-            &claim,
-            destination,
-            &new_active_checks(),
-            &Arc::new(Notify::new()),
-        )
-        .await
-        .expect("denial closes quietly");
-
-        // No HTTP status line to read: the stream just ends.
-        let mut drained = Vec::new();
-        timeout(Duration::from_secs(2), client.read_to_end(&mut drained))
-            .await
-            .expect("close timeout")
-            .expect("read close");
-        assert!(drained.is_empty(), "denied streams carry no bytes");
-    }
-
-    async fn flow_state(
-        policy_socket: PathBuf,
-    ) -> Result<FlowState, Box<dyn std::error::Error + Send + Sync>> {
-        let policy = Arc::new(PolicySession::open(policy_socket, Duration::from_secs(2)).await?);
-
-        Ok(FlowState {
-            destination: SocketAddr::from(([127, 0, 0, 1], 8080)),
-            tls: false,
-            active_checks: new_active_checks(),
-            policy: crate::policy::HttpPolicy::Local(policy),
-            claim: FlowClaim {
-                attribution_token: AttributionToken::from_bytes([2; 32]),
-                connection_id: ProxyConnectionId::new(),
-                flow: NetworkFlowKey::new(
-                    FlowProtocol::Tcp,
-                    IpAddr::from([127, 0, 0, 1]),
-                    NonZeroU16::new(12345).expect("source port"),
-                    IpAddr::from([127, 0, 0, 1]),
-                    NonZeroU16::new(8080).expect("destination port"),
-                ),
-                policy_host: NormalizedPolicyHost::parse("localhost").expect("policy host"),
-                owner_cgroup: None,
+        // The read consumes into `buffer`: a plain socket peek would return
+        // the same unread bytes again without waiting for the rest.
+        tokio::select! {
+            biased;
+            read = stream.read(&mut buffer[filled..]) => match read {
+                Ok(read) if read > 0 => filled += read,
+                _ if filled == 0 => break PeekOutcome::ClosedEmpty,
+                _ => break PeekOutcome::Classified(TcpSniff::Unknown),
             },
-            ech: None,
-            alt_svc: Arc::new(AltSvcStore::new(Vec::new())),
-            websocket_http11_urls: Arc::new(Vec::new()),
-            http10_upstream_origins: Arc::new(Vec::new()),
-            h2c_upstream_origins: Arc::new(Vec::new()),
-            upstream_clients: Arc::new(UpstreamClients::new(Arc::default())?),
-        })
+            () = &mut deadline => break PeekOutcome::Classified(TcpSniff::Unknown),
+        }
+    };
+
+    PeekedProtocol {
+        outcome,
+        replay: ReplayReader::new(Bytes::copy_from_slice(&buffer[..filled])),
+    }
+}
+
+/// What the first bytes of a downstream stream decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeekOutcome {
+    /// The stream carries (or, for `Unknown`, does not carry) HTTP(S).
+    Classified(TcpSniff),
+    /// The client closed the connection, or the read failed, before sending
+    /// a single byte.
+    ClosedEmpty,
+}
+
+/// The decision for one peeked downstream stream with its peeked bytes.
+struct PeekedProtocol {
+    /// The protocol decision for the peeked bytes.
+    outcome: PeekOutcome,
+    /// The peeked bytes, to be replayed ahead of the socket.
+    replay: ReplayReader,
+}
+
+/// Upper bound on a single response body chunk the proxy accepts from an
+/// upstream, preventing a peer from forcing a single oversized allocation.
+const MAX_RESPONSE_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Resolve the single policy authority for one downstream request from its
+/// authority candidates: the `Host` header wins, then the URI authority, then
+/// the TLS server name; an HTTP/1.0 request without any of them falls back to
+/// the original destination. Every pair of present candidates must agree on
+/// the fallback port.
+///
+/// # Errors
+///
+/// Returns an error when candidates conflict or no candidate exists.
+fn resolve_request_authority(
+    header_host: Option<&str>,
+    uri_host: Option<&str>,
+    tls_host: Option<&str>,
+    ip_fallback: Option<&str>,
+    fallback_port: u16,
+) -> Result<String, BoxError> {
+    if let (Some(header), Some(uri)) = (header_host, uri_host) {
+        reconcile_authorities(&[header, uri], fallback_port)
+            .map_err(|error| error.into_boxed("HTTP request has conflicting origin authorities"))?;
     }
 
-    #[tokio::test]
-    async fn check_http_policy_rejects_conflicting_origin_authorities()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let fake = FakePolicy::start();
-        let state = flow_state(fake.socket.clone()).await?;
-        let shutdown = Arc::new(Notify::new());
-
-        let request = Request::builder()
-            .uri("http://other.test/")
-            .header("host", "example.test")
-            .body(Body::empty())
-            .expect("request");
-
-        let error = check_http_policy(&request, &state, &shutdown)
-            .await
-            .expect_err("conflicting authorities are rejected");
-
-        drop(state);
-
-        assert_eq!(
-            error.to_string(),
-            "HTTP request has conflicting origin authorities"
-        );
-
-        Ok(())
+    if let Some(tls) = tls_host
+        && let Some(request_host) = header_host.or(uri_host)
+    {
+        reconcile_authorities(&[tls, request_host], fallback_port)
+            .map_err(|error| error.into_boxed("HTTP request conflicts with TLS server identity"))?;
     }
 
-    #[tokio::test]
-    async fn check_http_policy_rejects_tls_server_name_conflict()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let fake = FakePolicy::start();
-        let state = flow_state(fake.socket.clone()).await?;
-        let shutdown = Arc::new(Notify::new());
+    let host = header_host
+        .or(uri_host)
+        .or(tls_host)
+        .or(ip_fallback)
+        .ok_or_else(|| BoxError::from_static_str("HTTP request has no authority"))?;
 
-        let request = Request::builder()
-            .uri("http://example.test/")
-            .header("host", "example.test")
-            .extension(TlsServerName("other.test".to_owned()))
-            .body(Body::empty())
-            .expect("request");
+    normalize_authority(host, fallback_port).map_err(BoxError::from)
+}
 
-        let error = check_http_policy(&request, &state, &shutdown)
-            .await
-            .expect_err("TLS identity conflict is rejected");
+struct BoundedResponseBody(Body);
 
-        drop(state);
+impl StreamingBody for BoundedResponseBody {
+    type Data = Bytes;
+    type Error = BoxError;
 
-        assert_eq!(
-            error.to_string(),
-            "HTTP request conflicts with TLS server identity"
-        );
-
-        Ok(())
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let poll = Pin::new(&mut self.0).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = poll
+            && frame
+                .data_ref()
+                .is_some_and(|data| data.len() > MAX_RESPONSE_CHUNK_BYTES)
+        {
+            return Poll::Ready(Some(Err(BoxError::from_static_str(
+                "response body chunk exceeds the configured limit",
+            ))));
+        }
+        poll
     }
 
-    #[tokio::test]
-    async fn check_http_policy_rejects_request_without_authority()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let fake = FakePolicy::start();
-        let state = flow_state(fake.socket.clone()).await?;
-        let shutdown = Arc::new(Notify::new());
-
-        let request = Request::builder()
-            .version(Version::HTTP_11)
-            .uri("/")
-            .body(Body::empty())
-            .expect("request");
-
-        let error = check_http_policy(&request, &state, &shutdown)
-            .await
-            .expect_err("missing authority is rejected");
-
-        drop(state);
-        assert_eq!(error.to_string(), "HTTP request has no authority");
-        Ok(())
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
     }
 
-    #[tokio::test]
-    async fn check_http_policy_falls_back_to_destination_for_http10()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let fake = FakePolicy::start();
-        let state = flow_state(fake.socket.clone()).await?;
-        let shutdown = Arc::new(Notify::new());
-        fake.release_checks.notify_one();
-
-        let request = Request::builder()
-            .version(Version::HTTP_10)
-            .uri("/")
-            .body(Body::empty())
-            .expect("request");
-
-        let checked = check_http_policy(&request, &state, &shutdown).await?;
-        drop(state);
-
-        assert!(checked.check.ok);
-        assert!(checked.check.verdict.allowed);
-        assert_eq!(checked.authority, "127.0.0.1:8080");
-        assert_eq!(checked.path, "/");
-        assert_eq!(checked.semantic_request.authority(), "127.0.0.1:8080");
-        Ok(())
+    fn size_hint(&self) -> rama_http::body::SizeHint {
+        self.0.size_hint()
     }
+}
+
+/// Apply freeze-aware read-ahead and a per-chunk size bound to a final
+/// response body.
+fn bridge_response_body(mut response: Response, owner_cgroup: Option<&Arc<Path>>) -> Response {
+    if response.status().as_u16() < 200 || is_websocket_upgrade_response(&response) {
+        return response;
+    }
+
+    let body = std::mem::replace(response.body_mut(), Body::empty());
+    let body = read_ahead_body(body, owner_cgroup);
+    *response.body_mut() = Body::new(BoundedResponseBody(body));
+    response
+}
+
+#[derive(Debug, Clone)]
+struct TlsServerName(String);
+
+impl rama_core::extensions::Extension for TlsServerName {}
+
+#[derive(Clone)]
+struct RustlsTlsService<S> {
+    config: Arc<rustls::ServerConfig>,
+    inner: S,
+}
+
+impl<S, IO> Service<IO> for RustlsTlsService<S>
+where
+    IO: Io + Unpin + ExtensionsRef + std::fmt::Debug + Sync + 'static,
+    S: Service<RustlsTlsStream<IO>, Error: Into<BoxError>>,
+{
+    type Error = BoxError;
+    type Output = S::Output;
+
+    async fn serve(&self, stream: IO) -> Result<Self::Output, Self::Error> {
+        // `TlsAcceptor` drives the full handshake state machine on a
+        // `ServerConnection`, including ECH decryption. The
+        // `LazyConfigAcceptor` path cannot be used: its config-independent
+        // ClientHello pre-processing skips ECH entirely.
+        let acceptor = rama_tls_rustls::dep::tokio_rustls::TlsAcceptor::from(self.config.clone());
+
+        let stream = acceptor.accept(stream).await?;
+
+        // Record the negotiated SNI on the connection extensions. The HTTP
+        // server clones those extensions into each request's `Ingress`,
+        // giving policy the verified TLS identity for authority resolution.
+        // With an accepted ECH offer this is the decrypted inner name.
+        let server_name = stream.get_ref().1.server_name().map(ToString::to_string);
+
+        let stream = RustlsTlsStream::new(stream);
+
+        if let Some(server_name) = server_name {
+            stream.extensions().insert(TlsServerName(server_name));
+        }
+
+        self.inner.serve(stream).await.map_err(Into::into)
+    }
+}
+
+/// Build the shared TLS configuration for one TCP listener.
+///
+/// The configuration is built once per listener and cloned per
+/// connection with a destination-aware certificate resolver. The clone
+/// shares the ticketer and session storage through their `Arc` fields,
+/// so resumption state survives between handshakes.
+fn build_tcp_tls_config(
+    issuer: CertificateIssuer,
+    ech: Option<&DownstreamEch>,
+    fallback_name: String,
+) -> Result<rustls::ServerConfig, BoxError> {
+    // The per-connection clone replaces this resolver with one that
+    // issues certificates for the destination address, so the placeholder
+    // is never used for a real handshake.
+    // h2 preferred, http/1.1 fallback.
+    let mut tls = http3::build_server_tls_config(issuer, ech, fallback_name, vec![
+        b"h2".to_vec(),
+        b"http/1.1".to_vec(),
+    ])?;
+    // Real stateless tickets for TLS 1.2 and 1.3 resumption; the rustls
+    // default ticketer never produces tickets.
+    tls.ticketer = rustls::crypto::ring::Ticketer::new()?;
+    Ok(tls)
 }

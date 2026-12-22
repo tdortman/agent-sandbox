@@ -10,12 +10,7 @@ LOOPBACK_HANDOFF_IP6="@loopbackHandoffIp6@"
 # and in boot.kernel.sysctl, the one host-wide relaxation. `default` is left
 # alone. Without rp_filter=0, replies to 169.254.100.1 from the netns are
 # dropped and DNS connections time out.
-sysctl -w net.ipv4.ip_forward=1
-sysctl -w net.ipv4.conf.all.rp_filter=0
-sysctl -w "net.ipv4.conf.${HOST_IF}.rp_filter=0"
-sysctl -w net.ipv6.conf.all.forwarding=1
-sysctl -w "net.ipv6.conf.${HOST_IF}.forwarding=1"
-
+sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 "net.ipv4.conf.${HOST_IF}.rp_filter=0" net.ipv6.conf.all.forwarding=1 "net.ipv6.conf.${HOST_IF}.forwarding=1"
 # route_localnet is the OR of `all` and the interface, so the veth alone
 # lets DNATed packets reach 127.0.0.1 without opening 127/8 elsewhere.
 sysctl -w "net.ipv4.conf.${HOST_IF}.route_localnet=1"

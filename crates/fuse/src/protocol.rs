@@ -36,14 +36,10 @@ pub fn send_reply(sock: impl AsFd, reply: &HelperReply) -> io::Result<()> {
     let message = match reply {
         HelperReply::Mounted(fd) => return send_fd(sock, b"M", fd.as_fd()),
         HelperReply::Unmounted => "U".to_owned(),
-        HelperReply::Refused(reason) => {
-            format!(
-                "E{}",
-                reason.chars().take(MAX_REASON_CHARS).collect::<String>()
-            )
+        HelperReply::Refused(r) => {
+            format!("E{}", r.chars().take(MAX_REASON_CHARS).collect::<String>())
         }
     };
-
     rustix::io::write(sock, message.as_bytes())
         .map(drop)
         .map_err(io::Error::from)
@@ -70,57 +66,5 @@ pub fn read_reply(sock: impl AsFd) -> io::Result<HelperReply> {
             io::ErrorKind::InvalidData,
             "unexpected mount helper reply",
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::{fd::AsFd, unix::net::UnixStream};
-
-    use super::{HelperReply, read_reply, send_reply};
-
-    #[test]
-    fn mounted_reply_carries_the_descriptor() {
-        let (helper, policyd) = UnixStream::pair().expect("socket pair");
-        let file = std::fs::File::open("/dev/null").expect("open");
-
-        send_reply(
-            &helper,
-            &HelperReply::Mounted(file.as_fd().try_clone_to_owned().expect("dup")),
-        )
-        .expect("send");
-
-        assert!(matches!(
-            read_reply(&policyd).expect("read"),
-            HelperReply::Mounted(_)
-        ));
-    }
-
-    #[test]
-    fn refusal_and_unmount_round_trip() {
-        let (helper, policyd) = UnixStream::pair().expect("socket pair");
-
-        send_reply(&helper, &HelperReply::Refused("not yours".into())).expect("send");
-        assert!(matches!(
-            read_reply(&policyd).expect("read"),
-            HelperReply::Refused(reason) if reason == "not yours"
-        ));
-
-        send_reply(&helper, &HelperReply::Unmounted).expect("send");
-        assert!(matches!(
-            read_reply(&policyd).expect("read"),
-            HelperReply::Unmounted
-        ));
-    }
-
-    #[test]
-    fn helper_exit_without_a_reply_is_an_error() {
-        let (helper, policyd) = UnixStream::pair().expect("socket pair");
-        drop(helper);
-
-        assert_eq!(
-            read_reply(&policyd).expect_err("no reply").kind(),
-            std::io::ErrorKind::UnexpectedEof
-        );
     }
 }

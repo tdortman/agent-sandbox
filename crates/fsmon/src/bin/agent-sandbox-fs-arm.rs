@@ -6,6 +6,8 @@
 
 use std::{
     ffi::{CStr, CString, OsString},
+    fmt,
+    io::{self, Write as _},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process,
@@ -45,6 +47,12 @@ struct Cli {
     command: Vec<OsString>,
 }
 
+/// Write a diagnostic to stderr. Its reader may be gone, which decides
+/// nothing about the launch, so a failed write is ignored.
+fn diagnose(message: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "agent-sandbox-fs-arm: {message}");
+}
+
 fn main() {
     let cli = Cli::parse();
     let real_args = cli.command;
@@ -67,7 +75,7 @@ fn main() {
         sandbox_session_id,
     );
 
-    eprintln!("agent-sandbox-fs-arm: starting filesystem monitor...");
+    diagnose(format_args!("starting filesystem monitor..."));
 
     // Connect to policyd and request monitor startup.
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -78,15 +86,15 @@ fn main() {
     let reply = runtime
         .block_on(start_monitor(Path::new(&socket_path), ctx))
         .unwrap_or_else(|e| {
-            eprintln!("agent-sandbox-fs-arm: failed to start filesystem monitor: {e}");
+            diagnose(format_args!("failed to start filesystem monitor: {e}"));
             process::exit(1);
         });
 
     if !reply.active {
-        eprintln!(
-            "agent-sandbox-fs-arm: monitor did not activate: {}",
+        diagnose(format_args!(
+            "monitor did not activate: {}",
             reply.error.as_deref().unwrap_or("unknown error")
-        );
+        ));
 
         process::exit(1);
     }
@@ -101,10 +109,8 @@ fn main() {
     let _ = nix::unistd::execvp(cargs[0].as_c_str(), &cstr_refs);
 
     // If execvp returns, it failed.
-    eprintln!(
-        "agent-sandbox-fs-arm: execvp failed: {}",
-        std::io::Error::last_os_error()
-    );
+    let error = io::Error::last_os_error();
+    diagnose(format_args!("execvp failed: {error}"));
 
     process::exit(1);
 }

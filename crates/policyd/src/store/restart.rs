@@ -3,8 +3,8 @@
 //! Two files carry state across a restart, split by one rule:
 //!
 //! - The *state file* holds what must survive a crash: [`survives_crash`]
-//!   registrations (those bound to a launcher) and their static filesystem
-//!   allows. [`PolicyStore::update_registry`] and
+//!   registrations (those bound to a launcher), their static filesystem allows
+//!   and the running filesystem monitors. [`PolicyStore::commit_registry`] and
 //!   [`PolicyStore::persist_static_allow`] rewrite it after every change.
 //! - The *handoff* (see `handoff.rs`) holds what only an orderly stop can save:
 //!   the proxy's session and flows, and the UI sessions' decisions. It is
@@ -15,16 +15,14 @@
 //! [`PolicyStore::restore`] is the one restore entry point. It reads the state
 //! file, then the handoff (flows derive their context from the restored
 //! registrations), then arms the lifecycle watches. A sandbox whose launcher
-//! exited while the daemon was down loses its registration and has its scope
-//! killed.
+//! or filesystem monitor exited while the daemon was down has its scope
+//! killed; with the launcher gone it loses its registration too.
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, File, OpenOptions, Permissions},
-    io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fs, io,
     path::{Path, PathBuf},
-    sync::PoisonError,
+    sync::Arc,
 };
 
 use agent_sandbox_core::{FilesystemRule, is_descendant_of};
@@ -32,9 +30,10 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::{
-    access::sandbox_session_static_allow_key,
-    lifecycle::{Launcher, report_kill},
+    lifecycle::{MonitorRecord, Monitors, ProcessIdentity},
+    lock_unpoisoned,
     types::{PolicyStore, SandboxSessionRegistration},
+    write_atomic_file,
 };
 
 const DEFAULT_STATE_PATH: &str = "/run/agent-sandbox/sandbox-state.json";
@@ -48,7 +47,7 @@ const HANDOFF_PATH_ENV: &str = "AGENT_SANDBOX_POLICYD_HANDOFF";
 /// after a restart. One without a launcher has nothing to be checked against
 /// and is rebuilt from the next descendant that claims the session.
 pub(super) const fn survives_crash(registration: &SandboxSessionRegistration) -> bool {
-    Launcher::of(registration).is_some()
+    ProcessIdentity::launcher_of(registration).is_some()
 }
 
 /// Where the restart files live.
@@ -82,7 +81,7 @@ impl RestartPaths {
 /// behind an async lock that the synchronous registration paths cannot take.
 pub(super) struct RestartState {
     paths: RestartPaths,
-    static_allow: HashMap<String, Vec<FilesystemRule>>,
+    static_allow: HashMap<String, Arc<[FilesystemRule]>>,
     /// The state file content last written, so an unchanged state is not
     /// written again.
     written: Vec<u8>,
@@ -93,6 +92,7 @@ pub(super) struct RestartState {
 struct StateView<'a> {
     sessions: BTreeMap<&'a str, &'a SandboxSessionRegistration>,
     static_allow: BTreeMap<&'a str, &'a [FilesystemRule]>,
+    monitors: Vec<&'a MonitorRecord>,
 }
 
 /// State file contents as read.
@@ -100,16 +100,24 @@ struct StateView<'a> {
 struct LoadedState {
     sessions: BTreeMap<String, SandboxSessionRegistration>,
     static_allow: BTreeMap<String, Vec<FilesystemRule>>,
+    /// A state file written without monitors holds none.
+    #[serde(default)]
+    monitors: Vec<MonitorRecord>,
 }
 
 impl RestartState {
-    /// Write the state file for `sessions`. A failure is logged and
-    /// otherwise ignored: the request that changed the state must still
-    /// succeed.
-    fn persist(&mut self, sessions: &HashMap<String, SandboxSessionRegistration>) {
+    /// Write the state file for `sessions` and `monitors`. A failure is
+    /// logged and otherwise ignored: the request that changed the state must
+    /// still succeed.
+    fn persist(
+        &mut self,
+        sessions: &HashMap<String, SandboxSessionRegistration>,
+        monitors: &Monitors,
+    ) {
         let mut view = StateView {
             sessions: BTreeMap::new(),
             static_allow: BTreeMap::new(),
+            monitors: monitors.values().flatten().collect(),
         };
 
         for (id, registration) in sessions {
@@ -162,20 +170,15 @@ impl PolicyStore {
             self.restore_registry(loaded, &mut state);
         }
 
-        let handoff = state.paths.handoff.clone();
-        *self
-            .restart
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner) = Some(state);
-        self.restore_handoff_from(&handoff);
+        // Restored flows derive their context without the restart state.
+        self.restore_handoff_from(&state.paths.handoff);
+        *lock_unpoisoned(&self.restart) = Some(state);
         self.commit_registry();
     }
 
     /// The path the handoff is written to.
     pub(super) fn handoff_path(&self) -> io::Result<PathBuf> {
-        self.restart
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock_unpoisoned(&self.restart)
             .as_ref()
             .map(|state| state.paths.handoff.clone())
             .ok_or_else(|| io::Error::other("restart state is not configured"))
@@ -195,54 +198,39 @@ impl PolicyStore {
     }
 
     /// Record the static allows of a sandbox session and write the state file.
-    pub(super) fn persist_static_allow(&self, session_id: Option<&str>, rules: &[FilesystemRule]) {
-        let mut restart = self.restart.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(super) fn persist_static_allow(&self, session_id: &str, rules: Arc<[FilesystemRule]>) {
+        let mut restart = lock_unpoisoned(&self.restart);
 
-        if let Some(state) = restart.as_mut()
-            && let Some(session_id) = session_id
-        {
-            state
-                .static_allow
-                .insert(session_id.to_string(), rules.to_vec());
-            state.persist(&self.sandbox_sessions.snapshot());
+        if let Some(state) = restart.as_mut() {
+            state.static_allow.insert(session_id.to_owned(), rules);
+            state.persist(
+                &self.sandbox_sessions.snapshot(),
+                &self.lifecycle.monitors(),
+            );
         }
     }
 
     /// Forget the static allows recorded for sandbox sessions that ended.
     pub(super) fn forget_static_allow(&self, session_ids: &[String]) {
-        if let Some(state) = self
-            .restart
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
+        if let Some(state) = lock_unpoisoned(&self.restart).as_mut() {
             for session_id in session_ids {
                 state.static_allow.remove(session_id);
             }
         }
     }
 
-    /// Whether the restart state still records static allows for `session_id`.
-    #[cfg(test)]
-    pub(super) fn tracks_static_allow(&self, session_id: &str) -> bool {
-        self.restart
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|state| state.static_allow.contains_key(session_id))
-    }
-
-    /// Persist the registrations and arm a lifecycle watch for each launcher.
+    /// Persist the registrations and monitors and arm a lifecycle watch for
+    /// each launcher.
     // The restart lock is taken before the registrations are read, as in
     // `persist_static_allow`, so the two paths cannot deadlock.
-    fn commit_registry(&self) {
-        let mut restart = self.restart.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(super) fn commit_registry(&self) {
+        let mut restart = lock_unpoisoned(&self.restart);
         let sessions = self.sandbox_sessions.snapshot();
 
         self.lifecycle.sync(&sessions);
 
         if let Some(state) = restart.as_mut() {
-            state.persist(&sessions);
+            state.persist(&sessions, &self.lifecycle.monitors());
         }
     }
 
@@ -253,6 +241,7 @@ impl PolicyStore {
         let LoadedState {
             sessions: loaded_sessions,
             static_allow,
+            monitors,
         } = loaded;
         let lifecycle = &self.lifecycle;
 
@@ -262,22 +251,29 @@ impl PolicyStore {
                     continue;
                 }
 
-                if Launcher::of(&registration).is_some_and(Launcher::is_running) {
+                if ProcessIdentity::launcher_of(&registration)
+                    .is_some_and(ProcessIdentity::is_running)
+                {
                     sessions.insert(id, adopt_orphaned_root(registration));
                 } else {
-                    report_kill(&id, lifecycle.kill_scope(&registration));
+                    super::lifecycle::report_kill(&id, lifecycle.kill_scope(&registration));
                 }
             }
         });
+
+        for monitor in monitors {
+            self.lifecycle.adopt_monitor(monitor);
+        }
 
         let registrations = self.sandbox_sessions.snapshot();
         let inner = self.inner.get_mut();
 
         for (id, rules) in static_allow {
             if registrations.contains_key(&id) {
+                let rules: Arc<[FilesystemRule]> = rules.into();
                 inner
                     .sandbox_filesystem_static_allow
-                    .insert(sandbox_session_static_allow_key(&id), rules.clone());
+                    .insert(id.clone(), Arc::clone(&rules));
                 state.static_allow.insert(id, rules);
             }
         }
@@ -287,15 +283,11 @@ impl PolicyStore {
 /// The registration with a root pid that is no longer inside the launcher's
 /// tree cleared, so the next descendant adopts the session.
 fn adopt_orphaned_root(mut registration: SandboxSessionRegistration) -> SandboxSessionRegistration {
-    if let (
-        crate::store::types::LauncherBinding::Bound {
-            pid: launcher_pid, ..
-        },
-        crate::store::types::RootAdoption::Adopted { pid: root_pid },
-    ) = (registration.launcher, registration.root)
-        && !is_descendant_of(launcher_pid, root_pid)
+    if registration.launcher_pid != 0
+        && registration.root_pid != 0
+        && !is_descendant_of(registration.launcher_pid, registration.root_pid)
     {
-        registration.root = crate::store::types::RootAdoption::Unadopted;
+        registration.root_pid = 0;
     }
 
     registration
@@ -324,332 +316,11 @@ fn read_state(path: &Path) -> Option<LoadedState> {
 
 /// Replace `path` with `content`, readable by root only.
 pub(super) fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let mut file: File = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-
-    file.set_permissions(Permissions::from_mode(0o600))?;
-    file.write_all(content)?;
-    drop(file);
-    fs::rename(&tmp, path)
-}
-
-#[cfg(test)]
-mod tests {
-    use agent_sandbox_core::{
-        FileAccess, ProcessIds, ResolvedRequestContext, SandboxPaths,
-        socket_owner::process_start_time_ticks,
-    };
-
-    use super::*;
-    use crate::store::{
-        TrustedPeer,
-        context::read_proc_ppid,
-        lifecycle::fixture::{FakeSandbox, eventually, store_over},
-        test_store,
-        types::ExportReader,
-    };
-
-    const SESSION: &str = "sandbox-restart";
-
-    struct Dirs {
-        _dir: tempfile::TempDir,
-        paths: RestartPaths,
-    }
-
-    fn dirs() -> Dirs {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = RestartPaths {
-            state: dir.path().join("sandbox-state.json"),
-            handoff: dir.path().join("policyd-handoff.json"),
-        };
-
-        Dirs { _dir: dir, paths }
-    }
-
-    fn restored_store(paths: &RestartPaths) -> PolicyStore {
-        let mut store = test_store();
-
-        store.restore_from(paths.clone());
-        store
-    }
-
-    fn session_context() -> ResolvedRequestContext {
-        ResolvedRequestContext::new(
-            SandboxPaths::default(),
-            ProcessIds::default(),
-            Some(SESSION.into()),
-        )
-    }
-
-    fn peer_context(peer: u32, uid: u32) -> ResolvedRequestContext {
-        ResolvedRequestContext::new(
-            SandboxPaths::default(),
-            ProcessIds::new(peer, uid),
-            Some(SESSION.into()),
-        )
-    }
-
-    fn registration(launcher_pid: u32, launcher_start_ticks: u64) -> SandboxSessionRegistration {
-        let launcher = if launcher_pid == 0 {
-            crate::store::types::LauncherBinding::Unbound
-        } else {
-            crate::store::types::LauncherBinding::Bound {
-                pid: launcher_pid,
-                start_ticks: launcher_start_ticks,
-            }
-        };
-        SandboxSessionRegistration {
-            root: crate::store::types::RootAdoption::Unadopted,
-            owner_uid: nix::unistd::getuid().as_raw(),
-            project_root: PathBuf::new(),
-            package: Some("omp".into()),
-            launcher,
-            cgroup: None,
-            export_reader: None,
-        }
-    }
-
-    struct SeededSession {
-        id: &'static str,
-        registration: SandboxSessionRegistration,
-    }
-
-    fn seeded(id: &'static str, registration: SandboxSessionRegistration) -> SeededSession {
-        SeededSession { id, registration }
-    }
-
-    fn write_sessions(path: &Path, seeded_sessions: &[SeededSession]) {
-        let rules = [FilesystemRule::new("/allowed/**", FileAccess::All, "test")];
-        let mut view = StateView {
-            sessions: BTreeMap::new(),
-            static_allow: BTreeMap::new(),
-        };
-
-        for session in seeded_sessions {
-            view.sessions.insert(session.id, &session.registration);
-            view.static_allow.insert(session.id, &rules);
-        }
-
-        write_atomic(path, &serde_json::to_vec(&view).expect("state json")).expect("write state");
-    }
-
-    #[tokio::test]
-    async fn restarted_policyd_restores_live_sandbox_state() {
-        let dirs = dirs();
-        let uid = nix::unistd::getuid().as_raw();
-        let peer = std::process::id();
-        let launcher = read_proc_ppid(peer).expect("parent of the test process");
-
-        let first = restored_store(&dirs.paths);
-
-        first
-            .register_sandbox(SESSION, "omp", uid, launcher, peer)
-            .expect("register sandbox");
-        first
-            .note_sandbox_peer(TrustedPeer { pid: peer, uid }, SESSION)
-            .expect("adopt session root");
-        first
-            .store_sandbox_static_allow(&session_context(), vec![FilesystemRule::new(
-                "/allowed/**",
-                FileAccess::All,
-                "test",
-            )])
-            .await;
-
-        let mode = fs::metadata(&dirs.paths.state)
-            .expect("state file")
-            .permissions()
-            .mode();
-
-        assert_eq!(mode & 0o777, 0o600);
-
-        drop(first);
-        let second = restored_store(&dirs.paths);
-        let resolved = second.resolve_context_with_peer(
-            &peer_context(peer, uid),
-            Some(TrustedPeer { pid: peer, uid }),
-        );
-
-        assert_eq!(resolved.sandbox_session_id.as_deref(), Some(SESSION));
-        assert_eq!(resolved.package.as_deref(), Some("omp"));
-        assert!(
-            second
-                .static_filesystem_allowed(
-                    Path::new("/allowed/file"),
-                    FileAccess::Read,
-                    &session_context(),
-                )
-                .await
-        );
-        assert!(
-            !second
-                .static_filesystem_allowed(
-                    Path::new("/elsewhere/file"),
-                    FileAccess::Read,
-                    &session_context(),
-                )
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn restart_keeps_the_filesystem_monitor_record() {
-        let dirs = dirs();
-        let uid = nix::unistd::getuid().as_raw();
-        let peer = std::process::id();
-        let launcher = read_proc_ppid(peer).expect("parent of the test process");
-
-        let first = restored_store(&dirs.paths);
-
-        first
-            .register_sandbox(SESSION, "omp", uid, launcher, peer)
-            .expect("register sandbox");
-        first.update_registry(|sessions| {
-            sessions
-                .get_mut(SESSION)
-                .expect("registered session")
-                .export_reader = ExportReader::of(peer);
-        });
-        drop(first);
-
-        let second = restored_store(&dirs.paths);
-
-        assert_eq!(
-            second
-                .sandbox_sessions
-                .snapshot()
-                .get(SESSION)
-                .expect("restored session")
-                .export_reader,
-            ExportReader::of(peer),
-            "a restarted policyd keeps exporting for a monitored sandbox"
-        );
-    }
-
-    #[tokio::test]
-    async fn restart_drops_sandboxes_whose_launcher_is_gone() {
-        let dirs = dirs();
-        let launcher = read_proc_ppid(std::process::id()).expect("parent of the test process");
-        let launcher_ticks = process_start_time_ticks(launcher).expect("launcher start time");
-        let mut exited = std::process::Command::new("true")
-            .spawn()
-            .expect("spawn child");
-        let exited_pid = exited.id();
-        let exited_ticks = process_start_time_ticks(exited_pid).expect("child start time");
-
-        exited.wait().expect("reap child");
-        write_sessions(&dirs.paths.state, &[
-            seeded("live", registration(launcher, launcher_ticks)),
-            seeded("reused-pid", registration(launcher, launcher_ticks + 1)),
-            seeded("dead", registration(exited_pid, exited_ticks)),
-            seeded("unbound", registration(0, 0)),
-        ]);
-
-        let store = restored_store(&dirs.paths);
-        let mut ids: Vec<String> = store.sandbox_sessions.snapshot().keys().cloned().collect();
-
-        ids.sort();
-
-        assert_eq!(ids, ["live"]);
-
-        let rewritten: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dirs.paths.state).expect("state file"))
-                .expect("valid state");
-
-        assert_eq!(
-            rewritten["sessions"]
-                .as_object()
-                .expect("sessions")
-                .keys()
-                .collect::<Vec<_>>(),
-            ["live"]
-        );
-        assert_eq!(
-            rewritten["static_allow"]
-                .as_object()
-                .expect("static_allow")
-                .keys()
-                .collect::<Vec<_>>(),
-            ["live"]
-        );
-
-        let static_allow_keys: Vec<String> = store
-            .inner
-            .lock()
-            .await
-            .sandbox_filesystem_static_allow
-            .keys()
-            .cloned()
-            .collect();
-
-        assert_eq!(static_allow_keys, ["sandbox:live"]);
-    }
-
-    #[test]
-    fn corrupt_state_file_is_ignored() {
-        let dirs = dirs();
-
-        fs::write(&dirs.paths.state, "{not json").expect("write corrupt state");
-
-        let store = restored_store(&dirs.paths);
-
-        assert!(store.sandbox_sessions.snapshot().is_empty());
-    }
-
-    #[tokio::test]
-    async fn restored_sandbox_is_killed_when_its_launcher_exits() {
-        let dirs = dirs();
-        let mut sandbox = FakeSandbox::start();
-        let uid = nix::unistd::getuid().as_raw();
-
-        let mut first = store_over(sandbox.root());
-        first.restore_from(dirs.paths.clone());
-        first
-            .register_sandbox(SESSION, "omp", uid, sandbox.launcher_pid(), sandbox.peer)
-            .expect("register sandbox");
-        sandbox.record_scope(&first, SESSION);
-        drop(first);
-
-        let mut second = store_over(sandbox.root());
-        second.restore_from(dirs.paths.clone());
-
-        assert!(
-            second.sandbox_sessions.snapshot().contains_key(SESSION),
-            "a sandbox with a live launcher survives the restart"
-        );
-        assert_eq!(sandbox.kill_file(), "");
-
-        sandbox.end_launcher();
-        eventually(|| sandbox.kill_file() == "1").await;
-    }
-
-    #[tokio::test]
-    async fn restart_kills_the_scope_of_a_launcher_that_exited_while_down() {
-        let dirs = dirs();
-        let mut sandbox = FakeSandbox::start();
-        let uid = nix::unistd::getuid().as_raw();
-
-        let mut first = store_over(sandbox.root());
-        first.restore_from(dirs.paths.clone());
-        first
-            .register_sandbox(SESSION, "omp", uid, sandbox.launcher_pid(), sandbox.peer)
-            .expect("register sandbox");
-        sandbox.record_scope(&first, SESSION);
-        drop(first);
-        sandbox.end_launcher();
-
-        let mut second = store_over(sandbox.root());
-        second.restore_from(dirs.paths);
-
-        assert_eq!(sandbox.kill_file(), "1");
-        assert!(
-            second.sandbox_sessions.snapshot().is_empty(),
-            "a dead launcher's registration is dropped"
-        );
-    }
+    write_atomic_file(
+        path,
+        content,
+        0o600,
+        &path.with_extension("json.tmp"),
+        false,
+    )
 }

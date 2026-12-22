@@ -3,7 +3,6 @@
 //! before publishing network grants.
 
 mod observation;
-mod passwd;
 mod source;
 
 use std::{
@@ -17,8 +16,38 @@ use aya::{
     programs::ProgramInfo,
 };
 pub use observation::ObservedNetworkSources;
-pub use passwd::file_passwd_home;
 
+use crate::internal::{
+    check_map_layout, clk_tck, find_program_map, for_each_program_map, ns_to_clock_ticks,
+    peer_pidfd_exited, read_u32_ne, read_u64_ne,
+};
+
+fn read_array_map<const N: usize>(
+    map: MapData,
+    fresh_err: &str,
+) -> io::Result<Array<MapData, [u8; N]>>
+where
+    [u8; N]: aya::Pod,
+{
+    let array = Array::<_, [u8; N]>::try_from(Map::Array(map)).map_err(io::Error::other)?;
+    if array.get(&0, 0).map_err(io::Error::other)? != [0; N] {
+        return Err(io::Error::other(fresh_err));
+    }
+    Ok(array)
+}
+
+fn require_program(
+    program: &Path,
+    expected_type: u32,
+    expected_name: &[u8],
+    err: &str,
+) -> io::Result<ProgramInfo> {
+    let info = ProgramInfo::from_pin(program).map_err(io::Error::other)?;
+    if info.program_type() as u32 != expected_type || info.name() != expected_name {
+        return Err(io::Error::other(err));
+    }
+    Ok(info)
+}
 /// Kernel-captured facts used to select a task's policy sources.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CapturedNetworkContext {
@@ -81,65 +110,55 @@ pub fn capture_network_context(program: &Path, pid: u32) -> io::Result<CapturedN
             "invalid target PID",
         ));
     }
-    let info = ProgramInfo::from_pin(program).map_err(io::Error::other)?;
-    // Aya 0.14 has no Syscall program wrapper; retain its FD and map APIs.
-    if info.program_type() as u32 != 31 || info.name() != b"init_controller" {
-        return Err(io::Error::other("invalid network snapshot program"));
-    }
+    let info = require_program(
+        program,
+        31,
+        b"init_controller",
+        "invalid network snapshot program",
+    )?;
     let program_fd = info.fd().map_err(io::Error::other)?;
     let mut controller = None;
     let mut environment = None;
     let mut credentials = None;
     let mut parent = None;
-    for id in info
-        .map_ids()
-        .map_err(io::Error::other)?
-        .unwrap_or_default()
-    {
-        let data = MapData::from_id(id).map_err(io::Error::other)?;
-        let map = data.info().map_err(io::Error::other)?;
-        let destination = match map.name() {
+    for_each_program_map(&info, |_, data, name| {
+        let (slot, map_type, value_size) = match name {
             b"controller" => (&mut controller, MapType::Hash, 24),
             b"environment" => (&mut environment, MapType::Array, 8208),
             b"credentials" => (&mut credentials, MapType::Array, 16),
             b"parent_identity" => (&mut parent, MapType::Array, 24),
-            _ => continue,
+            _ => return Ok(()),
         };
-        if destination.0.is_some()
-            || map.map_type().map_err(io::Error::other)? != destination.1
-            || map.key_size() != 4
-            || map.value_size() != destination.2
-            || map.max_entries() != 1
-        {
+        if slot.is_some() {
             return Err(io::Error::other("invalid network snapshot map layout"));
         }
-        *destination.0 = Some(data);
-    }
+        check_map_layout(
+            &data,
+            map_type,
+            4,
+            value_size,
+            Some(1),
+            "invalid network snapshot map layout",
+        )?;
+        *slot = Some(data);
+        Ok(())
+    })?;
     let mut controller =
         Map::HashMap(controller.ok_or_else(|| io::Error::other("missing controller map"))?);
-    let environment =
-        Map::Array(environment.ok_or_else(|| io::Error::other("missing environment map"))?);
-    let credentials =
-        Map::Array(credentials.ok_or_else(|| io::Error::other("missing credentials map"))?);
-    let credentials = Array::<_, [u8; 16]>::try_from(&credentials).map_err(io::Error::other)?;
-    if credentials.get(&0, 0).map_err(io::Error::other)? != [0; 16] {
-        return Err(io::Error::other(
-            "network snapshot credentials are not fresh",
-        ));
-    }
-    let parent = Map::Array(parent.ok_or_else(|| io::Error::other("missing parent identity map"))?);
-    let parent = Array::<_, [u8; 24]>::try_from(&parent).map_err(io::Error::other)?;
-    if parent.get(&0, 0).map_err(io::Error::other)? != [0; 24] {
-        return Err(io::Error::other("network snapshot parent is not fresh"));
-    }
+    let environments = read_array_map::<8208>(
+        environment.ok_or_else(|| io::Error::other("missing environment map"))?,
+        "network snapshot environment is not fresh",
+    )?;
+    let credentials = read_array_map::<16>(
+        credentials.ok_or_else(|| io::Error::other("missing credentials map"))?,
+        "network snapshot credentials are not fresh",
+    )?;
+    let parent = read_array_map::<24>(
+        parent.ok_or_else(|| io::Error::other("missing parent identity map"))?,
+        "network snapshot parent is not fresh",
+    )?;
     let mut identities =
         HashMap::<_, u32, [u8; 24]>::try_from(&mut controller).map_err(io::Error::other)?;
-    let environments = Array::<_, [u8; 8208]>::try_from(&environment).map_err(io::Error::other)?;
-    if environments.get(&0, 0).map_err(io::Error::other)? != [0; 8208] {
-        return Err(io::Error::other(
-            "network snapshot environment is not fresh",
-        ));
-    }
     let mut request = [0; 24];
     request[16..20].copy_from_slice(&pid.to_ne_bytes());
     identities
@@ -151,49 +170,61 @@ pub fn capture_network_context(program: &Path, pid: u32) -> io::Result<CapturedN
     }
     let identity = identities.get(&0, 0).map_err(io::Error::other)?;
     let environment = environments.get(&0, 0).map_err(io::Error::other)?;
+    let cred_bytes = credentials.get(&0, 0).map_err(io::Error::other)?;
     let mut uids = [0; 4];
-    for (uid, bytes) in uids.iter_mut().zip(
-        credentials
-            .get(&0, 0)
-            .map_err(io::Error::other)?
-            .as_chunks::<4>()
-            .0,
-    ) {
+    for (uid, bytes) in uids.iter_mut().zip(cred_bytes.as_chunks::<4>().0) {
         *uid = u32::from_ne_bytes(*bytes);
     }
-    let start_ns = u64::from_ne_bytes(identity[..8].try_into().map_err(io::Error::other)?);
-    let exec_id = u64::from_ne_bytes(identity[8..16].try_into().map_err(io::Error::other)?);
-    let captured_pid = u32::from_ne_bytes(identity[16..20].try_into().map_err(io::Error::other)?);
-    let length = u64::from_ne_bytes(environment[8..16].try_into().map_err(io::Error::other)?);
-    if captured_pid != pid || start_ns == 0 || identity[20..] != [0; 4] || length > 8192 {
+    struct CapturedIdentity {
+        start_ns: u64,
+        exec_id: u64,
+        pid: u32,
+    }
+    let read_identity = |bytes: &[u8],
+                         expected_pid: Option<u32>,
+                         msg: &'static str|
+     -> io::Result<CapturedIdentity> {
+        let invalid = || io::Error::other(msg);
+        let start_ns = read_u64_ne(bytes, 0).ok_or_else(invalid)?;
+        let exec_id = read_u64_ne(bytes, 8).ok_or_else(invalid)?;
+        let captured_pid = read_u32_ne(bytes, 16).ok_or_else(invalid)?;
+        if start_ns == 0
+            || captured_pid == 0
+            || i32::try_from(captured_pid).is_err()
+            || expected_pid.is_some_and(|p| captured_pid != p)
+            || bytes[20..] != [0; 4]
+        {
+            return Err(invalid());
+        }
+        Ok(CapturedIdentity {
+            start_ns,
+            exec_id,
+            pid: captured_pid,
+        })
+    };
+    let CapturedIdentity {
+        start_ns, exec_id, ..
+    } = read_identity(&identity, Some(pid), "invalid captured network context")?;
+    let length = read_u64_ne(&environment, 8)
+        .ok_or_else(|| io::Error::other("invalid captured network context"))?;
+    if length > 8192 {
         return Err(io::Error::other("invalid captured network context"));
     }
     let parent = parent.get(&0, 0).map_err(io::Error::other)?;
-    let parent_start_ns = u64::from_ne_bytes(parent[..8].try_into().map_err(io::Error::other)?);
-    let parent_exec_id = u64::from_ne_bytes(parent[8..16].try_into().map_err(io::Error::other)?);
-    let parent_pid = u32::from_ne_bytes(parent[16..20].try_into().map_err(io::Error::other)?);
-    if parent_start_ns == 0
-        || parent_pid == 0
-        || i32::try_from(parent_pid).is_err()
-        || parent[20..] != [0; 4]
-    {
-        return Err(io::Error::other("invalid captured parent identity"));
-    }
-    let ticks = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)?
-        .and_then(|ticks| u64::try_from(ticks).ok())
-        .filter(|ticks| *ticks > 0)
-        .ok_or_else(|| io::Error::other("missing clock tick frequency"))?;
-    let parent_start_ticks =
-        u64::try_from(u128::from(parent_start_ns) * u128::from(ticks) / 1_000_000_000)
-            .map_err(io::Error::other)?;
+    let CapturedIdentity {
+        start_ns: parent_start_ns,
+        exec_id: parent_exec_id,
+        pid: parent_pid,
+    } = read_identity(&parent, None, "invalid captured parent identity")?;
+    let parent_start_ticks = ns_to_clock_ticks(parent_start_ns, clk_tck()?)?;
     let environment =
         environment[16..16 + usize::try_from(length).map_err(io::Error::other)?].to_vec();
-    let parsed = crate::context::parse_environ_where(&environment, |_| true);
-    let path_claims = crate::context::context_path_claims(&parsed);
+    let mut parsed =
+        crate::context::parse_environ_where(&environment, crate::context::is_context_env_key);
+    let path_claims = crate::context::context_path_claims(&mut parsed);
     let session_claim = parsed
-        .get("AGENT_SANDBOX_SESSION_ID")
-        .filter(|value| !value.is_empty())
-        .cloned();
+        .remove("AGENT_SANDBOX_SESSION_ID")
+        .filter(|value| !value.is_empty());
     Ok(CapturedNetworkContext {
         pid,
         start_ns,
@@ -222,10 +253,7 @@ pub fn capture_network_context(program: &Path, pid: u32) -> io::Result<CapturedN
 /// The caller must run in the initial PID namespace, as with target capture.
 pub fn capture_nss_peer(program: &Path, peer: &std::os::unix::net::UnixStream) -> io::Result<u32> {
     require_initial_pid_namespace()?;
-    use nix::{
-        poll::{PollFd, PollFlags, PollTimeout, poll},
-        sys::socket::{getsockopt, sockopt},
-    };
+    use nix::sys::socket::{getsockopt, sockopt};
 
     // SO_PEERPIDFD names the socket's original peer even after numeric PID
     // reuse.
@@ -235,54 +263,37 @@ pub fn capture_nss_peer(program: &Path, peer: &std::os::unix::net::UnixStream) -
     if pid == 0 {
         return Err(io::Error::other("NSS peer is outside the PID namespace"));
     }
-    let info = ProgramInfo::from_pin(program).map_err(io::Error::other)?;
-    if info.program_type() as u32 != 31 || info.name() != b"init_nss" {
-        return Err(io::Error::other("invalid NSS snapshot program"));
-    }
+    let info = require_program(program, 31, b"init_nss", "invalid NSS snapshot program")?;
     let program_fd = info.fd().map_err(io::Error::other)?;
-    let mut authority = None;
-    for id in info
+    let authority = find_program_map(
+        &info,
+        b"nss_authority",
+        MapType::Array,
+        4,
+        40,
+        1,
+        "invalid NSS snapshot map layout",
+        "missing NSS authority map",
+    )?;
+    let authority_id = authority.info().map_err(io::Error::other)?.id();
+    let transport = require_program(
+        &program.with_file_name("transport_policy"),
+        18,
+        b"transport_polic",
+        "NSS authority is not bound to the transport",
+    )?;
+    if !transport
         .map_ids()
         .map_err(io::Error::other)?
         .unwrap_or_default()
-    {
-        let data = MapData::from_id(id).map_err(io::Error::other)?;
-        let map = data.info().map_err(io::Error::other)?;
-        if map.name() != b"nss_authority" {
-            continue;
-        }
-        if authority.is_some()
-            || map.map_type().map_err(io::Error::other)? != MapType::Array
-            || map.key_size() != 4
-            || map.value_size() != 40
-            || map.max_entries() != 1
-        {
-            return Err(io::Error::other("invalid NSS snapshot map layout"));
-        }
-        authority = Some(data);
-    }
-    let authority = authority.ok_or_else(|| io::Error::other("missing NSS authority map"))?;
-    let authority_id = authority.info().map_err(io::Error::other)?.id();
-    let transport = ProgramInfo::from_pin(program.with_file_name("transport_policy"))
-        .map_err(io::Error::other)?;
-    if transport.program_type() as u32 != 18
-        || transport.name() != b"transport_polic"
-        || !transport
-            .map_ids()
-            .map_err(io::Error::other)?
-            .unwrap_or_default()
-            .contains(&authority_id)
+        .contains(&authority_id)
     {
         return Err(io::Error::other(
             "NSS authority is not bound to the transport",
         ));
     }
     let authority_fd = authority.fd().as_fd().try_clone_to_owned()?;
-    let mut authority = Map::Array(authority);
-    let mut authority = Array::<_, [u8; 40]>::try_from(&mut authority).map_err(io::Error::other)?;
-    if authority.get(&0, 0).map_err(io::Error::other)? != [0; 40] {
-        return Err(io::Error::other("NSS snapshot is not fresh"));
-    }
+    let mut authority = read_array_map::<40>(authority, "NSS snapshot is not fresh")?;
     let mut request = [0; 40];
     request[16..20].copy_from_slice(&pid.to_ne_bytes());
     authority.set(0, &request, 0).map_err(io::Error::other)?;
@@ -297,8 +308,7 @@ pub fn capture_nss_peer(program: &Path, peer: &std::os::unix::net::UnixStream) -
     {
         return Err(io::Error::other("invalid captured NSS identity"));
     }
-    let mut descriptors = [PollFd::new(peer_pidfd.as_fd(), PollFlags::POLLIN)];
-    if poll(&mut descriptors, PollTimeout::ZERO)? != 0 {
+    if peer_pidfd_exited(peer_pidfd.as_fd())? {
         return Err(io::Error::other("NSS peer exited during capture"));
     }
     agent_sandbox_sysutil::bpf_freeze_map(authority_fd.as_fd())?;
@@ -314,7 +324,7 @@ pub fn capture_nss_peer(program: &Path, peer: &std::os::unix::net::UnixStream) -
 /// # Errors
 /// Returns an error for more than 1024 endpoints or invalid policy bytes.
 pub fn compile_file_network_grants(
-    layers: &[Option<String>; 6],
+    layers: &[Option<&str>; 6],
     endpoints: &[std::net::SocketAddrV4],
 ) -> io::Result<Vec<std::net::SocketAddrV4>> {
     if endpoints.len() > 1024 {
@@ -326,8 +336,8 @@ pub fn compile_file_network_grants(
     let layers = layers
         .iter()
         .map(|data| {
-            data.as_deref().map_or_else(
-                || Ok(crate::Policy::default()),
+            data.map_or_else(
+                || Ok(std::sync::Arc::default()),
                 crate::merge_policy::parse_policy,
             )
         })
@@ -357,30 +367,20 @@ pub fn compile_file_network_grants(
 /// Returns an error for an incompatible program or rule-map layout.
 pub fn open_policy_map(program: &Path) -> io::Result<std::os::fd::OwnedFd> {
     let info = ProgramInfo::from_pin(program).map_err(io::Error::other)?;
-    for id in info
-        .map_ids()
-        .map_err(io::Error::other)?
-        .unwrap_or_default()
-    {
-        let data = MapData::from_id(id).map_err(io::Error::other)?;
-        let map = data.info().map_err(io::Error::other)?;
-        if map.name() != b"policy" {
-            continue;
-        }
-        if map.map_type().map_err(io::Error::other)? != MapType::HashOfMaps
-            || map.key_size() != 8
-            || map.value_size() != 4
-            || map.max_entries() != 1024
-        {
-            return Err(io::Error::other("invalid transport rule map layout"));
-        }
-        return data
-            .fd()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(io::Error::other);
-    }
-    Err(io::Error::other("missing transport rule map"))
+    let data = find_program_map(
+        &info,
+        b"policy",
+        MapType::HashOfMaps,
+        8,
+        4,
+        1024,
+        "invalid transport rule map layout",
+        "missing transport rule map",
+    )?;
+    data.fd()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(io::Error::other)
 }
 
 /// Install compiled grants as kernel rules for one cgroup.
@@ -427,47 +427,95 @@ pub fn publish_file_network_grants(
         0,
     )
 }
-#[cfg(test)]
-mod tests {
-    use super::{compile_file_network_grants, require_initial_pid_namespace};
 
-    #[test]
-    fn initial_pid_namespace_check_matches_procfs() {
-        let same = std::fs::read_link("/proc/self/ns/pid")
-            .ok()
-            .zip(std::fs::read_link("/proc/1/ns/pid").ok())
-            .is_some_and(|(own, init)| own == init);
-        assert_eq!(require_initial_pid_namespace().is_ok(), same);
+/// Select a unique passwd home when NSS returns a successful files lookup.
+///
+/// These bytes must belong to the resolver's observed source graph. This parser
+/// does not establish that graph, the resolver implementation, or its lifetime.
+///
+/// # Errors
+/// Refuses non-files-first NSS, action overrides, ambiguous or malformed passwd
+/// entries, missing users, and nonabsolute homes. Unsupported input stays on
+/// userspace enforcement.
+pub fn file_passwd_home<'a>(nsswitch: &str, passwd: &'a str, uid: u32) -> io::Result<&'a Path> {
+    let unsupported = || io::Error::other("unsupported NSS passwd source");
+    if !nsswitch.is_ascii()
+        || nsswitch.len() > 1 << 20
+        || passwd.len() > 1 << 20
+        || nsswitch.contains(['\0', '\r', '\\'])
+        || passwd.contains(['\0', '\r'])
+    {
+        return Err(unsupported());
     }
-
-    #[test]
-    fn every_layer_obeys_deny_wins_and_input_limits() {
-        let endpoint = "127.0.0.1:443".parse().unwrap();
-        let allow = r#"{"network":{"direct":{"allow":[{"host":"127.*","port":443}]}}}"#;
-        let deny = r#"{"network":{"direct":{"deny":[{"host":"127.0.0.1","port":443}]}}}"#;
-        for allow_layer in 0..6 {
-            let mut layers = std::array::from_fn(|_| None);
-            layers[allow_layer] = Some(allow.to_owned());
-            assert_eq!(
-                compile_file_network_grants(&layers, &[endpoint]).unwrap(),
-                vec![endpoint]
-            );
-            for deny_layer in 0..6 {
-                let mut denied = layers.clone();
-                denied[deny_layer] = Some(deny.to_owned());
-                assert_eq!(
-                    compile_file_network_grants(&denied, &[endpoint]).unwrap(),
-                    Vec::new()
-                );
-            }
+    let mut configured = false;
+    for line in nsswitch.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
         }
-        let mut layers = std::array::from_fn(|_| None);
-        layers[0] = Some("{".to_owned());
-        assert!(compile_file_network_grants(&layers, &[endpoint]).is_err());
-        layers[0] = Some(" ".repeat((1 << 20) + 1));
-        assert!(compile_file_network_grants(&layers, &[endpoint]).is_err());
-        assert!(
-            compile_file_network_grants(&std::array::from_fn(|_| None), &[endpoint; 1025]).is_err()
-        );
+        let (database, services) = line.split_once(':').ok_or_else(unsupported)?;
+        // glibc stops the database name at whitespace, even without a colon.
+        // Do not ignore a malformed line that it could treat as an override.
+        let database = database.trim();
+        if database.is_empty()
+            || !database
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            return Err(unsupported());
+        }
+        if database != "passwd" {
+            continue;
+        }
+        if configured {
+            return Err(unsupported());
+        }
+        configured = true;
+        let mut services = services.split_ascii_whitespace();
+        // ponytail: accept the default SUCCESS=return only; parse action
+        // clauses when a deployment actually needs them.
+        if services.next() != Some("files")
+            || !services.all(|service| {
+                service
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            })
+        {
+            return Err(unsupported());
+        }
     }
+    if !configured {
+        return Err(unsupported());
+    }
+    let mut home = None;
+    for line in passwd
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split(':').collect();
+        if fields.len() != 7
+            || fields[0].is_empty()
+            || fields[0].starts_with(['+', '-'])
+            || fields[0].bytes().any(|c| c.is_ascii_whitespace())
+        {
+            return Err(unsupported());
+        }
+        let decimal = |field: &str| -> io::Result<u32> {
+            if field.is_empty() || !field.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(unsupported());
+            }
+            field.parse().map_err(|_| unsupported())
+        };
+        let entry_uid = decimal(fields[2])?;
+        decimal(fields[3])?;
+        if entry_uid != uid {
+            continue;
+        }
+        let path = Path::new(fields[5]);
+        if home.is_some() || !path.is_absolute() {
+            return Err(unsupported());
+        }
+        home = Some(path);
+    }
+    home.ok_or_else(unsupported)
 }

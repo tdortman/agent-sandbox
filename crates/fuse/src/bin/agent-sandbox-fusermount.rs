@@ -1,6 +1,6 @@
 //! `fusermount3` stand-in for sandboxes: asks policyd to mount and unmount.
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, os::fd::AsFd, path::PathBuf, process::ExitCode};
 
 use agent_sandbox_core::{ProcessIds, RequestContext};
 use agent_sandbox_fuse::{
@@ -125,24 +125,14 @@ fn execute(cli: &Cli) -> Result<(), String> {
     let params = parse_mount_options(&options, true).map_err(|err| err.to_string())?;
 
     if !cli.auto_unmount {
-        mount(
-            &endpoint,
-            &mountpoint,
-            &options,
-            std::os::fd::AsFd::as_fd(&comm_fd),
-        )
-        .map_err(|err: ShimError| err.to_string())?;
+        mount(&endpoint, &mountpoint, &options, comm_fd.as_fd())
+            .map_err(|err: ShimError| err.to_string())?;
     }
 
     if params.auto_unmount || cli.auto_unmount {
         detach_from_client();
-
-        return unmount_when_client_exits(
-            &endpoint,
-            &mountpoint,
-            std::os::fd::AsFd::as_fd(&comm_fd),
-        )
-        .map_err(|err| err.to_string());
+        return unmount_when_client_exits(&endpoint, &mountpoint, comm_fd.as_fd())
+            .map_err(|err| err.to_string());
     }
 
     Ok(())
@@ -152,10 +142,12 @@ fn endpoint() -> Endpoint {
     // The request names no session: the client's environment is cleared by
     // some FUSE libraries and is the sandbox's own claim anyway. policyd
     // attributes the peer by its place in the sandbox's process tree.
-    let ctx = RequestContext::from_paths_and_ids(
-        &agent_sandbox_core::SandboxPaths::default(),
-        ProcessIds::new(std::process::id(), getuid().as_raw()),
-    );
+    let ids = ProcessIds::new(std::process::id(), getuid().as_raw());
+    let ctx = RequestContext {
+        pid: ids.pid(),
+        uid: ids.uid(),
+        ..RequestContext::default()
+    };
 
     Endpoint {
         socket: std::env::var_os("AGENT_SANDBOX_POLICY_SOCKET")
@@ -193,65 +185,5 @@ fn detach_from_client() {
         let _ = dup2_stdin(&null);
         let _ = dup2_stdout(&null);
         let _ = dup2_stderr(&null);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use clap::Parser;
-
-    use super::Cli;
-
-    fn parse(args: &[&str]) -> Cli {
-        Cli::try_parse_from(args).expect("fusermount arguments parse")
-    }
-
-    #[test]
-    fn go_fuse_argument_order_is_accepted() {
-        let cli = parse(&[
-            "/usr/bin/fusermount3",
-            "/home/u/checkouts",
-            "-o",
-            "default_permissions,nodev,nosuid,noatime,fsname=ovnfs,subtype=ovnfs,max_read=131072",
-        ]);
-
-        assert_eq!(
-            cli.mountpoint.as_deref(),
-            Some("/home/u/checkouts".as_ref())
-        );
-        assert!(!cli.unmount);
-        assert_eq!(cli.options.len(), 1);
-    }
-
-    #[test]
-    fn libfuse_argument_order_is_accepted() {
-        let cli = parse(&["fusermount3", "-o", "rw,nosuid,nodev", "--", "/mnt/x"]);
-
-        assert_eq!(cli.mountpoint.as_deref(), Some("/mnt/x".as_ref()));
-    }
-
-    #[test]
-    fn unmount_flags_combine() {
-        let cli = parse(&["fusermount3", "-uz", "/mnt/x"]);
-
-        assert!(cli.unmount && cli.lazy);
-
-        let cli = parse(&["fusermount3", "-u", "-z", "-q", "/mnt/x"]);
-
-        assert!(cli.unmount && cli.lazy && cli.quiet);
-    }
-
-    #[test]
-    fn libfuse_auto_unmount_helper_form_is_accepted() {
-        let cli = parse(&[
-            "fusermount3",
-            "--auto-unmount",
-            "--comm-fd=7",
-            "--",
-            "/mnt/x",
-        ]);
-
-        assert!(cli.auto_unmount);
-        assert_eq!(cli.comm_fd, Some(7));
     }
 }

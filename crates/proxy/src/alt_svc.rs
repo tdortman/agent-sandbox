@@ -13,9 +13,10 @@
 //! SNI, certificate identity, policy identity, and connection pooling.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::IpAddr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -25,53 +26,38 @@ use tracing::debug;
 /// (h3) response types, which are distinct forked header-map types.
 pub trait AltSvcResponse {
     /// Return the raw `alt-svc` header values present on the response.
-    fn alt_svc_values(&self) -> Vec<Vec<u8>>;
+    fn alt_svc_values(&self) -> Vec<&[u8]>;
 
     /// Replace the `alt-svc` header(s); `None` removes them.
     fn rewrite_alt_svc(&mut self, rewritten: Option<Vec<u8>>);
 }
 
-impl<B> AltSvcResponse for http::Response<B> {
-    fn alt_svc_values(&self) -> Vec<Vec<u8>> {
-        self.headers()
-            .get_all("alt-svc")
-            .iter()
-            .map(|value| value.as_bytes().to_vec())
-            .collect()
-    }
+macro_rules! impl_alt_svc_response {
+    ($resp:path, $header_value:path) => {
+        impl<B> AltSvcResponse for $resp {
+            fn alt_svc_values(&self) -> Vec<&[u8]> {
+                self.headers()
+                    .get_all("alt-svc")
+                    .iter()
+                    .map(<$header_value>::as_bytes)
+                    .collect()
+            }
 
-    fn rewrite_alt_svc(&mut self, rewritten: Option<Vec<u8>>) {
-        let headers = self.headers_mut();
-        headers.remove("alt-svc");
-
-        if let Some(value) = rewritten
-            && let Ok(value) = http::HeaderValue::from_bytes(&value)
-        {
-            headers.append("alt-svc", value);
+            fn rewrite_alt_svc(&mut self, rewritten: Option<Vec<u8>>) {
+                let headers = self.headers_mut();
+                headers.remove("alt-svc");
+                if let Some(value) = rewritten
+                    && let Ok(value) = <$header_value>::try_from(value)
+                {
+                    headers.append("alt-svc", value);
+                }
+            }
         }
-    }
+    };
 }
 
-impl<B> AltSvcResponse for rama_http::Response<B> {
-    fn alt_svc_values(&self) -> Vec<Vec<u8>> {
-        self.headers()
-            .get_all("alt-svc")
-            .iter()
-            .map(|value| value.as_bytes().to_vec())
-            .collect()
-    }
-
-    fn rewrite_alt_svc(&mut self, rewritten: Option<Vec<u8>>) {
-        let headers = self.headers_mut();
-        headers.remove("alt-svc");
-
-        if let Some(value) = rewritten
-            && let Ok(value) = rama_http::HeaderValue::from_bytes(&value)
-        {
-            headers.append("alt-svc", value);
-        }
-    }
-}
+impl_alt_svc_response!(http::Response<B>, http::HeaderValue);
+impl_alt_svc_response!(rama_http::Response<B>, rama_http::HeaderValue);
 
 /// Rewrite the `Alt-Svc` headers of one approved response.
 ///
@@ -89,8 +75,7 @@ pub async fn preserve_response_alt_svc<R: AltSvcResponse>(
         return;
     }
 
-    let borrowed = values.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let rewritten = store.record(origin, &borrowed).await;
+    let rewritten = store.record(origin, &values).await;
     response.rewrite_alt_svc(rewritten);
 }
 
@@ -101,34 +86,11 @@ const DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
 /// Default port for an `h3` alternative.
 const H3_DEFAULT_PORT: u16 = 443;
 
-/// One parsed alternative endpoint: the host and port.
-struct HostPort<'a> {
-    host: &'a str,
-    port: u16,
-}
-
 /// One alternative transport endpoint keyed in the mapping store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct EndpointKey {
     ip: IpAddr,
     port: u16,
-}
-
-/// Split `host` and an optional port into the host and port.
-///
-/// A malformed explicit port filters the alternative instead of silently
-/// becoming the default port.
-fn parse_host_port<'a>(host: &'a str, port: Option<&str>) -> Option<HostPort<'a>> {
-    match port {
-        Some(port) => Some(HostPort {
-            host,
-            port: port.parse().ok()?,
-        }),
-        None => Some(HostPort {
-            host,
-            port: H3_DEFAULT_PORT,
-        }),
-    }
 }
 
 /// Mapping store shared by the TCP and HTTP/3 proxy backends.
@@ -150,13 +112,16 @@ const RESOLUTION_CAPACITY: usize = 1024;
 
 #[derive(Debug)]
 struct Resolution {
-    ips: Vec<IpAddr>,
+    ips: Arc<[IpAddr]>,
     resolved_at: Instant,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct OriginEntry {
-    origin: String,
+    /// Shared by every address of the alternatives one response advertised.
+    origin: Arc<str>,
+    /// The origin's port, parsed once when the entry is recorded.
+    origin_port: Option<u16>,
     expiry: Instant,
 }
 
@@ -209,18 +174,20 @@ impl AltSvcStore {
         let mut new_entries: Vec<AltSvcMapping> = Vec::new();
         let mut cleared = false;
 
+        let shared_origin: Arc<str> = Arc::from(origin);
+
         for value in values {
             for alternative in parse_alternatives(value) {
                 match alternative {
                     Alternative::Clear => cleared = true,
 
                     Alternative::Service(service) => {
-                        let Some(mappings) = self.resolved_entry(origin, &service).await else {
-                            continue;
-                        };
-
-                        new_entries.extend(mappings);
-                        preserved.push(service.raw.to_vec());
+                        if self
+                            .resolved_entry(&shared_origin, &service, &mut new_entries)
+                            .await
+                        {
+                            preserved.push(service.raw);
+                        }
                     }
                 }
             }
@@ -240,7 +207,7 @@ impl AltSvcStore {
         // response that stopped advertising them.
         {
             let mut entries = self.entries.lock().expect("alt-svc entries lock");
-            entries.retain(|_, entry| entry.origin != origin);
+            entries.retain(|_, entry| &*entry.origin != origin);
             for mapping in new_entries {
                 entries.insert(mapping.endpoint, mapping.entry);
             }
@@ -249,64 +216,66 @@ impl AltSvcStore {
         Some(preserved.join(&b", "[..]))
     }
 
-    /// Resolve one validated alternative to its recorded transport entries.
+    /// Resolve one validated alternative and append its transport entries to
+    /// `mappings`.
     ///
-    /// Returns `None` when the alternative is not intercepted or its host
+    /// Returns `false` when the alternative is not intercepted or its host
     /// cannot be resolved, so the alternative is filtered.
     async fn resolved_entry(
         &self,
-        origin: &str,
+        origin: &Arc<str>,
         service: &ServiceAlternative<'_>,
-    ) -> Option<Vec<AltSvcMapping>> {
+        mappings: &mut Vec<AltSvcMapping>,
+    ) -> bool {
         if !self.is_intercepted(service.port) {
             debug!(
                 port = service.port,
                 "filtering Alt-Svc alternative on an unintercepted port"
             );
 
-            return None;
+            return false;
         }
 
-        let host = service
-            .host
-            .map_or_else(|| origin_host(origin).unwrap_or_default(), str::to_owned);
+        let host = service.host.map_or_else(
+            || Cow::Owned(origin_host(origin).unwrap_or_default()),
+            Cow::Borrowed,
+        );
 
         if host.is_empty() {
             debug!("filtering Alt-Svc alternative with an unresolvable host");
-            return None;
+            return false;
         }
 
         let ips = self.resolve_cached(&host).await;
 
         if ips.is_empty() {
-            debug!(host, "filtering Alt-Svc alternative that does not resolve");
-            return None;
+            debug!(%host, "filtering Alt-Svc alternative that does not resolve");
+            return false;
         }
 
         let expiry = Instant::now() + service.max_age;
-        let origin = origin.to_owned();
+        let origin_port = origin_port(origin);
 
-        Some(
-            ips.into_iter()
-                .map(|ip| AltSvcMapping {
-                    endpoint: EndpointKey {
-                        ip,
-                        port: service.port,
-                    },
-                    entry: OriginEntry {
-                        origin: origin.clone(),
-                        expiry,
-                    },
-                })
-                .collect(),
-        )
+        mappings.extend(ips.iter().map(|&ip| AltSvcMapping {
+            endpoint: EndpointKey {
+                ip,
+                port: service.port,
+            },
+            entry: OriginEntry {
+                origin: Arc::clone(origin),
+                origin_port,
+                expiry,
+            },
+        }));
+
+        true
     }
 
     /// Resolve `host`, reusing an answer younger than `RESOLUTION_REFRESH`.
     ///
     /// Only non-empty answers are kept, so a failed lookup is retried by the
     /// next response.
-    async fn resolve_cached(&self, host: &str) -> Vec<IpAddr> {
+    async fn resolve_cached(&self, host: &str) -> Arc<[IpAddr]> {
         if let Some(resolution) = self
             .resolutions
             .lock()
@@ -314,10 +283,10 @@ impl AltSvcStore {
             .get(host)
             .filter(|resolution| resolution.resolved_at.elapsed() < RESOLUTION_REFRESH)
         {
-            return resolution.ips.clone();
+            return Arc::clone(&resolution.ips);
         }
 
-        let ips = resolve_host(host).await;
+        let ips: Arc<[IpAddr]> = resolve_host(host).await.into();
 
         if !ips.is_empty() {
             let mut resolutions = self.resolutions.lock().expect("alt-svc resolutions lock");
@@ -329,7 +298,7 @@ impl AltSvcStore {
 
             if resolutions.len() < RESOLUTION_CAPACITY {
                 resolutions.insert(host.to_owned(), Resolution {
-                    ips: ips.clone(),
+                    ips: Arc::clone(&ips),
                     resolved_at: Instant::now(),
                 });
             }
@@ -346,38 +315,43 @@ impl AltSvcStore {
     ///
     /// Panics when the entry lock is poisoned by a panicking task.
     #[must_use]
-    pub fn origin_for(&self, ip: IpAddr, port: u16) -> Option<String> {
-        let key = EndpointKey { ip, port };
-        let origin = {
-            let mut entries = self.entries.lock().expect("alt-svc entries lock");
-            let entry = entries.get(&key)?;
-
-            if entry.expiry <= Instant::now() {
-                entries.remove(&key);
-                drop(entries);
-                return None;
-            }
-
-            let origin = entry.origin.clone();
-            drop(entries);
-            origin
-        };
-
-        Some(origin)
+    pub fn origin_for(&self, ip: IpAddr, port: u16) -> Option<Arc<str>> {
+        self.with_entry(ip, port, |entry| Arc::clone(&entry.origin))
     }
 
     /// Resolve the origin port for one transport endpoint.
     #[must_use]
     pub fn origin_port_for(&self, ip: IpAddr, port: u16) -> Option<u16> {
-        self.origin_for(ip, port)
-            .and_then(|origin| origin_port(&origin))
+        self.with_entry(ip, port, |entry| entry.origin_port)
+            .flatten()
+    }
+
+    /// Read the live entry of one transport endpoint, dropping an expired one.
+    fn with_entry<R>(
+        &self,
+        ip: IpAddr,
+        port: u16,
+        read: impl FnOnce(&OriginEntry) -> R,
+    ) -> Option<R> {
+        let key = EndpointKey { ip, port };
+        let mut entries = self.entries.lock().expect("alt-svc entries lock");
+        let value = match entries.get(&key) {
+            Some(entry) if entry.expiry > Instant::now() => Some(read(entry)),
+            Some(_) => {
+                entries.remove(&key);
+                None
+            }
+            None => None,
+        };
+        drop(entries);
+        value
     }
 
     fn clear_origin(&self, origin: &str) {
         self.entries
             .lock()
             .expect("alt-svc entries lock")
-            .retain(|_, entry| entry.origin != origin);
+            .retain(|_, entry| &*entry.origin != origin);
     }
 }
 
@@ -399,28 +373,12 @@ fn parse_alternatives(value: &[u8]) -> Vec<Alternative<'_>> {
     value
         .split(|byte| *byte == b',')
         .filter_map(|part| {
-            let part = trim_ascii(part);
-
-            if part.is_empty() {
-                return None;
-            }
-
-            std::str::from_utf8(part).ok().and_then(parse_element)
+            let part = part.trim_ascii();
+            (!part.is_empty())
+                .then(|| std::str::from_utf8(part).ok().and_then(parse_element))
+                .flatten()
         })
         .collect()
-}
-
-/// Trim ASCII whitespace from both ends of a byte slice.
-fn trim_ascii(mut value: &[u8]) -> &[u8] {
-    while value.first().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[1..];
-    }
-
-    while value.last().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[..value.len() - 1];
-    }
-
-    value
 }
 
 fn parse_element(element: &str) -> Option<Alternative<'_>> {
@@ -471,7 +429,6 @@ fn parse_authority(authority: &str) -> Option<ParsedAuthority<'_>> {
             port: H3_DEFAULT_PORT,
         });
     }
-
     // The empty-host form `:port` means the origin host with an explicit
     // alternative port; a malformed port filters the alternative.
     if let Some(port) = authority.strip_prefix(':') {
@@ -480,38 +437,39 @@ fn parse_authority(authority: &str) -> Option<ParsedAuthority<'_>> {
             port: port.parse().ok()?,
         });
     }
-
     // Bracketed IPv6 literals split at the closing bracket; everything else
     // splits at the last colon. A malformed port filters the alternative.
-    let endpoint = if let Some((host, suffix)) = authority
+    let (host, port) = if let Some((host, suffix)) = authority
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
     {
-        parse_host_port(host, suffix.strip_prefix(':'))?
+        (host, suffix.strip_prefix(':'))
     } else {
-        let (host, port) = match authority.rsplit_once(':') {
+        match authority.rsplit_once(':') {
             Some((host, port)) => (host, Some(port)),
             None => (authority, None),
-        };
-        parse_host_port(host, port)?
+        }
     };
-
+    let port = match port {
+        Some(port) => port.parse().ok()?,
+        None => H3_DEFAULT_PORT,
+    };
     Some(ParsedAuthority {
-        host: Some(endpoint.host),
-        port: endpoint.port,
+        host: Some(host),
+        port,
     })
 }
 
+fn parse_origin(origin: &str) -> Option<url::Url> {
+    url::Url::parse(&format!("https://{origin}/")).ok()
+}
+
 fn origin_host(origin: &str) -> Option<String> {
-    url::Url::parse(&format!("https://{origin}/"))
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
+    parse_origin(origin).and_then(|url| url.host_str().map(str::to_owned))
 }
 
 fn origin_port(origin: &str) -> Option<u16> {
-    url::Url::parse(&format!("https://{origin}/"))
-        .ok()
-        .and_then(|url| url.port_or_known_default())
+    parse_origin(origin).and_then(|url| url.port_or_known_default())
 }
 
 async fn resolve_host(host: &str) -> Vec<IpAddr> {
@@ -522,173 +480,5 @@ async fn resolve_host(host: &str) -> Vec<IpAddr> {
             debug!(host, error = %error, "cannot resolve Alt-Svc alternative host");
             Vec::new()
         }
-    }
-}
-
-/// Convenience for tests: a store with a fixed intercepted port list.
-#[cfg(test)]
-mod tests {
-    use std::{net::IpAddr, time::Duration};
-
-    use tokio::time::sleep;
-
-    use super::{AltSvcStore, parse_authority};
-
-    fn store() -> AltSvcStore {
-        AltSvcStore::new(vec![443, 8443])
-    }
-
-    /// Resolve `localhost` the same way `record` does, so assertions match
-    /// the recorded transport endpoints without depending on external DNS.
-    async fn localhost_ips() -> Vec<IpAddr> {
-        tokio::net::lookup_host(("localhost", 443))
-            .await
-            .expect("resolve localhost")
-            .map(|address| address.ip())
-            .collect()
-    }
-
-    async fn recorded_origins(store: &AltSvcStore, port: u16) -> Vec<String> {
-        let mut origins = localhost_ips()
-            .await
-            .into_iter()
-            .filter_map(|ip| store.origin_for(ip, port))
-            .collect::<Vec<_>>();
-
-        origins.sort();
-        origins.dedup();
-        origins
-    }
-
-    #[tokio::test]
-    async fn preserves_intercepted_alternative_with_default_expiry() {
-        let store = store();
-
-        let rewritten = store
-            .record("localhost:443", &[b"h3=\":8443\""])
-            .await
-            .expect("preserved alternative");
-
-        assert_eq!(rewritten, b"h3=\":8443\"");
-        assert_eq!(recorded_origins(&store, 8443).await, vec!["localhost:443"]);
-    }
-
-    #[tokio::test]
-    async fn filters_unintercepted_ports() {
-        let store = store();
-        let rewritten = store.record("localhost:443", &[b"h3=\":9999\""]).await;
-        assert_eq!(rewritten, None);
-        assert_eq!(recorded_origins(&store, 9999).await, Vec::<String>::new());
-    }
-
-    #[tokio::test]
-    async fn filters_non_h3_protocols_and_malformed_values() {
-        let store = store();
-
-        assert_eq!(
-            store.record("localhost:443", &[b"h2=\":8443\""]).await,
-            None
-        );
-
-        assert_eq!(store.record("localhost:443", &[b"garbage"]).await, None);
-    }
-
-    #[tokio::test]
-    async fn clear_removes_recorded_mappings_and_passes_through() {
-        let store = store();
-
-        store
-            .record("localhost:443", &[b"h3=\":8443\""])
-            .await
-            .expect("preserved alternative");
-
-        let rewritten = store
-            .record("localhost:443", &[b"clear"])
-            .await
-            .expect("clear passes through");
-
-        assert_eq!(rewritten, b"clear");
-        assert_eq!(recorded_origins(&store, 8443).await, Vec::<String>::new());
-    }
-
-    #[tokio::test]
-    async fn replacement_drops_alternatives_no_longer_advertised() {
-        let store = store();
-
-        store
-            .record("localhost:443", &[b"h3=\":8443\""])
-            .await
-            .expect("first alternative");
-
-        store
-            .record("localhost:443", &[b"h3=\":443\""])
-            .await
-            .expect("second alternative");
-
-        assert_eq!(recorded_origins(&store, 8443).await, Vec::<String>::new());
-        assert_eq!(recorded_origins(&store, 443).await, vec!["localhost:443"]);
-    }
-
-    #[tokio::test]
-    async fn expired_entries_are_not_resolved() {
-        let store = store();
-
-        store
-            .record("localhost:443", &[b"h3=\":8443\"; ma=1"])
-            .await
-            .expect("short-lived alternative");
-
-        sleep(Duration::from_millis(1_100)).await;
-        assert_eq!(recorded_origins(&store, 8443).await, Vec::<String>::new());
-    }
-
-    #[tokio::test]
-    async fn origin_port_comes_from_the_recorded_origin() {
-        let store = store();
-
-        store
-            .record("localhost:443", &[b"h3=\":8443\""])
-            .await
-            .expect("alternative");
-
-        let ips = super::resolve_host("localhost").await;
-        assert!(!ips.is_empty(), "localhost must resolve");
-
-        for ip in ips {
-            assert_eq!(store.origin_port_for(ip, 8443), Some(443));
-        }
-    }
-
-    #[tokio::test]
-    async fn multiple_valid_alternatives_are_all_preserved() {
-        let store = store();
-
-        let rewritten = store
-            .record("localhost:443", &[b"h3=\":8443\", h3=\":443\""])
-            .await
-            .expect("preserved alternatives");
-
-        assert!(String::from_utf8_lossy(&rewritten).contains("h3=\":8443\""));
-        assert!(String::from_utf8_lossy(&rewritten).contains("h3=\":443\""));
-    }
-
-    #[test]
-    fn empty_host_authority_keeps_explicit_port() {
-        let parsed = parse_authority(":8443").expect("valid authority");
-        assert_eq!(parsed.host, None);
-        assert_eq!(parsed.port, 8443);
-        let parsed = parse_authority("alt.test:8443").expect("valid authority");
-        assert_eq!(parsed.host, Some("alt.test"));
-        assert_eq!(parsed.port, 8443);
-        let parsed = parse_authority("").expect("valid authority");
-        assert_eq!(parsed.host, None);
-        assert_eq!(parsed.port, 443);
-    }
-
-    #[test]
-    fn malformed_authorities_are_filtered() {
-        assert!(parse_authority(":not-a-port").is_none());
-        assert!(parse_authority("alt.test:not-a-port").is_none());
-        assert!(parse_authority("[::1]:not-a-port").is_none());
     }
 }

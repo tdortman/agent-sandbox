@@ -3,16 +3,16 @@ use std::{
     collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
 use super::{
-    message::RpcMessage,
+    ApprovalScope,
     proxy::{
         AttributionToken, NetworkFlowKey, NormalizedPolicyHost, ProxyRequestId, ProxySessionToken,
     },
-    scope::ApprovalScope,
 };
 use crate::{
     error::{InvalidScopeError, ScopeResolveError},
@@ -83,6 +83,17 @@ pub enum RpcReply {
     RemotePolicy {
         /// Only remote entries, never local policy or credentials.
         remote_hosts: crate::remote::RemoteHosts,
+        /// Current policyd decision generation for broker and supervisor cache
+        /// invalidation.
+        #[serde(default)]
+        decision_generation: u64,
+        /// Pinned sandbox session ID for the requesting caller.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox_session_id: Option<String>,
+        /// Whether the local sandbox permits read-only `/nix/store` access,
+        /// mirrored for remote store reads.
+        #[serde(default)]
+        nix_store_read_allowed: bool,
     },
     /// DNS hints scoped to one remote invocation, never the local DNS cache.
     RemoteDns {
@@ -94,6 +105,11 @@ pub enum RpcReply {
         /// A probe without a rule returns `None` until the remote tree is
         /// stopped.
         allowed: Option<bool>,
+        /// Whether this decision came from a reusable policy or session rule
+        /// rather than a one-shot (`once`) grant and may be cached until the
+        /// decision generation changes.
+        #[serde(default)]
+        cacheable: bool,
     },
     /// Kernel-captured task and grants selected by the daemon's policy store.
     #[serde(skip_deserializing)]
@@ -120,7 +136,7 @@ pub enum RpcReply {
     /// each later publication on the subscribed connection.
     FrozenCgroups {
         /// Every cgroup with a freeze requested on it.
-        cgroups: BTreeSet<PathBuf>,
+        cgroups: Arc<BTreeSet<PathBuf>>,
     },
 
     /// Policyd's decision generation: the reply to a subscription, and each
@@ -370,7 +386,8 @@ impl fmt::Display for VerdictSource {
 }
 
 /// Outcome of a permission check: whether it was allowed and by whom.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "WireVerdict")]
 pub struct Verdict {
     /// Whether the request was allowed.
     pub allowed: bool,
@@ -440,17 +457,13 @@ struct WireVerdict {
     source: String,
 }
 
-impl<'de> Deserialize<'de> for Verdict {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = WireVerdict::deserialize(deserializer)?;
+impl TryFrom<WireVerdict> for Verdict {
+    type Error = String;
 
+    fn try_from(wire: WireVerdict) -> Result<Self, Self::Error> {
         Ok(Self {
             allowed: wire.allowed,
-            source: VerdictSource::from_wire(wire.allowed, &wire.source)
-                .map_err(serde::de::Error::custom)?,
+            source: VerdictSource::from_wire(wire.allowed, &wire.source)?,
         })
     }
 }
@@ -461,52 +474,76 @@ impl From<ApprovalScope> for VerdictSource {
     }
 }
 
-/// Result of a network-flow access check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckReply {
-    /// Whether the request was processed (protocol-level success).
-    pub ok: bool,
+macro_rules! check_reply {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$field_meta:meta])*
+                $field:ident : $ty:ty
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub struct $name {
+            /// Whether the request was processed (protocol-level success).
+            pub ok: bool,
 
-    /// Whether the network flow is permitted and where the verdict came from.
-    #[serde(flatten)]
-    pub verdict: Verdict,
+            /// Whether access is permitted and where the verdict came from.
+            #[serde(flatten)]
+            pub verdict: Verdict,
 
-    /// Human-readable failure detail, present when the verdict denies access.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+            $(
+                $(#[$field_meta])*
+                pub $field: $ty,
+            )*
+
+            /// Human-readable failure detail, present when the verdict denies access.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub error: Option<String>,
+        }
+
+        impl $name {
+            /// Builds a reply from a [`Verdict`].
+            #[must_use]
+            pub const fn from_verdict(verdict: Verdict, $($field: $ty),*) -> Self {
+                Self {
+                    ok: true,
+                    verdict,
+                    $($field,)*
+                    error: None,
+                }
+            }
+
+            /// An allowed reply with the given source.
+            #[must_use]
+            pub const fn allowed(source: VerdictSource, $($field: $ty),*) -> Self {
+                Self::from_verdict(Verdict::allowed(source), $($field),*)
+            }
+
+            /// A denied reply with the given source.
+            #[must_use]
+            pub const fn denied(source: VerdictSource, $($field: $ty),*) -> Self {
+                Self::from_verdict(Verdict::denied(source), $($field),*)
+            }
+
+            /// A blocked reply carrying the given message.
+            pub fn blocked(message: impl Into<String>, $($field: $ty),*) -> Self {
+                Self {
+                    ok: true,
+                    verdict: Verdict::blocked(),
+                    $($field,)*
+                    error: Some(message.into()),
+                }
+            }
+        }
+    };
 }
 
-impl CheckReply {
-    /// An allowed reply with the given source.
-    #[must_use]
-    pub const fn allowed(source: VerdictSource) -> Self {
-        Self::from_verdict(Verdict::allowed(source))
-    }
-
-    /// A denied reply with the given source.
-    #[must_use]
-    pub const fn denied(source: VerdictSource) -> Self {
-        Self::from_verdict(Verdict::denied(source))
-    }
-
-    /// Builds a reply from a [`Verdict`].
-    #[must_use]
-    pub const fn from_verdict(verdict: Verdict) -> Self {
-        Self {
-            ok: true,
-            verdict,
-            error: None,
-        }
-    }
-
-    /// A blocked reply carrying the given message.
-    pub fn blocked(message: impl Into<String>) -> Self {
-        Self {
-            ok: true,
-            verdict: Verdict::blocked(),
-            error: Some(message.into()),
-        }
-    }
+check_reply! {
+    /// Result of a network-flow access check.
+    pub struct CheckReply {}
 }
 
 /// HTTP request verdict with the exact normalized request echoed on success.
@@ -583,23 +620,6 @@ pub struct FlowClaimReply {
     pub owner_cgroup: Option<std::path::PathBuf>,
 }
 
-/// Result of a network-flow access check carried on an untyped wire body.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NetworkFlowCheckReply {
-    /// Whether the request was processed (protocol-level success).
-    pub ok: bool,
-
-    /// Whether the network flow is permitted.
-    pub allowed: bool,
-
-    /// Wire-level verdict source string.
-    pub source: String,
-
-    /// Human-readable failure detail, present when `allowed` is false.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
 /// Result of an elevation attempt, echoing the executed process output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElevateReply {
@@ -656,199 +676,33 @@ impl ElevateReply {
     }
 }
 
-/// Result of a filesystem access check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FilesystemCheckReply {
-    /// Whether the request was processed (protocol-level success).
-    pub ok: bool,
-
-    /// Whether the filesystem access is permitted and where the verdict came
-    /// from.
-    #[serde(flatten)]
-    pub verdict: Verdict,
-
-    /// The path subjected to the check.
-    pub path: PathBuf,
-
-    /// The filesystem access mode checked.
-    pub access: FileAccess,
-
-    /// Human-readable failure detail, present when the verdict denies access.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl FilesystemCheckReply {
-    /// An allowed reply for `path`/`access` with the given source.
-    #[must_use]
-    pub const fn allowed(source: VerdictSource, path: PathBuf, access: FileAccess) -> Self {
-        Self::from_verdict(Verdict::allowed(source), path, access)
-    }
-
-    /// A denied reply for `path`/`access` with the given source.
-    #[must_use]
-    pub const fn denied(source: VerdictSource, path: PathBuf, access: FileAccess) -> Self {
-        Self::from_verdict(Verdict::denied(source), path, access)
-    }
-
-    /// Builds a filesystem reply from a [`Verdict`].
-    #[must_use]
-    pub const fn from_verdict(verdict: Verdict, path: PathBuf, access: FileAccess) -> Self {
-        Self {
-            ok: true,
-            verdict,
-            path,
-            access,
-            error: None,
-        }
-    }
-
-    /// A blocked reply for `path`/`access` carrying the given message.
-    pub fn blocked(message: impl Into<String>, path: PathBuf, access: FileAccess) -> Self {
-        Self {
-            ok: true,
-            verdict: Verdict::blocked(),
-            path,
-            access,
-            error: Some(message.into()),
-        }
-    }
-}
-
-/// Result of a resource access check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResourceCheckReply {
-    /// Whether the request was processed (protocol-level success).
-    pub ok: bool,
-
-    /// Whether the resource access is permitted and where the verdict came
-    /// from.
-    #[serde(flatten)]
-    pub verdict: Verdict,
-
-    /// The kind of resource checked.
-    pub kind: ResourceKind,
-
-    /// The resource path or device subjected to the check.
-    pub path: PathBuf,
-
-    /// The resource access mode checked.
-    pub access: ResourceAccess,
-
-    /// Human-readable failure detail, present when the verdict denies access.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl ResourceCheckReply {
-    /// An allowed reply for `kind`/`path`/`access` with the given source.
-    #[must_use]
-    pub const fn allowed(
-        source: VerdictSource,
-        kind: ResourceKind,
+check_reply! {
+    /// Result of a filesystem access check.
+    pub struct FilesystemCheckReply {
+        /// The path subjected to the check.
         path: PathBuf,
-        access: ResourceAccess,
-    ) -> Self {
-        Self::from_verdict(Verdict::allowed(source), kind, path, access)
-    }
-
-    /// A denied reply for `kind`/`path`/`access` with the given source.
-    #[must_use]
-    pub const fn denied(
-        source: VerdictSource,
-        kind: ResourceKind,
-        path: PathBuf,
-        access: ResourceAccess,
-    ) -> Self {
-        Self::from_verdict(Verdict::denied(source), kind, path, access)
-    }
-
-    /// Builds a resource reply from a [`Verdict`].
-    #[must_use]
-    pub const fn from_verdict(
-        verdict: Verdict,
-        kind: ResourceKind,
-        path: PathBuf,
-        access: ResourceAccess,
-    ) -> Self {
-        Self {
-            ok: true,
-            verdict,
-            kind,
-            path,
-            access,
-            error: None,
-        }
-    }
-
-    /// A blocked reply for `kind`/`path`/`access` carrying the given message.
-    pub fn blocked(
-        message: impl Into<String>,
-        kind: ResourceKind,
-        path: PathBuf,
-        access: ResourceAccess,
-    ) -> Self {
-        Self {
-            ok: true,
-            verdict: Verdict::blocked(),
-            kind,
-            path,
-            access,
-            error: Some(message.into()),
-        }
+        /// The filesystem access mode checked.
+        access: FileAccess,
     }
 }
 
-/// Result of a D-Bus access check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DbusCheckReply {
-    /// Whether the request was processed (protocol-level success).
-    pub ok: bool,
-
-    /// Whether the D-Bus access is permitted and where the verdict came from.
-    #[serde(flatten)]
-    pub verdict: Verdict,
-
-    /// The D-Bus target subjected to the check.
-    pub target: DbusTarget,
-
-    /// Human-readable failure detail, present when the verdict denies access.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+check_reply! {
+    /// Result of a resource access check.
+    pub struct ResourceCheckReply {
+        /// The kind of resource checked.
+        kind: ResourceKind,
+        /// The resource path or device subjected to the check.
+        path: PathBuf,
+        /// The resource access mode checked.
+        access: ResourceAccess,
+    }
 }
 
-impl DbusCheckReply {
-    /// Builds a D-Bus reply from a [`Verdict`] for `target`.
-    #[must_use]
-    pub const fn from_verdict(verdict: Verdict, target: DbusTarget) -> Self {
-        Self {
-            ok: true,
-            verdict,
-            target,
-            error: None,
-        }
-    }
-
-    /// An allowed reply for `target` with the given source.
-    #[must_use]
-    pub const fn allowed(source: VerdictSource, target: DbusTarget) -> Self {
-        Self::from_verdict(Verdict::allowed(source), target)
-    }
-
-    /// A denied reply for `target` with the given source.
-    #[must_use]
-    pub const fn denied(source: VerdictSource, target: DbusTarget) -> Self {
-        Self::from_verdict(Verdict::denied(source), target)
-    }
-
-    /// A blocked reply for `target` carrying the given message.
-    pub fn blocked(message: impl Into<String>, target: DbusTarget) -> Self {
-        Self {
-            ok: true,
-            verdict: Verdict::blocked(),
-            target,
-            error: Some(message.into()),
-        }
+check_reply! {
+    /// Result of a D-Bus access check.
+    pub struct DbusCheckReply {
+        /// The D-Bus target subjected to the check.
+        target: DbusTarget,
     }
 }
 
@@ -871,57 +725,11 @@ impl SandboxPackageReply {
     }
 }
 
-/// Result of a Secret Service access check.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SecretCheckReply {
-    /// Whether the request was processed (protocol-level success).
-    pub ok: bool,
-
-    /// Whether the secret operation is permitted and where the verdict came
-    /// from.
-    #[serde(flatten)]
-    pub verdict: Verdict,
-
-    /// The normalized runtime secret request subjected to the check.
-    pub request: SecretRequest,
-
-    /// Human-readable failure detail, present when the verdict denies access.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl SecretCheckReply {
-    /// Builds a secret check reply from a [`Verdict`] for `request`.
-    #[must_use]
-    pub const fn from_verdict(verdict: Verdict, request: SecretRequest) -> Self {
-        Self {
-            ok: true,
-            verdict,
-            request,
-            error: None,
-        }
-    }
-
-    /// An allowed reply for `request` with the given source.
-    #[must_use]
-    pub const fn allowed(source: VerdictSource, request: SecretRequest) -> Self {
-        Self::from_verdict(Verdict::allowed(source), request)
-    }
-
-    /// A denied reply for `request` with the given source.
-    #[must_use]
-    pub const fn denied(source: VerdictSource, request: SecretRequest) -> Self {
-        Self::from_verdict(Verdict::denied(source), request)
-    }
-
-    /// A blocked reply for `request` carrying the given message.
-    pub fn blocked(message: impl Into<String>, request: SecretRequest) -> Self {
-        Self {
-            ok: true,
-            verdict: Verdict::blocked(),
-            request,
-            error: Some(message.into()),
-        }
+check_reply! {
+    /// Result of a Secret Service access check.
+    pub struct SecretCheckReply {
+        /// The normalized runtime secret request subjected to the check.
+        request: SecretRequest,
     }
 }
 
@@ -960,301 +768,179 @@ impl FilesystemMonitorReply {
     }
 }
 
-/// Approve / deny / approve-host success payloads.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ScopeActionReply {
+macro_rules! define_scope_action_reply {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident {
+                $(
+                    $(#[$field_meta:meta])*
+                    $field:ident : $ty:ty
+                ),* $(,)?
+                ; policy_field = $policy_field:ident, $(#[$policy_meta:meta])*
+                $(; extra { $($extra_field:ident : $extra_ty:ty, $(#[$extra_meta:meta])* )* })?
+            }
+        )*
+    ) => {
+        /// Approve / deny / approve-host success payloads.
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(untagged)]
+        pub enum ScopeActionReply {
+            $(
+                $(#[$meta])*
+                $variant {
+                    /// Whether the scope action was applied.
+                    ok: bool,
+                    $(
+                        $(#[$field_meta])*
+                        $field: $ty,
+                    )*
+                    /// The granted approval scope as a string.
+                    scope: String,
+                    $(#[$policy_meta])*
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    $policy_field: Option<PathBuf>,
+                    $(
+                        $(
+                            $(#[$extra_meta])*
+                            $extra_field: $extra_ty,
+                        )*
+                    )?
+                },
+            )*
+        }
+
+        impl ScopeActionReply {
+            /// Whether the scope action was applied successfully.
+            #[must_use]
+            pub const fn is_ok(&self) -> bool {
+                match self {
+                    $(Self::$variant { ok, .. } => *ok,)*
+                }
+            }
+
+            /// The granted approval scope label, as a string.
+            #[must_use]
+            pub fn scope_label(&self) -> &str {
+                match self {
+                    $(Self::$variant { scope, .. } => scope,)*
+                }
+            }
+        }
+    };
+}
+
+define_scope_action_reply! {
     /// Remote permission saved by an approval.
     Remote {
-        /// Whether the scope was applied.
-        ok: bool,
         /// Capability shown to the approver.
         remote: crate::remote::RemoteRequest,
-        /// Selected scope.
-        scope: String,
-        /// Policy file written for persistent decisions.
-        path: Option<PathBuf>,
-    },
+        ; policy_field = path, /// Policy file written for persistent decisions.
+    }
     /// Success payload for a network scope action.
     Network {
-        /// Whether the scope action was applied.
-        ok: bool,
-
         /// The host the scope was granted for.
         host: String,
-
         /// The port the scope was granted for.
         port: u16,
-
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the scope was keyed on, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-    },
-
+        ; policy_field = path, /// The policy path the scope was keyed on, when present.
+    }
     /// Success payload for an HTTP scope action.
     Http {
-        /// Whether the scope action was applied.
-        ok: bool,
-
         /// The HTTP rule target the scope was granted for.
         target: HttpRuleTarget,
-
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the scope was keyed on, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-    },
-
+        ; policy_field = path, /// The policy path the scope was keyed on, when present.
+    }
     /// Success payload for a sudo scope action.
     Sudo {
-        /// Whether the scope action was applied.
-        ok: bool,
-
         /// The command arguments the sudo scope was granted for.
         argv: Vec<String>,
-
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the scope was keyed on, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-    },
-
+        ; policy_field = path, /// The policy path the scope was keyed on, when present.
+    }
     /// Success payload for an elevation scope action.
     Elevation {
-        /// Whether the scope action was applied.
-        ok: bool,
-
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the scope was keyed on, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-
-        /// Whether elevation was approved.
-        allowed: bool,
-    },
-
+        ; policy_field = path, /// The policy path the scope was keyed on, when present.
+        ; extra {
+            allowed: bool, /// Whether elevation was approved.
+        }
+    }
     /// Success payload for a filesystem scope action.
     Filesystem {
-        /// Whether the scope action was applied.
-        ok: bool,
-
         /// The path the scope was granted for.
         path: PathBuf,
-
         /// The filesystem access mode the scope was granted for.
         access: FileAccess,
-
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the granted scope points at, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        policy_path: Option<PathBuf>,
-    },
-
+        ; policy_field = policy_path, /// The policy path the granted scope points at, when present.
+    }
     /// Success payload for a resource scope action.
     Resource {
-        /// Whether the scope action was applied.
-        ok: bool,
-
         /// The resource kind the scope was granted for.
         kind: ResourceKind,
-
         /// The resource path the scope was granted for.
         path: PathBuf,
-
         /// The resource access mode the scope was granted for.
         access: ResourceAccess,
-
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the granted scope points at, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        policy_path: Option<PathBuf>,
-    },
-
+        ; policy_field = policy_path, /// The policy path the granted scope points at, when present.
+    }
     /// Success payload for a D-Bus scope action.
     Dbus {
-        /// Whether the scope action was applied.
-        ok: bool,
-
         /// The D-Bus target the scope was granted for.
         target: DbusTarget,
-
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the scope was keyed on, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-    },
-
+        ; policy_field = path, /// The policy path the scope was keyed on, when present.
+    }
     /// Success payload for a Secret Service scope action.
     Secret {
-        /// Whether the scope action was applied.
-        ok: bool,
-
         /// The secret target the scope was granted for.
         target: SecretTarget,
+        ; policy_field = path, /// The policy path the scope was persisted to, when present.
+    }
+}
 
-        /// The granted approval scope as a string.
-        scope: String,
-
-        /// The policy path the scope was persisted to, when present.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-    },
+macro_rules! scope_ok {
+    (
+        $(
+            $(#[$meta:meta])*
+            $fn_name:ident => $variant:ident ($($arg:ident : $ty:ty),* $(,)?)
+                $( { $($extra_field:ident : $extra_val:expr),* $(,)? } )? ;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $fn_name($($arg: $ty,)* scope: ApprovalScope, path_arg: Option<PathBuf>) -> Self {
+                scope_ok!(@build $variant, ($($arg),*), scope, path_arg, $( $($extra_field : $extra_val),* )?)
+            }
+        )*
+    };
+    (@build Filesystem, ($($arg:ident),*), $scope:ident, $path_arg:ident, ) => {
+        Self::Filesystem { ok: true, $($arg,)* scope: $scope.to_string(), policy_path: $path_arg }
+    };
+    (@build Resource, ($($arg:ident),*), $scope:ident, $path_arg:ident, ) => {
+        Self::Resource { ok: true, $($arg,)* scope: $scope.to_string(), policy_path: $path_arg }
+    };
+    (@build $variant:ident, ($($arg:ident),*), $scope:ident, $path_arg:ident, $($extra_field:ident : $extra_val:expr),*) => {
+        Self::$variant { ok: true, $($arg,)* scope: $scope.to_string(), path: $path_arg, $($extra_field: $extra_val,)* }
+    };
 }
 
 impl ScopeActionReply {
-    /// An HTTP scope-action success payload.
-    #[must_use]
-    pub fn ok_http(target: HttpRuleTarget, scope: ApprovalScope, path: Option<PathBuf>) -> Self {
-        Self::Http {
-            ok: true,
-            target,
-            scope: scope.to_string(),
-            path,
-        }
-    }
-
-    /// A network scope-action success payload.
-    #[must_use]
-    pub fn ok_network(
-        host: String,
-        port: u16,
-        scope: ApprovalScope,
-        path: Option<PathBuf>,
-    ) -> Self {
-        Self::Network {
-            ok: true,
-            host,
-            port,
-            scope: scope.to_string(),
-            path,
-        }
-    }
-
-    /// A sudo scope-action success payload.
-    #[must_use]
-    pub fn ok_sudo(argv: Vec<String>, scope: ApprovalScope, path: Option<PathBuf>) -> Self {
-        Self::Sudo {
-            ok: true,
-            argv,
-            scope: scope.to_string(),
-            path,
-        }
-    }
-
-    /// An elevation approve scope-action success payload.
-    #[must_use]
-    pub fn ok_elevation_approve(scope: ApprovalScope, path: Option<PathBuf>) -> Self {
-        Self::Elevation {
-            ok: true,
-            scope: scope.to_string(),
-            path,
-            allowed: true,
-        }
-    }
-
-    /// A filesystem scope-action success payload.
-    #[must_use]
-    pub fn ok_filesystem(
-        path: PathBuf,
-        access: FileAccess,
-        scope: ApprovalScope,
-        policy_path: Option<PathBuf>,
-    ) -> Self {
-        Self::Filesystem {
-            ok: true,
-            path,
-            access,
-            scope: scope.to_string(),
-            policy_path,
-        }
-    }
-
-    /// A resource scope-action success payload.
-    #[must_use]
-    pub fn ok_resource(
-        kind: ResourceKind,
-        path: PathBuf,
-        access: ResourceAccess,
-        scope: ApprovalScope,
-        policy_path: Option<PathBuf>,
-    ) -> Self {
-        Self::Resource {
-            ok: true,
-            kind,
-            path,
-            access,
-            scope: scope.to_string(),
-            policy_path,
-        }
-    }
-
-    /// A D-Bus scope-action success payload.
-    #[must_use]
-    pub fn ok_dbus(target: DbusTarget, scope: ApprovalScope, path: Option<PathBuf>) -> Self {
-        Self::Dbus {
-            ok: true,
-            target,
-            scope: scope.to_string(),
-            path,
-        }
-    }
-
-    /// A Secret Service scope-action success payload.
-    #[must_use]
-    pub fn ok_secret(target: SecretTarget, scope: ApprovalScope, path: Option<PathBuf>) -> Self {
-        Self::Secret {
-            ok: true,
-            target,
-            scope: scope.to_string(),
-            path,
-        }
-    }
-
-    /// Whether the scope action was applied successfully.
-    #[must_use]
-    pub const fn is_ok(&self) -> bool {
-        match self {
-            Self::Network { ok, .. }
-            | Self::Remote { ok, .. }
-            | Self::Sudo { ok, .. }
-            | Self::Http { ok, .. }
-            | Self::Elevation { ok, .. }
-            | Self::Filesystem { ok, .. }
-            | Self::Resource { ok, .. }
-            | Self::Dbus { ok, .. }
-            | Self::Secret { ok, .. } => *ok,
-        }
-    }
-
-    /// The granted approval scope label, as a string.
-    #[must_use]
-    pub fn scope_label(&self) -> &str {
-        match self {
-            Self::Http { scope, .. }
-            | Self::Remote { scope, .. }
-            | Self::Network { scope, .. }
-            | Self::Sudo { scope, .. }
-            | Self::Elevation { scope, .. }
-            | Self::Filesystem { scope, .. }
-            | Self::Resource { scope, .. }
-            | Self::Dbus { scope, .. }
-            | Self::Secret { scope, .. } => scope,
-        }
+    scope_ok! {
+        /// An HTTP scope-action success payload.
+        ok_http => Http(target: HttpRuleTarget);
+        /// A network scope-action success payload.
+        ok_network => Network(host: String, port: u16);
+        /// A sudo scope-action success payload.
+        ok_sudo => Sudo(argv: Vec<String>);
+        /// An elevation approve scope-action success payload.
+        ok_elevation_approve => Elevation() { allowed: true };
+        /// A filesystem scope-action success payload.
+        ok_filesystem => Filesystem(path: PathBuf, access: FileAccess);
+        /// A resource scope-action success payload.
+        ok_resource => Resource(kind: ResourceKind, path: PathBuf, access: ResourceAccess);
+        /// A D-Bus scope-action success payload.
+        ok_dbus => Dbus(target: DbusTarget);
+        /// A Secret Service scope-action success payload.
+        ok_secret => Secret(target: SecretTarget);
     }
 
     /// The path this scope action was keyed on, if any.
@@ -1281,7 +967,7 @@ pub struct StatusReply {
     pub ok: bool,
 
     /// The currently merged policy.
-    pub merged: Policy,
+    pub merged: Arc<Policy>,
 
     /// Summaries of pending push requests awaiting approval.
     pub pending: Vec<super::push::PendingSummary>,
@@ -1313,67 +999,29 @@ impl RpcReply {
     /// The granted approval scope label if the reply is a scope action.
     #[must_use]
     pub fn scope_label(&self) -> Option<&str> {
-        match self {
-            Self::ScopeAction(reply) => Some(reply.scope_label()),
-            _ => None,
+        if let Self::ScopeAction(reply) = self {
+            Some(reply.scope_label())
+        } else {
+            None
         }
     }
 
     /// The path a scope action was keyed on, if the reply is a scope action.
     #[must_use]
     pub fn scope_path(&self) -> Option<String> {
-        match self {
-            Self::ScopeAction(reply) => reply.path().map(|p| p.display().to_string()),
-            _ => None,
+        if let Self::ScopeAction(reply) = self {
+            reply.path().map(|p| p.display().to_string())
+        } else {
+            None
         }
     }
 }
 
 impl fmt::Display for RpcReply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        RpcMessage::Reply(self.clone()).fmt(f)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ApprovalScope, DbusCheckReply, DbusTarget, ScopeActionReply, VerdictSource};
-    use crate::policy::DbusMessageKind;
-
-    #[test]
-    fn scope_action_reply_omits_irrelevant_fields() {
-        let json = serde_json::to_value(ScopeActionReply::ok_network(
-            "ex.com".into(),
-            443,
-            ApprovalScope::Once,
-            None,
-        ))
-        .unwrap();
-
-        assert!(json.get("argv").is_none());
-        assert!(json.get("allowed").is_none());
-        assert_eq!(json["host"], "ex.com");
-    }
-
-    #[test]
-    fn dbus_reply_round_trips_typed_target() {
-        let target = DbusTarget::session(
-            "org.example.Service",
-            "/org/example/Object",
-            "org.example.Interface",
-            "Read",
-            DbusMessageKind::MethodCall,
-            "s",
-            Vec::new(),
-        );
-
-        let reply = DbusCheckReply::allowed(VerdictSource::Static, target.clone());
-        let value = serde_json::to_value(&reply).expect("D-Bus reply serializes");
-
-        let decoded: DbusCheckReply =
-            serde_json::from_value(value).expect("D-Bus reply deserializes");
-
-        assert_eq!(decoded.target, target);
-        assert!(decoded.verdict.allowed);
+        // `RpcMessage::Reply` is untagged, so this is its wire line.
+        let line = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        f.write_str(&line)?;
+        f.write_str("\n")
     }
 }

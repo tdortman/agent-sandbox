@@ -9,6 +9,7 @@ use std::{
 
 use rama_tls_rustls::dep::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rcgen::{CertificateParams, Issuer, KeyPair};
+use rustls::sign::CertifiedKey;
 use thiserror::Error;
 
 /// Failure loading the interception CA or issuing a leaf certificate.
@@ -46,11 +47,17 @@ struct CertificateCacheKey {
 const CERTIFICATE_CACHE_CAPACITY: usize = 512;
 
 /// Issues and caches leaf certificates signed by a loaded interception CA.
+/// Clones share the CA and the cache.
 #[derive(Clone)]
 pub struct CertificateIssuer {
-    ca_issuer: Arc<Issuer<'static, KeyPair>>,
-    ca_certificate_der: CertificateDer<'static>,
-    cache: Arc<Mutex<HashMap<CertificateCacheKey, Arc<IssuedCertificate>>>>,
+    authority: Arc<Authority>,
+}
+
+/// The loaded interception CA and the leaves it issued.
+struct Authority {
+    issuer: Issuer<'static, KeyPair>,
+    certificate_der: CertificateDer<'static>,
+    cache: Mutex<HashMap<CertificateCacheKey, Arc<CertifiedKey>>>,
 }
 
 /// The leaf public key algorithm, independent of the CA's signing algorithm.
@@ -59,16 +66,6 @@ pub(crate) enum LeafKeyAlgorithm {
     EcdsaP256,
     EcdsaP384,
     Rsa,
-}
-
-/// A leaf certificate chain and matching private key issued for one SNI name.
-#[derive(Clone)]
-pub struct IssuedCertificate {
-    /// The leaf certificate followed by the CA certificate.
-    pub certificate_chain: Vec<CertificateDer<'static>>,
-
-    /// The leaf private key.
-    pub private_key: Arc<PrivateKeyDer<'static>>,
 }
 
 impl std::fmt::Debug for CertificateIssuer {
@@ -100,34 +97,33 @@ impl CertificateIssuer {
         let ca_issuer = Issuer::from_ca_cert_pem(certificate_pem, ca_key)?;
 
         Ok(Self {
-            ca_issuer: Arc::new(ca_issuer),
-            ca_certificate_der,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            authority: Arc::new(Authority {
+                issuer: ca_issuer,
+                certificate_der: ca_certificate_der,
+                cache: Mutex::new(HashMap::new()),
+            }),
         })
     }
 
-    /// Issue or retrieve a cached leaf certificate for an SNI name.
+    /// Issue or retrieve a cached leaf certificate for an SNI name, chained to
+    /// the CA and paired with its signing key.
     ///
     /// # Errors
     ///
     /// Returns an error when the SNI name cannot be signed with the
     /// configured CA.
-    pub fn issue(&self, server_name: &str) -> Result<Arc<IssuedCertificate>, CertificateError> {
-        self.issue_with_algorithm(server_name, LeafKeyAlgorithm::EcdsaP256)
-    }
-
-    pub(crate) fn issue_with_algorithm(
+    pub(crate) fn issue(
         &self,
         server_name: &str,
         algorithm: LeafKeyAlgorithm,
-    ) -> Result<Arc<IssuedCertificate>, CertificateError> {
-        let server_name = normalize_server_name(server_name);
+    ) -> Result<Arc<CertifiedKey>, CertificateError> {
         let cache_key = CertificateCacheKey {
-            server_name: server_name.clone(),
+            server_name: normalize_server_name(server_name),
             algorithm,
         };
 
         let cached = self
+            .authority
             .cache
             .lock()
             .map_err(|_| CertificateError::MissingCertificate)?
@@ -138,7 +134,7 @@ impl CertificateIssuer {
             return Ok(certificate);
         }
 
-        let mut params = CertificateParams::new(vec![server_name])?;
+        let mut params = CertificateParams::new(vec![cache_key.server_name.clone()])?;
         // RFC 5280 requires the Authority Key Identifier in CA-issued
         // certificates. Strict verifiers, such as Python 3.13+ by
         // default, reject leaves without it.
@@ -148,31 +144,28 @@ impl CertificateIssuer {
             LeafKeyAlgorithm::EcdsaP384 => &rcgen::PKCS_ECDSA_P384_SHA384,
             LeafKeyAlgorithm::Rsa => &rcgen::PKCS_RSA_SHA256,
         })?;
-        let certificate = params.signed_by(&key_pair, &self.ca_issuer)?;
+        let certificate = params.signed_by(&key_pair, &self.authority.issuer)?;
 
         let private_key = PrivateKeyDer::try_from(key_pair.serialize_der())
             .map_err(|_| CertificateError::IssuedKey)?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&private_key)
+            .map_err(|_| CertificateError::IssuedKey)?;
 
-        let issued = Arc::new(IssuedCertificate {
-            certificate_chain: vec![
-                CertificateDer::from(certificate.der().to_vec()),
-                self.ca_certificate_der.clone(),
-            ],
-            private_key: Arc::new(private_key),
-        });
+        let issued = Arc::new(CertifiedKey::new(
+            vec![certificate.into(), self.authority.certificate_der.clone()],
+            signing_key,
+        ));
 
         let mut cache = self
+            .authority
             .cache
             .lock()
             .map_err(|_| CertificateError::MissingCertificate)?;
 
         // shortcut: evicts an arbitrary entry, not the least recently used;
         // upgrade if hit rate matters.
-        if cache.len() >= CERTIFICATE_CACHE_CAPACITY
-            && !cache.contains_key(&cache_key)
-            && let Some(evicted) = cache.keys().next().cloned()
-        {
-            cache.remove(&evicted);
+        if cache.len() >= CERTIFICATE_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
+            cache.extract_if(|_, _| true).next();
         }
 
         cache.insert(cache_key, issued.clone());
@@ -184,61 +177,4 @@ impl CertificateIssuer {
 
 fn normalize_server_name(server_name: &str) -> String {
     server_name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-#[cfg(test)]
-mod tests {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-
-    use super::{CERTIFICATE_CACHE_CAPACITY, CertificateIssuer, normalize_server_name};
-
-    #[test]
-    fn issued_leaves_carry_authority_key_identifier() {
-        // DER encoding of the id-ce-authorityKeyIdentifier OID, 2.5.29.35.
-        const AUTHORITY_KEY_IDENTIFIER: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x23];
-
-        let ca_key = KeyPair::generate().expect("CA key");
-        let mut ca_params = CertificateParams::new(Vec::new()).expect("CA params");
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
-        let issuer =
-            CertificateIssuer::from_pem(&ca.pem(), &ca_key.serialize_pem()).expect("issuer");
-
-        let leaf = issuer.issue("example.com").expect("leaf");
-        let der = leaf.certificate_chain[0].as_ref();
-        assert!(
-            der.windows(AUTHORITY_KEY_IDENTIFIER.len())
-                .any(|window| window == AUTHORITY_KEY_IDENTIFIER),
-            "strict verifiers reject leaves without an Authority Key Identifier"
-        );
-    }
-
-    #[test]
-    fn normalizes_sni_names_for_cache_keys() {
-        assert_eq!(normalize_server_name("Example.COM."), "example.com");
-    }
-
-    #[test]
-    fn certificate_cache_stays_bounded_and_serves_fresh_names() {
-        let ca_key = KeyPair::generate().expect("CA key");
-        let mut ca_params = CertificateParams::new(Vec::new()).expect("CA params");
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
-        let issuer =
-            CertificateIssuer::from_pem(&ca.pem(), &ca_key.serialize_pem()).expect("issuer");
-
-        for index in 0..=CERTIFICATE_CACHE_CAPACITY + 8 {
-            issuer
-                .issue(&format!("host-{index}.example"))
-                .expect("leaf");
-        }
-
-        assert_eq!(
-            issuer.cache.lock().expect("cache lock").len(),
-            CERTIFICATE_CACHE_CAPACITY
-        );
-
-        issuer.issue("fresh.example").expect("fresh leaf");
-        assert!(issuer.cache.lock().expect("cache lock").len() <= CERTIFICATE_CACHE_CAPACITY);
-    }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "agent-sandbox-remote-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agent-sandbox-remote-supervisor"
+path = "src/main.rs"
+
+[dependencies]
+agent-sandbox-sysutil.workspace = true
+clap.workspace = true
+landlock.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["fs", "net", "poll", "process", "ptrace", "signal", "socket", "time", "uio", "user"] }
+rustix = { workspace = true, features = ["process", "thread"] }
+seccompiler.workspace = true
+
+[lints]
+workspace = true
