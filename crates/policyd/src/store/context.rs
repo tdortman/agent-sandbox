@@ -1091,7 +1091,7 @@ impl PolicyStore {
 
         atomic_write_text(
             &self.args.export_json,
-            &(serde_json::to_string_pretty(&*merged)? + "\n"),
+            &(agent_sandbox_core::merge_policy::policy_json(&merged)? + "\n"),
         )?;
 
         self.export_session_filesystems();

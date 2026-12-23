@@ -752,13 +752,240 @@ pub fn atomic_write_policy(
     Ok(())
 }
 
-/// Serialize `policy` to pretty-printed JSON.
+/// Serialize `policy` to compact JSON, with one rule per line for flat rule
+/// sections and indented JSON for multi-field D-Bus and secret rules.
 ///
 /// # Errors
 ///
 /// Returns an error if the policy cannot be serialized.
 pub fn policy_json(policy: &Policy) -> serde_json::Result<String> {
-    serde_json::to_string_pretty(policy)
+    let mut json = String::new();
+    json.push_str("{\n  \"network\": {\n    \"direct\": {\n");
+    push_rule_section(
+        &mut json,
+        6,
+        &policy.network.direct.allow,
+        &policy.network.direct.deny,
+    )?;
+    json.push_str("\n    },\n    \"http\": {\n");
+    push_rule_section(
+        &mut json,
+        6,
+        &policy.network.http.allow,
+        &policy.network.http.deny,
+    )?;
+    json.push_str("\n    }\n  },\n  \"sudo\": {\n");
+    push_rule_section(&mut json, 4, &policy.sudo.allow, &policy.sudo.deny)?;
+    json.push_str("\n  },\n  \"filesystem\": {\n");
+    push_rule_section(
+        &mut json,
+        4,
+        &policy.filesystem.allow,
+        &policy.filesystem.deny,
+    )?;
+    json.push_str("\n  },\n  \"resources\": {\n");
+    push_rule_section(
+        &mut json,
+        4,
+        &policy.resources.allow,
+        &policy.resources.deny,
+    )?;
+    json.push_str("\n  }");
+
+    if !policy.dbus.is_empty() {
+        json.push_str(",\n  \"dbus\": {\n");
+        push_pretty_rules(&mut json, "allow", &policy.dbus.allow)?;
+        json.push_str(",\n");
+        push_pretty_rules(&mut json, "deny", &policy.dbus.deny)?;
+        json.push_str("\n  }");
+    }
+
+    if !policy.secrets.is_empty() {
+        json.push_str(",\n  \"secrets\": {\n");
+        push_pretty_rules(&mut json, "allow", &policy.secrets.allow)?;
+        json.push_str(",\n");
+        push_pretty_rules(&mut json, "deny", &policy.secrets.deny)?;
+        json.push_str("\n  }");
+    }
+
+    if !policy.remote_hosts.is_empty() {
+        push_remote_hosts(&mut json, &policy.remote_hosts)?;
+    }
+
+    if !policy.ssh_keys.is_empty() {
+        json.push_str(",\n  \"ssh_keys\": {\n");
+        push_rule_section(&mut json, 4, &policy.ssh_keys.allow, &policy.ssh_keys.deny)?;
+        json.push_str("\n  }");
+    }
+
+    json.push_str("\n}");
+    Ok(json)
+}
+
+fn push_indent(out: &mut String, spaces: usize) {
+    for _ in 0..spaces {
+        out.push(' ');
+    }
+}
+
+fn push_rule_section<T: serde::Serialize>(
+    out: &mut String,
+    indent: usize,
+    allow: &[T],
+    deny: &[T],
+) -> serde_json::Result<()> {
+    push_rules(out, indent, "allow", allow)?;
+    out.push_str(",\n");
+    push_rules(out, indent, "deny", deny)
+}
+
+fn push_rules<T: serde::Serialize>(
+    out: &mut String,
+    indent: usize,
+    name: &str,
+    rules: &[T],
+) -> serde_json::Result<()> {
+    push_indent(out, indent);
+    out.push('"');
+    out.push_str(name);
+    out.push_str("\": ");
+
+    if rules.is_empty() {
+        out.push_str("[]");
+        return Ok(());
+    }
+
+    out.push_str("[\n");
+
+    for (index, rule) in rules.iter().enumerate() {
+        push_indent(out, indent + 2);
+        push_spaced_json(out, &serde_json::to_string(rule)?);
+
+        if index + 1 != rules.len() {
+            out.push(',');
+        }
+
+        out.push('\n');
+    }
+
+    push_indent(out, indent);
+    out.push(']');
+    Ok(())
+}
+
+fn push_pretty_rules<T: serde::Serialize>(
+    out: &mut String,
+    name: &str,
+    rules: &[T],
+) -> serde_json::Result<()> {
+    out.push_str("    \"");
+    out.push_str(name);
+    out.push_str("\": ");
+
+    if rules.is_empty() {
+        out.push_str("[]");
+        return Ok(());
+    }
+
+    out.push_str("[\n");
+
+    for (index, rule) in rules.iter().enumerate() {
+        push_indented_pretty_json(out, &serde_json::to_string_pretty(rule)?, 6);
+
+        if index + 1 != rules.len() {
+            out.push(',');
+        }
+
+        out.push('\n');
+    }
+
+    out.push_str("    ]");
+    Ok(())
+}
+
+fn push_indented_pretty_json(out: &mut String, json: &str, base_indent: usize) {
+    for (index, line) in json.lines().enumerate() {
+        if index != 0 {
+            out.push('\n');
+        }
+        push_indent(out, base_indent);
+        out.push_str(line);
+    }
+}
+
+fn push_remote_hosts(
+    out: &mut String,
+    hosts: &crate::remote::RemoteHosts,
+) -> serde_json::Result<()> {
+    out.push_str(",\n  \"remote_hosts\": {\n");
+    for (index, (name, host)) in hosts.iter().enumerate() {
+        out.push_str("    ");
+        out.push_str(&serde_json::to_string(name)?);
+        out.push_str(": {\n");
+        if let Some(workspace) = &host.workspace {
+            out.push_str("      \"workspace\": ");
+            out.push_str(&serde_json::to_string(workspace)?);
+            out.push_str(",\n");
+        }
+        out.push_str("      \"deny\": ");
+        push_spaced_json(out, &serde_json::to_string(&host.deny)?);
+        out.push_str(",\n      \"filesystem\": {\n");
+        push_rule_section(out, 8, &host.filesystem.allow, &host.filesystem.deny)?;
+        out.push_str("\n      },\n      \"resources\": {\n");
+        push_rule_section(out, 8, &host.resources.allow, &host.resources.deny)?;
+        out.push_str("\n      },\n      \"network\": {\n        \"direct\": {\n");
+        push_rule_section(
+            out,
+            10,
+            &host.network.direct.allow,
+            &host.network.direct.deny,
+        )?;
+        out.push_str("\n        },\n        \"http\": {\n");
+        push_rule_section(out, 10, &host.network.http.allow, &host.network.http.deny)?;
+        out.push_str("\n        }\n      },\n      \"group_deny\": ");
+        push_spaced_json(out, &serde_json::to_string(&host.group_deny)?);
+        out.push_str("\n    }");
+        if index + 1 != hosts.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  }");
+    Ok(())
+}
+
+fn push_spaced_json(out: &mut String, compact: &str) {
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for c in compact.chars() {
+        if in_string {
+            out.push(c);
+
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+
+            continue;
+        }
+
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+
+            '{' => out.push_str("{ "),
+            '}' => out.push_str(" }"),
+            ':' => out.push_str(": "),
+            ',' => out.push_str(", "),
+            _ => out.push(c),
+        }
+    }
 }
 
 /// Cached inputs for explicit valid `project_root` handling and home inference.
