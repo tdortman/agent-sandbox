@@ -60,6 +60,26 @@ let
   sandbox = import ../../modules/nixos/agent-sandbox/lib.nix {
     inherit lib;
   };
+  # Tells the path that a makeWrapper script passes on.
+  scripted = wrap {
+    package =
+      pkgs.runCommand "scripted-probe"
+        {
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          passAsFile = [ "script" ];
+
+          script = ''
+            printf '%s\n' "$(tr '\0' '\n' < /proc/$$/cmdline | head -n 1)" "''${OMP_TEST_OTHER-unset}" "''${OMP_TEST_HOOK-unset}"
+            printf '<%s>\n' "$@"
+          '';
+
+          meta.mainProgram = "scripted-probe";
+        }
+        ''
+          install -D "$scriptPath" $out/share/probe
+          makeWrapper ${lib.getExe pkgs.bash} $out/bin/scripted-probe --inherit-argv0 --add-flags "$out/share/probe --own"
+        '';
+  };
   unchanged = wrap {
     launchArgs = {
       sandboxed = [ ];
@@ -174,6 +194,17 @@ pkgs.testers.runNixOSTest {
     check("${customPrefix}/bin/env-probe", "unset", "test-credential")
     check("${customPrefix}/bin/host-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
     check("${multi}/bin/env-probe", "unset", "test-credential")
+    def scripted(binary, *expected):
+        output = machine.succeed(shlex.join(["runuser", "-u", "tester", "--", "env", "OMP_TEST_OTHER=preserved", binary, "two words", ""]))
+        assert output.splitlines() == [*expected, "<two words>", "<>"], (binary, output)
+
+    machine.succeed("ln -s ${scripted}/bin/unsafe-scripted-probe /run/alias")
+    scripted("/run/alias", "/run/alias", "host-only", "unset", "<--own>", "<--host-only>")
+    fixed = ["<--fixed>", "<two fixed words>", "<>", "<*>", "<it's $OMP_TEST_OTHER; $(exit 99)>"]
+    path = machine.succeed("runuser -u tester -- env OMP_TEST_OTHER=preserved ${scripted}/bin/scripted-probe").splitlines()[0]
+    assert path.endswith("/bin/scripted-probe"), path
+    scripted("${scripted}/bin/scripted-probe", path, "preserved", "it's preserved", "<--own>", *fixed)
+
     check("${multi}/bin/second", "unset", "test-credential", fixed=False)
   '';
 }

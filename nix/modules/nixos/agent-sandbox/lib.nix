@@ -658,10 +658,25 @@ let
             nativeBuildInputs = [ pkgs.makeWrapper ];
             paths = [ package ];
 
+            # A program that is a makeWrapper script only learns the path of that script,
+            # which a second wrapper around it would hide: when the program runs that path
+            # again, or has its terminal do so, it would miss the hook and the arguments.
             postBuild = ''
-              wrapProgram $out/bin/${lib.escapeShellArg binName} \
-                --run ${lib.escapeShellArg launchHook} \
-                --add-flags ${lib.escapeShellArg (lib.escapeShellArgs launchArgs)}
+              program=$out/bin/${lib.escapeShellArg binName}
+              hook=${lib.escapeShellArg launchHook}
+              flags=${lib.escapeShellArg (lib.escapeShellArgs launchArgs)}
+              script=$(readlink -f "$program")
+              if [[ $(head -c 2 "$script") == '#!' ]] && grep -q '^exec -a "$0" ' "$script"; then
+                rm "$program"
+                {
+                  head -n 1 "$script"
+                  printf '%s\n' "$hook" "set -- $flags \"\$@\""
+                  tail -n +2 "$script"
+                } > "$program"
+                chmod +x "$program"
+              else
+                wrapProgram "$program" --run "$hook" --add-flags "$flags"
+              fi
             '';
           };
       # A networked sandbox stays in the network namespace netns-enter joined.
