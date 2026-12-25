@@ -377,6 +377,11 @@ let
         ];
 
         text = ''
+          # The token signs a command that the terminal runs again, outside any
+          # sandbox, when it restores its session. Unset here, it is neither in the
+          # environment of the program nor in that of bubblewrap, which /proc shows.
+          unset OSC7577_TOKEN
+
           # A wrapper started inside a sandbox cannot build another one:
           # bubblewrap there cannot create a user namespace. The sandbox it
           # runs in already confines the process and decides its policy, so

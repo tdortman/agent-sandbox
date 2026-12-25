@@ -46,6 +46,11 @@ let
   nonReplacing = wrap { replaceOriginalBinary = false; };
   probe = pkgs.writeShellScriptBin "env-probe" ''
     printf '%s\n' "''${XDG_DATA_HOME-unset}" "''${OMP_TEST_OTHER-unset}" "''${GH_TOKEN-unset}" "''${LD_LIBRARY_PATH-unset}" "''${OMP_TEST_HOOK-unset}"
+    if cat /proc/[0-9]*/environ 2>/dev/null | tr '\0' '\n' | grep -q '^OSC7577_TOKEN='; then
+      echo token
+    else
+      echo no-token
+    fi
     if [ "''${OMP_TEST_HOOK-unset}" != unset ]; then
       test -r "''${LD_LIBRARY_PATH%%:*}/libstdc++.so.6" || exit 24
     fi
@@ -75,7 +80,12 @@ let
     let
       defaults = {
         package = probe;
-        commonPkgs = [ pkgs.coreutils ];
+
+        commonPkgs = [
+          pkgs.coreutils
+          pkgs.gnugrep
+        ];
+
         fsArmPkg = arm;
 
         launchArgs = {
@@ -130,8 +140,9 @@ pkgs.testers.runNixOSTest {
     start_all()
     machine.wait_for_unit("multi-user.target")
 
-    def check(binary, xdg, token, *, inherited=True, hooked=True, fixed=True, unsafe=False):
-        env = ["env", "OMP_TEST_OTHER=preserved", "GH_TOKEN=test-credential"]
+    def check(binary, xdg, token, *, inherited=True, hooked=True, fixed=True, unsafe=False, sandboxed=None):
+        sandboxed = not unsafe if sandboxed is None else sandboxed
+        env = ["env", "OMP_TEST_OTHER=preserved", "GH_TOKEN=test-credential", "OSC7577_TOKEN=terminal-token"]
         if inherited:
             env += ["XDG_DATA_HOME=/home/tester/data with spaces", "LD_LIBRARY_PATH=/custom/library path"]
         command = shlex.join(["runuser", "-u", "tester", "--", *env, binary, "two words", "", "*"])
@@ -143,7 +154,7 @@ pkgs.testers.runNixOSTest {
         args = ["<--fixed>", "<two fixed words>", "<>", "<*>", "<it's $OMP_TEST_OTHER; $(exit 99)>"] if fixed else []
         if unsafe:
             args = ["<--host-only>"]
-        assert output.splitlines() == [xdg, "host-only" if unsafe else "preserved", token, library_path or "unset", "it's preserved" if hooked else "unset", *args, "<two words>", "<>", "<*>"], (binary, output)
+        assert output.splitlines() == [xdg, "host-only" if unsafe else "preserved", token, library_path or "unset", "it's preserved" if hooked else "unset", "no-token" if sandboxed else "token", *args, "<two words>", "<>", "<*>"], (binary, output)
 
     check("${default}/bin/env-probe", "unset", "test-credential")
     check("${default}/bin/sandboxed-env-probe", "unset", "test-credential")
@@ -153,7 +164,7 @@ pkgs.testers.runNixOSTest {
     check("${argsOnly}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False)
     check("${argsOnly}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
     check("${unchanged}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, fixed=False)
-    check("${unchanged}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, fixed=False)
+    check("${unchanged}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, fixed=False, sandboxed=False)
     check("${unsafeOnly}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, fixed=False)
     check("${unsafeOnly}/bin/unsafe-env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
     check("${nonReplacing}/bin/env-probe", "/home/tester/data with spaces", "test-credential", hooked=False, unsafe=True)
