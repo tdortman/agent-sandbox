@@ -110,6 +110,8 @@ let
     Paths masked inside sandboxes:
     directories become empty tmpfs mounts, files become ``/dev/null``.
     Use ``~/...`` under ``$HOME``, or ``/...`` for absolute host paths.
+    A path that does not exist when the sandbox starts is not masked, unless
+    it ends in ``/``: that names a directory, which is then created.
   '';
   http10OriginType =
     chk httpUrlType

@@ -277,6 +277,7 @@ rec {
         "/etc/agent-sandbox-test/hidden-file"
         "/var/lib/agent-sandbox-test/hidden-file"
         "~/sandbox-hidden-dir"
+        "~/sandbox-hidden-missing/new/"
       ];
     })
     (mkCurlE "sandbox-dynamic-curl" { hiddenPaths = [ "/var/lib/agent-sandbox-test/hidden-file" ]; })

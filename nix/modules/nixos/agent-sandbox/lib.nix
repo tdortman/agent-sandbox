@@ -593,8 +593,9 @@ let
       # before adding mounts because bubblewrap destinations cannot traverse a
       # symlink; this also masks the object reached through aliases such as
       # NixOS-managed files under /etc. Directories are shadowed with an empty
-      # tmpfs, files with /dev/null. Appended after all other mounts so nothing
-      # re-exposes them.
+      # tmpfs, files with /dev/null. A mount needs an existing target, and only
+      # a trailing slash says that a missing one is a directory to create.
+      # Appended after all other mounts so nothing re-exposes them.
       hidePathAssignment =
         path:
         if path == "~" then
@@ -616,6 +617,9 @@ let
         lib.concatMapStringsSep "\n"
           (path: ''
             ${hidePathAssignment path}
+            ${lib.optionalString (lib.hasSuffix "/" path) ''
+              [[ -e "$_asbx_hide" ]] || (umask 077 && mkdir -p -- "$_asbx_hide")
+            ''}
             _asbx_hide_target=""
             if [[ -e "$_asbx_hide" ]]; then
               _asbx_hide_target="$(readlink -f -- "$_asbx_hide" 2>/dev/null)" || _asbx_hide_target=""

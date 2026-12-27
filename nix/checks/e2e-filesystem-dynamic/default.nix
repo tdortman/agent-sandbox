@@ -180,6 +180,9 @@ pkgs.testers.runNixOSTest (_: {
     sh("sandbox-dynamic-curl --version >/dev/null && ! sandbox-dynamic-curl -sf file:///var/lib/agent-sandbox-test/dynamic-unlisted >/dev/null")
     sh("test -c /var/lib/agent-sandbox-test/hidden-file && ! grep -q 'hidden-file-marker' /var/lib/agent-sandbox-test/hidden-file")
     sh("test -d ~/sandbox-hidden-dir && test ! -e ~/sandbox-hidden-dir/marker")
+    # A trailing slash hides a directory that does not exist yet.
+    dynamic.succeed("rm -rf /home/user/sandbox-hidden-missing")
+    sh("test -d ~/sandbox-hidden-missing/new && grep -q ' /home/user/sandbox-hidden-missing/new .* - tmpfs ' /proc/self/mountinfo")
     sh("printf dynamic >/tmp/dynamic-marker")
     sh("test -d ~/.snapshots && test ! -e ~/.snapshots/marker && test -d /home/.snapshots && test ! -e /home/.snapshots/marker")
     dynamic.succeed("${lib.getExe pkgs.jq} -e . /var/lib/agent-sandbox/exported-policy.json >/dev/null")
