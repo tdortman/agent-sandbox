@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     str::SplitWhitespace,
     sync::{
-        Mutex, RwLockWriteGuard,
+        Arc, Mutex, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -476,7 +476,7 @@ struct StaticOpen<'a> {
 /// drops.
 #[must_use]
 pub struct GrantsRevoked<'gate> {
-    _policy: RwLockWriteGuard<'gate, LocalFilesystem>,
+    _policy: RwLockWriteGuard<'gate, Arc<LocalFilesystem>>,
 }
 
 /// What a [`PermissionGate`] is built from.

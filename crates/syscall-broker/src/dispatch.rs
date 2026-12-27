@@ -2,10 +2,9 @@ use std::{net::SocketAddr, os::fd::AsRawFd};
 
 use agent_sandbox_core::NetworkOwnership;
 use agent_sandbox_syscall_broker::{
-    AddfdFailure, Entry, FilesystemMutation, FilesystemTarget, PendingNotif,
-    PersistentPolicyClient, Received, Resolver, ResourceCapture, SECCOMP_USER_NOTIF_FLAG_CONTINUE,
-    SeccompNotif, SyscallTarget, is_transient_tracee_io_err, notification_arch_valid,
-    reopen_held_terminal, target_from_notification_with,
+    AddfdFailure, Entry, PendingNotif, PersistentPolicyClient, Received, ResourceCapture,
+    SECCOMP_USER_NOTIF_FLAG_CONTINUE, SyscallTarget, is_transient_tracee_io_err,
+    notification_arch_valid, reopen_held_terminal, target_from_notification_with,
 };
 use tracing::{debug, info, warn};
 
@@ -198,28 +197,12 @@ pub async fn dispatch_notification_with_mode(
                     }
                 }
             }
-            if matches!(target.operation, FilesystemMutation::Create { .. }) {
-                // The open can wait on the fanotify gate or a FUSE server, and
-                // either may need this worker to answer another notification.
-                let resolver = shared.resolver.clone();
-                tokio::task::spawn_blocking(move || {
-                    emulate_filesystem(&resolver, pending, &notif, &target);
-                });
-            } else {
-                emulate_filesystem(&shared.resolver, pending, &notif, &target);
+            if let Err(err) =
+                super::emulate::filesystem_mutation(&shared.resolver, pending, &notif, &target)
+            {
+                warn!(error = %err, target = ?target, "filesystem mutation emulation failed");
             }
             !local
         }
-    }
-}
-
-fn emulate_filesystem(
-    resolver: &Resolver,
-    pending: PendingNotif,
-    notif: &SeccompNotif,
-    target: &FilesystemTarget,
-) {
-    if let Err(err) = super::emulate::filesystem_mutation(resolver, pending, notif, target) {
-        warn!(error = %err, target = ?target, "filesystem mutation emulation failed");
     }
 }

@@ -255,6 +255,8 @@ struct MountRecord<'a> {
     fstype: &'a str,
     readonly_filesystem: bool,
     fuse_owner: Option<FuseOwner>,
+    /// Whether another mount namespace propagated the mount here (`master:`).
+    propagated: bool,
 }
 
 /// Owner of a FUSE mount, from its `user_id=`/`group_id=` super options.
@@ -346,10 +348,35 @@ fn parse_mountinfo_content(content: &str) -> Vec<MountRecord<'_>> {
             fstype,
             readonly_filesystem: super_options.split(',').any(|option| option == "ro"),
             fuse_owner: FuseOwner::parse(fstype, super_options),
+            propagated: sep_idx
+                .and_then(|i| fields.get(6..i))
+                .is_some_and(|optional| optional.iter().any(|field| field.starts_with("master:"))),
         });
     }
 
     mounts
+}
+
+/// Drop the FUSE mounts made inside the sandbox, and any mount they cover,
+/// from a table read after sandboxed programs started. Every mount the host
+/// adds by then arrives by propagation, so a FUSE mount that did not is the
+/// `fusermount3` shim's and its server runs in the sandbox.
+///
+/// Reading an event for such a mount opens the file, which waits on the
+/// server, whose own opens wait on the same workers. Marking it would deadlock
+/// the sandbox and add nothing: the server's opens are already decided.
+fn drop_sandbox_fuse_mounts(mounts: &mut Vec<MountRecord<'_>>) {
+    let made_inside: Vec<&Path> = mounts
+        .iter()
+        .filter(|mount| mount.fuse_owner.is_some() && !mount.propagated)
+        .map(|mount| mount.mount_point)
+        .collect();
+
+    mounts.retain(|mount| {
+        !made_inside
+            .iter()
+            .any(|fuse| mount.mount_point.starts_with(fuse))
+    });
 }
 
 /// Return the deepest mount point that contains `target`.
@@ -472,7 +499,8 @@ fn remark_mounts(shared: &Shared, watch: &mut MountWatch) {
         .read()
         .map_err(|error| format!("cannot read target mountinfo: {error}"))
         .and_then(|content| {
-            let mounts = parse_mountinfo_content(&content);
+            let mut mounts = parse_mountinfo_content(&content);
+            drop_sandbox_fuse_mounts(&mut mounts);
             mark_mountpoints(&shared.gate.fan_fd, &mounts, watch.home.as_deref())
         });
 

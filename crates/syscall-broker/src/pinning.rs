@@ -207,7 +207,7 @@ const PROC_ALIASES: &[ProcAlias] = &[
 ];
 
 /// Builds procfs paths and pins the objects tracee names refer to.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Resolver {
     proc: PathBuf,
 }

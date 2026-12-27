@@ -25,7 +25,7 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Duration, SystemTime},
 };
 
@@ -380,7 +380,7 @@ fn grants_may_shrink(prev: &LocalFilesystem, next: &LocalFilesystem) -> bool {
 /// [`replace`](Self::replace)'s `revoke` hook, with no reader running.
 pub struct FilesystemReplica {
     project_root: Option<PathBuf>,
-    local: RwLock<LocalFilesystem>,
+    local: RwLock<Arc<LocalFilesystem>>,
 }
 
 impl FilesystemReplica {
@@ -393,11 +393,11 @@ impl FilesystemReplica {
         project_root: Option<PathBuf>,
     ) -> Self {
         Self {
-            local: RwLock::new(LocalFilesystem::build(
+            local: RwLock::new(Arc::new(LocalFilesystem::build(
                 snapshot,
                 requested,
                 project_root.clone(),
-            )),
+            ))),
             project_root,
         }
     }
@@ -412,20 +412,24 @@ impl FilesystemReplica {
     }
 
     /// The current generation.
-    pub fn read(&self) -> RwLockReadGuard<'_, LocalFilesystem> {
+    pub fn read(&self) -> RwLockReadGuard<'_, Arc<LocalFilesystem>> {
         self.local
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether the current generation allows every path/access pair.
+    ///
+    /// The paths are resolved on disk without the lock: a FUSE server may have
+    /// to answer, whose own requests would queue behind a waiting replacement.
     #[must_use]
     pub fn allows_all(&self, checks: &[FilesystemCheck]) -> bool {
-        self.read().allows_all(checks)
+        let current = Arc::clone(&self.read());
+        current.allows_all(checks)
     }
 
     /// Exclude every reader and replacement until the guard drops.
-    pub fn lock_exclusive(&self) -> RwLockWriteGuard<'_, LocalFilesystem> {
+    pub fn lock_exclusive(&self) -> RwLockWriteGuard<'_, Arc<LocalFilesystem>> {
         self.local
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -449,7 +453,7 @@ impl FilesystemReplica {
         if grants_may_shrink(&local, &next) {
             revoke();
         }
-        *local = next;
+        *local = Arc::new(next);
     }
 
     /// Refetch from `source` every `interval` until `stop` returns true,

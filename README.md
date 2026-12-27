@@ -380,6 +380,8 @@ Sandboxed programs can mount FUSE filesystems such as `ovnfs`, `gocryptfs`, `bin
 
 The mountpoint must be a directory the sandbox user owns, reached without symlinks. Every mount gets `nosuid` and `nodev`, and only the mounting user can use it. `allow_other` works only when the host's `/etc/fuse.conf` sets `user_allow_other`. The helper refuses mountpoints in `/proc`, `/sys`, `/dev`, `/nix/store`, `/run/wrappers` and the shared policy directory. The mountpoint also needs write access under filesystem policy. `fusermount3 -u` and `-u -z` unmount only the user's own FUSE mounts, dead ones included. Set `agent-sandbox.policy.fuse.enable = false` to turn this off.
 
+Filesystem policy does not check opens on a FUSE mount made inside the sandbox by their path there. It checks the opens and changes the FUSE server makes in the files behind the mount, because the server runs in the same sandbox. A `bindfs` mount cannot reach a file the policy denies, but a deny rule for a path below the mountpoint does not stop a read there. FUSE mounts from the host are checked by path like any other mount.
+
 ## Approval UI and sandbox lifecycle
 
 `agent-sandbox-ui` shows the packaged Qt dialog. Dialogs open one at a time in the order requests arrived. On systems without a graphical UI, use `agent-sandbox-approve`.

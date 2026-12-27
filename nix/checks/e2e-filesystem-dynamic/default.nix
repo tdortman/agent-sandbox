@@ -389,6 +389,21 @@ pkgs.testers.runNixOSTest (_: {
     test "$(cat "$D/fuse-bind/source-file")" = from-source
     printf written > "$D/fuse-bind/new-file"
     test "$(cat "$D/fuse-src/new-file")" = written
+    # Concurrent opens and mutations through the mount: the server's own calls
+    # pass the same gates, which must not all be waiting on the server.
+    timeout -k 5 60 python3 -I ${./fuse-parallel.py} "$D/fuse-bind"
+    # The server cannot serve a file the policy denies.
+    mkdir -p "$D/fuse-outer"
+    bindfs --no-allow-other -f "$D" "$D/fuse-outer" &
+    OUTER_PID=$!
+    for _ in $(seq 100); do
+      if grep -q " $D/fuse-outer .* - fuse[. ]" /proc/self/mountinfo; then break; fi
+      sleep 0.1
+    done
+    test "$(cat "$D/fuse-outer/fuse-src/source-file")" = from-source
+    test -e "$D/fuse-outer/denied/secret"
+    if cat "$D/fuse-outer/denied/secret"; then echo "denied file read through FUSE" >&2; exit 1; fi
+    fusermount3 -u "$D/fuse-outer"; wait "$OUTER_PID" || true
     touch "$D/fuse-held"
     while [ ! -e "$D/fuse-release" ]; do sleep 0.2; done
     fusermount3 -u "$D/fuse-bind"; wait "$BIND_PID" || true

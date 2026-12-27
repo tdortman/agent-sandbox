@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -112,11 +112,11 @@ struct Cli {
     filesystem: bool,
 }
 
-/// Maximum concurrent notification consumers. Each owns a policy client and
-/// blocks in `SECCOMP_IOCTL_NOTIF_RECV`; the kernel hands each notification
-/// to exactly one waiter. Two consumers bound listener contention while
-/// keeping policy requests concurrent.
-const WORKER_LIMIT: usize = 2;
+/// Permanent notification workers. Each owns a policy client and blocks in
+/// `SECCOMP_IOCTL_NOTIF_RECV`; the kernel hands each notification to exactly
+/// one waiter. Two bound listener contention while keeping policy requests
+/// concurrent. See [`serve`] for the extra workers beyond them.
+const WORKERS: usize = 2;
 /// Log target of the notification counters, so they can be enabled alone:
 /// `RUST_LOG=agent_sandbox_syscall_broker::stats=debug`.
 const STATS_TARGET: &str = "agent_sandbox_syscall_broker::stats";
@@ -186,6 +186,8 @@ pub(crate) struct Shared {
     pub(crate) creation: FileCreation,
     child_pid: Option<i32>,
     child_resumed: AtomicBool,
+    /// Workers waiting for a notification.
+    receiving: AtomicUsize,
 }
 
 fn main() -> std::io::Result<()> {
@@ -250,9 +252,10 @@ fn main() -> std::io::Result<()> {
         },
         child_pid: cli.child_pid,
         child_resumed: AtomicBool::new(false),
+        receiving: AtomicUsize::new(0),
     });
     let workers = std::thread::available_parallelism()
-        .map_or(1, |parallelism| parallelism.get().min(WORKER_LIMIT))
+        .map_or(1, |parallelism| parallelism.get().min(WORKERS))
         .max(1);
     if let Some(mut source) = export {
         let follower = Arc::clone(&shared);
@@ -265,10 +268,10 @@ fn main() -> std::io::Result<()> {
     let handles: Vec<_> = (1..workers)
         .map(|_| {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || serve(&shared))
+            std::thread::spawn(move || serve(&shared, false))
         })
         .collect();
-    let result = serve(&shared);
+    let result = serve(&shared, false);
     for handle in handles {
         let _ = handle.join();
     }
@@ -276,11 +279,17 @@ fn main() -> std::io::Result<()> {
 }
 
 /// Serve seccomp notifications. `supervise_child` ends the process.
-fn serve(shared: &Shared) -> std::io::Result<()> {
+///
+/// Answering a notification can wait on a sandboxed process: a name on a FUSE
+/// mount is looked up by its server, whose own trapped syscalls need a worker
+/// too. The last receiving worker therefore starts an `extra` one before it
+/// answers, and an extra worker ends once [`WORKERS`] others are receiving.
+fn serve(shared: &Arc<Shared>, extra: bool) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let mut policy_client = PersistentPolicyClient::new_trusted(shared.policy_socket.clone());
+    shared.receiving.fetch_add(1, Ordering::AcqRel);
     loop {
         // Don't SIGCONT the child until the broker is inside its notification
         // loop and ready to receive. The child traps from the first openat
@@ -326,6 +335,17 @@ fn serve(shared: &Shared) -> std::io::Result<()> {
                 continue;
             }
         };
+        if shared.receiving.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let shared = Arc::clone(shared);
+            let start = move || {
+                if let Err(err) = serve(&shared, true) {
+                    warn!(error = %err, "extra broker worker failed");
+                }
+            };
+            if let Err(err) = std::thread::Builder::new().spawn(start) {
+                warn!(error = %err, "starting an extra broker worker failed");
+            }
+        }
         let nr = received.notif.data.nr;
         let by_policyd = runtime.block_on(dispatch::dispatch_notification_with_mode(
             shared,
@@ -333,6 +353,10 @@ fn serve(shared: &Shared) -> std::io::Result<()> {
             received,
         ));
         STATS.count(nr, by_policyd);
+        if extra && shared.receiving.load(Ordering::Acquire) >= WORKERS {
+            return Ok(());
+        }
+        shared.receiving.fetch_add(1, Ordering::AcqRel);
     }
 }
 
