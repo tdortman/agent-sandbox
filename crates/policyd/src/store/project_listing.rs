@@ -116,6 +116,7 @@ fn broad_command(argv: &[String]) -> Option<&'static str> {
     let program = argv.first()?;
     let any_program = program.trim_matches(['*', '?', '/']).is_empty();
     let open_ended = argv.len() == 1
+        || argv.iter().any(|arg| arg == "**")
         || argv
             .last()
             .is_some_and(|last| last.trim_matches('*').is_empty());

@@ -236,7 +236,9 @@ Before the program starts, the launcher registers the sandbox instance with `pol
 
 Filesystem paths, network hosts, HTTP URLs, and D-Bus target string fields accept [globset syntax](https://docs.rs/globset/0.4.19/globset/#syntax) in `literal_separator` mode. In `literal_separator` mode, `*` and `?` do not match `/`, so use `**` for recursive path matching.
 
-Each element of a sudo rule's `argv` matches one argument with the same syntax. An `allow` rule covers only the arguments it names: `["systemctl", "restart", "nginx"]` does not allow `systemctl restart nginx sshd`. End it with `"**"` to accept any number of further arguments. A `deny` rule always covers further arguments, so `["rm"]` also blocks `rm -rf build`.
+Each element of a sudo rule's `argv` matches one argument with the same syntax, with three exceptions. An element that is only `"*"` matches any one argument, even one that contains `/`. An element that is only `"**"` matches any number of arguments, including none, at any position. Next to other text, `**` matches any text in that argument, including `/`: `test=**` matches `test=/etc/x`, and `test=*` does not. An `allow` rule covers only the arguments it names: `["./binary", "test=*"]` allows `./binary test=43` but not `./binary test=43 more`, which needs `["./binary", "test=*", "**"]`. A `deny` rule always covers further arguments, so `["rm"]` also blocks `rm -rf build`.
+
+When you approve a sudo command for longer than once, the saved rule matches only that command. A `*` or another glob character in the command is not a wildcard. The prompt shows such characters escaped, for example `[*]` for `*`. To allow more, type your own wildcards in the prompt.
 
 The sandbox blocks reads and writes to the policy files that apply to it, including access through hardlinks.
 

@@ -145,6 +145,21 @@ let
     for tag, command_line in [("other", "sudo true other"), ("bare", "sudo true")]:
         client_failed(answers, a52_run(tag, command_line, reply("deny")))
     assert dialog_count(answers, "sudo true") == shown + 2
+
+    # Glob characters in the command are literal in the prefilled target, and
+    # wildcards once the user types them.
+    client_ok(answers, a52_run("once", "sudo true 'once*'", reply("allow")), "exit=0")
+    client_ok(answers, a52_run("literal", "sudo true 'lit*'", reply("allow", "project")), "exit=0")
+    client_ok(answers, a52_run("edited", "sudo true 'edit*'", reply("allow", "project", target="true edit*")), "exit=0")
+    saved = json.loads(answers.succeed("cat /home/user/.agent-sandbox/policy.json"))
+    argvs = [rule["argv"] for rule in saved["sudo"]["allow"]]
+    assert sorted(argvs) == [["true", ""], ["true", "edit*"], ["true", "lit[*]"]], argvs
+    shown = dialog_count(answers, "sudo true")
+    client_ok(answers, a52_run("literal-again", "sudo true 'lit*'"), "exit=0")
+    client_ok(answers, a52_run("edited-more", "sudo true editor"), "exit=0")
+    assert dialog_count(answers, "sudo true") == shown
+    client_failed(answers, a52_run("literal-more", "sudo true litter", reply("deny")))
+    assert dialog_count(answers, "sudo true") == shown + 1
   '';
   # Network prompts through the HTTP proxy: the policy client's silence
   # timeout against policyd heartbeats.

@@ -1462,8 +1462,10 @@ pub struct NetworkRule {
 /// One allow or deny rule for a `sudo` command.
 ///
 /// Each element of `argv` stands for one requested argument, as exact text or a
-/// [`globset`] pattern. A final `**` stands for any number of arguments. A deny
-/// also covers further arguments after the ones it names.
+/// [`globset`] pattern in which `**` also matches `/` next to other text, as
+/// in `test=**`. `*` alone stands for any one argument, `**` alone for any
+/// number of them, including none. A deny also covers further arguments after
+/// the ones it names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SudoRule {
     /// Patterns for the command and its arguments.
@@ -1492,32 +1494,95 @@ impl NetworkRule {
 }
 
 impl SudoRule {
-    /// Whether an allow rule with the argv `pattern` covers `argv`: every
-    /// argument is named, or taken by a final `**`. An empty pattern covers
-    /// nothing.
+    /// Whether an allow rule with the argv `pattern` covers all of `argv`. An
+    /// empty pattern covers nothing.
     #[must_use]
     pub fn argv_allows(pattern: &[String], argv: &[String]) -> bool {
-        match pattern.split_last() {
-            None => false,
-            Some((last, named)) if last == "**" => Self::argv_starts_with(named, argv),
-            Some(_) => pattern.len() == argv.len() && Self::argv_starts_with(pattern, argv),
-        }
+        Self::argv_matches(pattern, argv, false)
     }
 
     /// Whether a deny rule with the argv `pattern` covers `argv`, which may
     /// have further arguments. An empty pattern covers nothing.
     #[must_use]
     pub fn argv_denies(pattern: &[String], argv: &[String]) -> bool {
-        Self::argv_allows(pattern, argv)
-            || (!pattern.is_empty() && Self::argv_starts_with(pattern, argv))
+        Self::argv_matches(pattern, argv, true)
     }
 
-    fn argv_starts_with(pattern: &[String], argv: &[String]) -> bool {
-        argv.len() >= pattern.len()
-            && pattern
-                .iter()
-                .zip(argv)
-                .all(|(pattern, arg)| pattern == arg || glob_matches(pattern, arg))
+    /// Only the latest `**` is ever widened, so a sandbox cannot make matching
+    /// its argv take exponential time.
+    fn argv_matches(pattern: &[String], argv: &[String], further: bool) -> bool {
+        if pattern.is_empty() {
+            return false;
+        }
+        let mut named = 0;
+        let mut taken = 0;
+        let mut after_wildcard = None;
+        let mut wildcard_end = 0;
+        while let Some(arg) = argv.get(taken) {
+            match pattern.get(named) {
+                Some(element) if element == "**" => {
+                    named += 1;
+                    after_wildcard = Some(named);
+                    wildcard_end = taken;
+                }
+                Some(element) if Self::argument_matches(element, arg, further) => {
+                    named += 1;
+                    taken += 1;
+                }
+                None if further => return true,
+                _ => {
+                    let Some(after) = after_wildcard else {
+                        return false;
+                    };
+                    wildcard_end += 1;
+                    taken = wildcard_end;
+                    named = after;
+                }
+            }
+        }
+        pattern.iter().skip(named).all(|element| element == "**")
+    }
+
+    /// Patterns that match the arguments of `argv` and nothing else.
+    #[must_use]
+    pub fn literal_argv(argv: &[String]) -> Vec<String> {
+        argv.iter()
+            .map(|arg| globset::escape(&arg.replace('\\', r"\\")))
+            .collect()
+    }
+
+    /// An allow does not cover a valid pattern's own text, which is a command
+    /// the rule does not stand for: `echo \\; id` is the literal `echo \; id`,
+    /// and a shell runs `id` only in the first.
+    fn argument_matches(element: &str, arg: &str, deny: bool) -> bool {
+        element == "*"
+            || glob_matches(element, arg)
+            || (element.contains("**") && glob_matches(&Self::crossing_glob(element), arg))
+            || (element == arg && (deny || compile_glob(element).is_err()))
+    }
+
+    /// `element` with each `**` that is only part of a path component written
+    /// as `{**/}*`, because [`globset`] stops such a `**` at `/`.
+    // shortcut: also rewrites `**` inside `[...]`, where the second star is
+    // redundant; parse classes if that ever matters.
+    fn crossing_glob(element: &str) -> String {
+        let mut glob = String::with_capacity(element.len() + 4);
+        let mut chars = element.chars().peekable();
+        let mut starts_component = true;
+        while let Some(c) = chars.next() {
+            if c == '*' && chars.next_if_eq(&'*').is_some() {
+                let whole_component = starts_component && matches!(chars.peek(), None | Some('/'));
+                glob.push_str(if whole_component { "**" } else { "{**/}*" });
+                while chars.next_if_eq(&'*').is_some() {}
+            } else {
+                glob.push(c);
+                if c == '\\' {
+                    glob.extend(chars.next());
+                }
+            }
+            starts_component = c == '/';
+        }
+        glob
     }
 }
 

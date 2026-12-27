@@ -1,7 +1,6 @@
 //! Policy store: elevation.
 
 use std::{
-    borrow::Cow,
     fs::{File, OpenOptions},
     os::{
         fd::AsRawFd as _,
@@ -265,8 +264,8 @@ impl PolicyStore {
             }
             None => {}
         }
-        let command_bytes =
-            serde_json::to_string(&render_argv(&argv)).map_or(usize::MAX, |s| s.len());
+        let command_bytes = serde_json::to_string(&render_argv(&SudoRule::literal_argv(&argv)))
+            .map_or(usize::MAX, |s| s.len());
         if command_bytes > MAX_REVIEWED_COMMAND_BYTES {
             return blocked_elevation(&format!(
                 "agent-sandbox: command is too long to review ({command_bytes} bytes, limit \
@@ -372,7 +371,7 @@ impl PolicyStore {
                     action.audit_verb(),
                     None,
                     None,
-                    &format!("id={pending_id} argv={argv:?}"),
+                    &format!("id={pending_id} argv={requested_argv:?}"),
                 );
                 self.finish_elevation(
                     pending_id,
@@ -380,15 +379,13 @@ impl PolicyStore {
                 )
                 .await;
                 return Decided::Done(RpcReply::ScopeAction(ScopeActionReply::ok_sudo(
-                    argv.into_owned(),
-                    scope,
-                    None,
+                    argv, scope, None,
                 )));
             }
             None
         } else {
             let reply = self
-                .apply_sudo_scope(argv.into_owned(), ctx.ids.uid(), scope, &scope_wire, action)
+                .apply_sudo_scope(argv, ctx.ids.uid(), scope, &scope_wire, action)
                 .await;
             if !reply.scope_succeeded() {
                 return Decided::PutBack(reply);
@@ -434,23 +431,24 @@ fn lossy_string(bytes: Vec<u8>) -> String {
 }
 
 /// The rule argv a decision on `requested_argv` applies: the one it names, or
-/// the requested command itself.
+/// one that matches only the requested command.
 fn elevation_target(
     requested_argv: &[String],
     action: DecisionAction,
     scope: ApprovalScope,
     named: Option<ApprovalTarget>,
-) -> Result<Cow<'_, [String]>, PolicydError> {
+) -> Result<Vec<String>, PolicydError> {
+    let literal = SudoRule::literal_argv(requested_argv);
     let argv = match named {
-        None => Cow::Borrowed(requested_argv),
-        Some(ApprovalTarget::SudoCommand { argv }) => Cow::Owned(argv),
+        None => return Ok(literal),
+        Some(ApprovalTarget::SudoCommand { argv }) => argv,
         Some(_) => return Err(PolicydError::InvalidDecisionTarget),
     };
     let covered = match action {
         DecisionAction::Approve => SudoRule::argv_allows(&argv, requested_argv),
         DecisionAction::Deny => SudoRule::argv_denies(&argv, requested_argv),
     };
-    if !covered || (scope == ApprovalScope::Once && *argv != *requested_argv) {
+    if !covered || (scope == ApprovalScope::Once && argv != literal) {
         return Err(PolicydError::InvalidDecisionTarget);
     }
     Ok(argv)

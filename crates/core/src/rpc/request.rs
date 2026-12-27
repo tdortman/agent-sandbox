@@ -812,9 +812,11 @@ pub enum RpcRequest<'a> {
     },
 }
 
-/// The longest sudo command, as the JSON string of its [`crate::render_argv`],
-/// that is put to the user. An approval dialog carries the whole command, so a
-/// longer one is refused before anyone is asked.
+/// The longest sudo command that is put to the user, as the JSON string of its
+/// [`crate::render_argv`] with glob characters escaped.
+///
+/// An approval dialog carries the whole command, so a longer one is refused
+/// before anyone is asked.
 pub const MAX_REVIEWED_COMMAND_BYTES: usize = 24 * 1024;
 
 /// Top-level request field a client sets to `true` to ask policyd for

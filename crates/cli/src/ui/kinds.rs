@@ -158,11 +158,10 @@ fn elevation_prompt<'a>(
     origin: Origin<'a>,
     argv: Vec<String>,
 ) -> Prompt<'a> {
-    let default = render_argv(&argv);
     let subject = if argv.is_empty() {
         "sudo".into()
     } else {
-        format!("sudo {default}")
+        format!("sudo {}", render_argv(&argv))
     };
     let presentation =
         ApprovalFormPresentation::new("Run this command with elevated privileges?", subject);
@@ -171,7 +170,8 @@ fn elevation_prompt<'a>(
         session,
         presentation,
         "Command or pattern",
-        default,
+        // Escaped, so that only what the user types is a wildcard.
+        render_argv(&SudoRule::literal_argv(&argv)),
         move |res| {
             let mut parsed = parse_argv(res.values.get("target")?)?;
             // A typed `sudo` in front names no part of the command.
