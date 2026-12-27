@@ -382,6 +382,21 @@ The mountpoint must be a directory the sandbox user owns, reached without symlin
 
 Filesystem policy does not check opens on a FUSE mount made inside the sandbox by their path there. It checks the opens and changes the FUSE server makes in the files behind the mount, because the server runs in the same sandbox. A `bindfs` mount cannot reach a file the policy denies, but a deny rule for a path below the mountpoint does not stop a read there. FUSE mounts from the host are checked by path like any other mount.
 
+## Directories kept per project
+
+Some tools keep data from every project in one directory under your home. `ovnfs`, for example, keeps the files of all its checkouts in `~/.local/state/ovnfs`. A policy rule for that directory would let a sandbox in one project read files from another.
+
+`agent-sandbox.projectDirs` lists directories to keep apart. Each project has its own copy, and a sandbox sees that copy at the usual path. The copy stays when the sandbox exits, and sandboxes of the same project share it. A sandbox cannot see your own directory or another project's copy. The directory still needs a filesystem policy rule. For `ovnfs`, list its mountpoint too, so that sandboxes can mount there while you use `ovnfs` yourself:
+
+```nix
+agent-sandbox.projectDirs = [
+  "~/.local/state/ovnfs"
+  "~/checkouts"
+];
+```
+
+The copies are in `~/.local/state/agent-sandbox`, one directory per project. To wipe them, close the sandboxes and delete that directory.
+
 ## Approval UI and sandbox lifecycle
 
 `agent-sandbox-ui` shows the packaged Qt dialog. Dialogs open one at a time in the order requests arrived. On systems without a graphical UI, use `agent-sandbox-approve`.

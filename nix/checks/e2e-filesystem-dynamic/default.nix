@@ -44,6 +44,11 @@ pkgs.testers.runNixOSTest (_: {
             interactiveApproval = false;
             uiBackend = "none";
           };
+
+          projectDirs = [
+            "~/.local/state/ovnfs"
+            "~/checkouts"
+          ];
         };
 
         # The kernel default, pinned: the broker can read only its own
@@ -427,6 +432,24 @@ pkgs.testers.runNixOSTest (_: {
     dynamic.succeed("systemctl stop fuse-host-watch.service")
     dynamic.fail("test -e /run/fuse-host-saw")
     dynamic.fail(fuse_host_table)
+
+    # Each project has its own copy of a `projectDirs` directory, which outlives
+    # its sandboxes. The policy grants the directory and the store of copies, so
+    # only the mounts keep the projects and the host apart.
+    state = "/home/user/.local/state/ovnfs"
+    store = "/home/user/.local/state/agent-sandbox"
+    projects = "/var/lib/agent-sandbox-test/projects"
+    policy["filesystem"]["allow"] += [{"path": path, "access": "all"} for path in (state, store)]
+    save_policy()
+    dynamic.sleep(3)
+    dynamic.succeed(command("runuser", "-u", "sandbox", "--", "sh", "-c", f"mkdir -p {state} && printf from-host > {state}/host-file"))
+    dynamic.succeed(command("install", "-d", "-o", "sandbox", "-g", "users", projects, f"{projects}/a", f"{projects}/b"))
+    def in_project(name, script):
+        return sh(script, cwd=f"{projects}/{name}", env=("env", "HOME=/home/user"))
+    in_project("a", f"test ! -e {state}/host-file && printf from-a > {state}/file")
+    in_project("b", f"test -d {state} && test -z \"$(ls -A {state})\" && test -z \"$(ls -A {store})\"")
+    in_project("a", f"test \"$(cat {state}/file)\" = from-a")
+    dynamic.succeed(f"test ! -e {state}/file && test \"$(cat {store}/a-*/.local/state/ovnfs/file)\" = from-a")
 
     # No cgroup control file of another sandbox's scope, of the probe's own
     # scope or of the user's app.slice above both may be written. Writing 0

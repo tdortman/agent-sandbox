@@ -395,6 +395,7 @@ let
     agentSandboxLib.mkWrapPackage pkgs (
       {
         inherit (value) package;
+        inherit (cfg) projectDirs;
         inherit policyPkg runtime;
         inherit (runtime) dbus network policySocket;
         binaries = map mergePackageMounts value.binaries;
@@ -572,6 +573,19 @@ in
         Dialog backend for approval prompts: ``qt-dialog`` (packaged Qt6 helper) or ``none`` (manual ``agent-sandbox-approve``).
       '';
     };
+
+    projectDirs =
+      listOpt
+        (strChk (lib.hasPrefix "~/") (
+          path: "agent-sandbox.projectDirs entries must start with ~/, got: ${path}"
+        ))
+        [ ]
+        ''
+          Directories under ``$HOME`` that every project has its own copy of. A
+          sandbox sees its project's copy at the usual path, and neither the host's
+          directory nor another project's copy. The copies persist in
+          ``~/.local/state/agent-sandbox/<project>-<hash>``.
+        '';
 
     remoteHosts = {
       enable = en "brokered SSH with remote filesystem and network decisions";

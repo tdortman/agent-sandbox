@@ -345,6 +345,7 @@ let
       policyContext ? false,
       policyPkg ? null,
       policySocket ? null,
+      projectDirs ? [ ],
       readonlyDirs ? [ ],
       readonlyFiles ? [ ],
       readwriteDirs ? [ ],
@@ -429,6 +430,7 @@ let
           ${lib.optionalString (!resourceGate) deviceBindScript}
 
           ${networkModeScript}
+          ${projectDirsScript}
           ${hidePathsScript}
           ${proxyTrustScript}
 
@@ -912,6 +914,23 @@ let
         # Expose only the sandbox-facing files. The host control socket
         # stays hidden by tmpfs.
         RUNTIME_ARGS+=(--ro-bind-try ${sandboxSharedDir} ${sandboxSharedDir})
+      '';
+      # Bind each project's own copy of a directory over the shared one, then
+      # mask the store that holds every project's copies. bubblewrap resolves
+      # bind sources on the host, so the mask does not hide them from it.
+      projectDirsScript = lib.optionalString (policyScript != "" && projectDirs != [ ]) ''
+        _asbx_store="$HOME/.local/state/agent-sandbox"
+        _asbx_project="$(readlink -f -- "$_agent_sandbox_project_root")"
+        _asbx_project_hash="$(printf %s "$_asbx_project" | sha256sum)"
+        _asbx_project_dirs=(${lib.escapeShellArgs (map (lib.removePrefix "~/") projectDirs)})
+        for _asbx_dir in "''${_asbx_project_dirs[@]}"; do
+          _asbx_copy="$_asbx_store/''${_asbx_project##*/}-''${_asbx_project_hash:0:12}/$_asbx_dir"
+          (umask 077 && mkdir -p -- "$_asbx_copy" "$HOME/$_asbx_dir")
+          _asbx_dir="$(readlink -f -- "$HOME/$_asbx_dir")"
+          RUNTIME_ARGS+=(--bind "$_asbx_copy" "$_asbx_dir")
+        done
+        _asbx_store="$(readlink -f -- "$_asbx_store")"
+        RUNTIME_ARGS+=(--tmpfs "$_asbx_store")
       '';
       proxyMode = runtime != null && runtime.httpProxy.enable;
       proxySystemTrustScript = lib.optionalString proxyMode ''
