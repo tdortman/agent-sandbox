@@ -743,9 +743,9 @@ let
           answer("deny", argv)
           assert results(wait_exit(out))["exit"] == "1", argv
 
-      # `*` stands for one argument, `**` for any number of them wherever it
-      # is, and further arguments need one. A deny takes them without. Inside
-      # an argument `*` stops at `/` and `**` does not.
+      # `*` stands for one argument without `/`, `**` for any number of any
+      # arguments wherever it is, and further arguments need one. A deny takes
+      # them without. Inside an argument `**` matches `/` too.
       rules = json.loads(policy_text(
           ["true", "one", "*"], ["true", "any", "**"], ["true", "mid", "**", "x", "end"],
           ["true", "test=*"], ["true", "opt=*", "**"], ["true", "path=**"], ["true", "log=**.log"],
@@ -753,7 +753,7 @@ let
       rules["sudo"]["deny"] = [{"argv": ["true", "any", "**", "secret"]}]
       put(USER_POLICY, json.dumps(rules))
       for argv in (
-          "one a", "one /a/b", "any", "any a /b",
+          "one a", "any", "any /a/b", "any a /b",
           "mid x end", "mid a b x end", "mid x x end", "mid x end x end",
           "test=43", "opt=1", "opt=1 a b",
           "path=", "path=43", "path=/etc/x", "log=a.log", "log=/a/b.log",
@@ -764,7 +764,7 @@ let
           output = sandbox(f"sudo true {argv}; echo wild=$?", cwd=f"{HOME}/scope-b")
           assert results(output) == {"wild": "1"}, (argv, output)
       for argv in (
-          "true one", "true one a b", "true mid end", "true mid x end a", "true test=43 fdas",
+          "true one", "true one /a/b", "true one a b", "true mid end", "true mid x end a", "true test=43 fdas",
           "true test=/etc/x", "true path=/etc/x more", "true log=/a/b.txt",
       ):
           launch(f"sudo {argv}", out, cwd=f"{HOME}/scope-b")

@@ -1463,9 +1463,8 @@ pub struct NetworkRule {
 ///
 /// Each element of `argv` stands for one requested argument, as exact text or a
 /// [`globset`] pattern in which `**` also matches `/` next to other text, as
-/// in `test=**`. `*` alone stands for any one argument, `**` alone for any
-/// number of them, including none. A deny also covers further arguments after
-/// the ones it names.
+/// in `test=**`. `**` alone stands for any number of arguments, including
+/// none. A deny also covers further arguments after the ones it names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SudoRule {
     /// Patterns for the command and its arguments.
@@ -1555,8 +1554,7 @@ impl SudoRule {
     /// the rule does not stand for: `echo \\; id` is the literal `echo \; id`,
     /// and a shell runs `id` only in the first.
     fn argument_matches(element: &str, arg: &str, deny: bool) -> bool {
-        element == "*"
-            || glob_matches(element, arg)
+        glob_matches(element, arg)
             || (element.contains("**") && glob_matches(&Self::crossing_glob(element), arg))
             || (element == arg && (deny || compile_glob(element).is_err()))
     }

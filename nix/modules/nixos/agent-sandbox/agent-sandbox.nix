@@ -386,7 +386,7 @@ let
         (chk (types.listOf types.str) (argv: builtins.length argv > 0) (argv: ''
           agent-sandbox sudo rule argv must be a non-empty command list (for example ["systemctl" "restart" "nginx"]), got: ${builtins.toJSON argv}
         ''))
-        "Command and arguments matched by this rule, each a glob. ``*`` alone matches any one argument, ``**`` alone any number of them. Inside an argument, ``*`` stops at ``/`` and ``**`` does not. An allow rule covers only the arguments it names; a deny rule also covers further arguments.";
+        "Command and arguments matched by this rule, each a glob. ``*`` stops at ``/``. ``**`` alone matches any number of arguments, and inside an argument it also matches ``/``. An allow rule covers only the arguments it names; a deny rule also covers further arguments.";
   };
   wrapOne =
     value:
