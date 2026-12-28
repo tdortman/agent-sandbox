@@ -14,7 +14,7 @@ use std::{
 };
 
 use agent_sandbox_sysutil::{
-    connect_raw,
+    StackBuf, connect_raw,
     remote::{
         SeccompNotif, UDP_SEGMENT, getsockopt_cookie, seccomp_notif_id_valid, sendmsg_udp_gso,
     },
@@ -38,8 +38,8 @@ use crate::{
     clock::ClockState,
     mem::{self, DispatchOutcome, caught_signal, dup_fd, err_code, int_arg, io_err, respond},
     protocol::{
-        ConnectKind, RedirectProtocol, ReviewAnswer, StreamCommand, SupervisorFrame, invalid_data,
-        write_supervisor_frame,
+        ConnectKind, RedirectProtocol, ReviewAnswer, StreamCommandRef, SupervisorFrame,
+        invalid_data, write_supervisor_frame,
     },
 };
 
@@ -257,7 +257,7 @@ pub struct NetState {
 impl Default for NetState {
     fn default() -> Self {
         Self {
-            slots: (0..MAX_STREAMS).map(|_| None).collect(),
+            slots: Vec::new(),
             active_max: 0,
             deferred_z: Vec::new(),
             resolvers: ResolverCache::default(),
@@ -363,9 +363,16 @@ impl NetState {
         self.resolvers.is_resolver(ip)
     }
 
+    fn ensure_slot_len(&mut self, len: usize) {
+        if self.slots.len() < len {
+            self.slots.resize_with(len, || None);
+        }
+    }
+
     /// Take the next pending `'q'` proxy review, if any.
     pub fn take_pending_review(&mut self) -> Option<PendingStreamReview> {
-        let (idx, slot) = self.slots[..self.active_max]
+        let limit = self.active_max.min(self.slots.len());
+        let (idx, slot) = self.slots[..limit]
             .iter_mut()
             .enumerate()
             .find_map(|(idx, slot)| Some((idx, slot.as_mut().filter(|s| s.review)?)))?;
@@ -388,32 +395,32 @@ impl NetState {
         Ok(())
     }
 
-    /// Handle one decoded [`StreamCommand`] from the broker.
+    /// Handle one decoded [`StreamCommandRef`] from the broker.
     ///
     /// # Errors
     /// Returns an error on fatal protocol corruption or stdout write failure.
     pub fn handle_command(
         &mut self,
-        cmd: StreamCommand,
+        cmd: StreamCommandRef<'_>,
         in_review: bool,
         out: &mut impl Write,
     ) -> io::Result<()> {
         let id = match &cmd {
-            StreamCommand::Connect { id, .. }
-            | StreamCommand::Close { id }
-            | StreamCommand::RequestReview { id }
-            | StreamCommand::Credit { id, .. }
-            | StreamCommand::Data { id, .. } => *id,
+            StreamCommandRef::Connect { id, .. }
+            | StreamCommandRef::Close { id }
+            | StreamCommandRef::RequestReview { id }
+            | StreamCommandRef::Credit { id, .. }
+            | StreamCommandRef::Data { id, .. } => *id,
         };
         let idx = usize::from(id);
 
-        if let StreamCommand::Connect {
+        if let StreamCommandRef::Connect {
             id,
             origin: Some(origin_raw),
         } = cmd
             && id >= PAIRS_END
             && idx < MAX_STREAMS
-            && self.slots[idx].is_none()
+            && self.slots.get(idx).is_none_or(Option::is_none)
         {
             let origin = usize::from(origin_raw | 1);
             let endpoint = match self.slots.get(origin) {
@@ -424,13 +431,14 @@ impl NetState {
             };
             let mut slot = StreamSlot::new(endpoint, false);
             slot.dial();
+            self.ensure_slot_len(idx + 1);
             self.slots[idx] = Some(slot);
             self.active_max = self.active_max.max(idx + 1);
             return Ok(());
         }
 
         let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
-            return if idx < MAX_STREAMS && !matches!(cmd, StreamCommand::Connect { .. }) {
+            return if idx < MAX_STREAMS && !matches!(cmd, StreamCommandRef::Connect { .. }) {
                 Ok(())
             } else {
                 Err(invalid_data("unknown stream"))
@@ -438,13 +446,16 @@ impl NetState {
         };
 
         match cmd {
-            StreamCommand::Close { id } => {
+            StreamCommandRef::Close { id } => {
                 let end = if id < PAIRS_END {
                     usize::from(id | 1)
                 } else {
                     idx
                 };
-                self.slots[idx..=end].fill_with(|| None);
+                let slice_end = (end + 1).min(self.slots.len());
+                if idx < slice_end {
+                    self.slots[idx..slice_end].fill_with(|| None);
+                }
                 if id >= PAIRS_END {
                     if in_review {
                         if self.deferred_z.len() < MAX_STREAMS {
@@ -455,21 +466,52 @@ impl NetState {
                     }
                 }
             }
-            StreamCommand::RequestReview { .. } => slot.review = true,
-            StreamCommand::Connect { id, .. }
+            StreamCommandRef::RequestReview { .. } => slot.review = true,
+            StreamCommandRef::Connect { id, .. }
                 if (id >= PAIRS_END || (id & 1) == 1) && slot.link.fd().is_none() =>
             {
                 slot.dial();
             }
-            StreamCommand::Credit { delta, .. } => {
+            StreamCommandRef::Credit { delta, .. } => {
                 slot.send_credit = slot.send_credit.saturating_add(delta);
             }
-            StreamCommand::Data { data, .. } if data.len() <= CHUNK => {
-                slot.out_queue.push_back(if data.is_empty() && !slot.udp {
-                    OutChunk::Shutdown
+            StreamCommandRef::Data { id, data } if data.len() <= CHUNK => {
+                if data.is_empty() && !slot.udp {
+                    slot.out_queue.push_back(OutChunk::Shutdown);
+                } else if slot.out_queue.is_empty()
+                    && let Link::Open { fd, .. } = &slot.link
+                {
+                    match send(
+                        fd.as_raw_fd(),
+                        data,
+                        MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL,
+                    ) {
+                        Ok(n) if n > 0 || (n == 0 && data.is_empty() && slot.udp) => {
+                            slot.acked = slot
+                                .acked
+                                .saturating_add(u32::try_from(n.max(1)).unwrap_or(1));
+                            if n < data.len() {
+                                slot.out_queue.push_back(OutChunk::Data {
+                                    data: data[n..].to_vec(),
+                                    sent: 0,
+                                });
+                            }
+                            slot.flush_ack(id, slot.out_queue.is_empty(), out)?;
+                        }
+                        Ok(_) | Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => {
+                            slot.out_queue.push_back(OutChunk::Data {
+                                data: data.to_vec(),
+                                sent: 0,
+                            });
+                        }
+                        Err(_) => slot.link.fail(),
+                    }
                 } else {
-                    OutChunk::Data { data, sent: 0 }
-                });
+                    slot.out_queue.push_back(OutChunk::Data {
+                        data: data.to_vec(),
+                        sent: 0,
+                    });
+                }
             }
             _ => return Err(invalid_data("bad proxy frame")),
         }
@@ -486,7 +528,8 @@ impl NetState {
         out: &mut impl Write,
     ) -> io::Result<()> {
         entries.clear();
-        for (idx, slot) in self.slots[..self.active_max].iter_mut().enumerate() {
+        let limit = self.active_max.min(self.slots.len());
+        for (idx, slot) in self.slots[..limit].iter_mut().enumerate() {
             let Some(slot) = slot else {
                 entries.push(PollFlags::empty());
                 continue;
@@ -525,7 +568,7 @@ impl NetState {
     /// Returns an I/O error if writing outbound frames fails.
     pub fn handle_ready(&mut self, revents: &[PollFlags], out: &mut impl Write) -> io::Result<()> {
         for (idx, &flags) in revents.iter().enumerate() {
-            if flags.is_empty() || idx >= self.active_max {
+            if flags.is_empty() || idx >= self.active_max || idx >= self.slots.len() {
                 continue;
             }
             let id = u16::try_from(idx).unwrap_or(0);
@@ -651,7 +694,7 @@ impl NetState {
     ) -> i32 {
         let Some(idx) = (0..usize::from(PAIRS_END))
             .step_by(2)
-            .find(|&i| self.slots[i].is_none())
+            .find(|&i| self.slots.get(i).is_none_or(Option::is_none))
         else {
             return -libc::EMFILE;
         };
@@ -725,6 +768,7 @@ impl NetState {
             0
         };
 
+        self.ensure_slot_len(idx + 2);
         self.slots[idx] = Some(StreamSlot {
             link: Link::Open {
                 fd: client_fd,
@@ -748,7 +792,10 @@ impl NetState {
     #[must_use]
     pub fn quic_peer(&self, fd: BorrowedFd<'_>) -> Option<SocketAddr> {
         let cookie = getsockopt_cookie(fd).ok()?;
-        let limit = self.active_max.min(usize::from(PAIRS_END));
+        let limit = self
+            .active_max
+            .min(usize::from(PAIRS_END))
+            .min(self.slots.len());
         (0..limit)
             .step_by(2)
             .find(|&i| {
@@ -1048,12 +1095,22 @@ impl NetState {
             deadline: send_deadline(fd.as_fd()),
             fd,
             call: BlockedCall::Send {
-                data: payload.to_vec(),
-                sent,
+                prefix_sent: sent,
+                data: payload[sent..].to_vec(),
+                sent: 0,
                 stream,
             },
         });
         None
+    }
+
+    /// Number of descriptors currently returned by [`Self::blocked_fds`].
+    #[must_use]
+    pub fn blocked_poll_count(&self) -> usize {
+        self.blocked
+            .iter()
+            .filter(|b| b.interest().is_some())
+            .count()
     }
 
     /// Descriptors whose readiness can finish a parked call.
@@ -1126,8 +1183,10 @@ struct Blocked {
 }
 
 enum BlockedCall {
-    /// `sendmsg()` with `data[sent..]` still to be accepted.
+    /// `sendmsg()` with `prefix_sent` already written and `data[sent..]` still
+    /// to be accepted.
     Send {
+        prefix_sent: usize,
         data: Vec<u8>,
         sent: usize,
         stream: bool,
@@ -1165,7 +1224,12 @@ impl Blocked {
             .deadline
             .is_some_and(|at| ClockState::now_ns(libc::CLOCK_MONOTONIC) >= at);
         let code = match &mut self.call {
-            BlockedCall::Send { data, sent, .. } => {
+            BlockedCall::Send {
+                prefix_sent,
+                data,
+                sent,
+                ..
+            } => {
                 let failed = match send_now(self.fd.as_fd(), &data[*sent..]) {
                     Ok(n) => {
                         *sent += n;
@@ -1174,13 +1238,14 @@ impl Blocked {
                     Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => None,
                     Err(err) => Some(err_code(err)),
                 };
+                let total_sent = *prefix_sent + *sent;
                 let give_up = failed
                     .or_else(|| {
                         signal.map(|only_us| if only_us { -ERESTARTSYS } else { -libc::EINTR })
                     })
                     .or_else(|| expired.then_some(-libc::EAGAIN));
-                if *sent == data.len() || (give_up.is_some() && *sent > 0) {
-                    Some(count(*sent))
+                if *sent == data.len() || (give_up.is_some() && total_sent > 0) {
+                    Some(count(total_sent))
                 } else {
                     give_up
                 }
@@ -1330,13 +1395,26 @@ pub fn handle_uvm_listener(listener: BorrowedFd<'_>, notif: &SeccompNotif) -> i3
     }
     let tmp = std::env::var("TMPDIR")
         .ok()
-        .filter(|s| s.starts_with('/') && s.len() <= 64)
-        .unwrap_or_else(|| "/tmp".to_owned());
+        .filter(|s| s.starts_with('/') && s.len() <= 64);
+    let tmp_dir = tmp.as_deref().unwrap_or("/tmp");
     if !seccomp_notif_id_valid(listener, notif.id) {
         return -libc::EACCES;
     }
-    let Ok(dir) = mkdtemp(format!("{tmp}/agent-uvm-XXXXXX").as_str()) else {
-        return -libc::EACCES;
+    let dir = if let Some(template) =
+        StackBuf::<128>::try_fmt(format_args!("{tmp_dir}/agent-uvm-XXXXXX"))
+    {
+        let Ok(template) = template.as_str() else {
+            return -libc::EACCES;
+        };
+        let Ok(dir) = mkdtemp(template) else {
+            return -libc::EACCES;
+        };
+        dir
+    } else {
+        let Ok(dir) = mkdtemp(format!("{tmp_dir}/agent-uvm-XXXXXX").as_str()) else {
+            return -libc::EACCES;
+        };
+        dir
     };
     let sock_path: PathBuf = dir.join("socket");
     let res = UnixAddr::new(&sock_path).map_or(-libc::EACCES, |addr| {

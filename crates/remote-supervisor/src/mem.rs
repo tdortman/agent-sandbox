@@ -4,7 +4,7 @@ use std::{
 };
 
 use agent_sandbox_sysutil::{
-    PATH_MAX, dup_tracee_fd, process_vm_readv_into,
+    PATH_MAX, StackBuf, dup_tracee_fd, process_vm_readv_into, read_small_file_into,
     remote::{SECCOMP_USER_NOTIF_FLAG_CONTINUE, SeccompNotifResp, seccomp_notif_send},
 };
 use nix::{
@@ -70,22 +70,29 @@ pub fn respond(listener: BorrowedFd<'_>, id: u64, outcome: DispatchOutcome) -> i
 /// answer. The value tells whether only this task can take the signal, which
 /// makes it safe to ask the kernel to restart the call.
 pub fn caught_signal(tid: u32) -> Option<bool> {
-    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(name))
-            .map(str::trim)
+    let parse = |status: &str| {
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+        };
+        let mask = |name: &str| u64::from_str_radix(field(name)?, 16).ok();
+        let caught = mask("SigCgt:")? & !mask("SigBlk:")?;
+        let own = mask("SigPnd:")? & caught;
+        let shared = mask("ShdPnd:")? & caught;
+        if own != 0 {
+            Some(true)
+        } else {
+            (shared != 0).then(|| field("Threads:") == Some("1"))
+        }
     };
-    let mask = |name: &str| u64::from_str_radix(field(name)?, 16).ok();
-    let caught = mask("SigCgt:")? & !mask("SigBlk:")?;
-    let own = mask("SigPnd:")? & caught;
-    let shared = mask("ShdPnd:")? & caught;
-    if own != 0 {
-        Some(true)
-    } else {
-        (shared != 0).then(|| field("Threads:") == Some("1"))
+    let path = StackBuf::<32>::try_fmt(format_args!("/proc/{tid}/status"))?;
+    let mut stack = [0_u8; 4096];
+    if let Some(len) = read_small_file_into(path.as_path(), &mut stack).ok()? {
+        return parse(std::str::from_utf8(&stack[..len]).ok()?);
     }
+    parse(&std::fs::read_to_string(path.as_path()).ok()?)
 }
 
 /// Treat a notification the kernel already dropped as answered.
@@ -116,11 +123,10 @@ pub fn read_u64(pid: u32, addr: u64) -> Option<u64> {
     read_exact::<8>(pid, addr).ok().map(u64::from_ne_bytes)
 }
 
-pub fn read_c_string(pid: u32, addr: u64) -> Result<Vec<u8>, i32> {
-    let mut buf = [0_u8; PATH_MAX];
-    let n = process_vm_readv_into(pid, addr, &mut buf).ok_or(-libc::EFAULT)?;
+pub fn read_c_string_into(pid: u32, addr: u64, buf: &mut [u8; PATH_MAX]) -> Result<&[u8], i32> {
+    let n = process_vm_readv_into(pid, addr, buf).ok_or(-libc::EFAULT)?;
     let nul = buf[..n].iter().position(|&b| b == 0).ok_or(-libc::EFAULT)?;
-    Ok(buf[..nul].to_vec())
+    Ok(&buf[..nul])
 }
 
 pub const fn ne_u16(b: &[u8], off: usize) -> u16 {

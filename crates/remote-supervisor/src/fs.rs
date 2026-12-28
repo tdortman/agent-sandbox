@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    ffi::CString,
+    ffi::{CStr, CString},
     fs,
     io::Read,
     os::{
@@ -15,7 +15,7 @@ use std::{
 };
 
 use agent_sandbox_sysutil::{
-    PATH_MAX, mkdirat,
+    InlineBuf, PATH_MAX, StackBuf, mkdirat, read_small_file_into, readlinkat_into,
     remote::{
         SeccompNotif, fchmodat2_empty, ptrace_cont, ptrace_get_stack_pointer, ptrace_listen,
         ptrace_pokedata, seccomp_notif_addfd_send, seccomp_notif_id_valid,
@@ -45,8 +45,9 @@ fn pin_fd_path(path: &Path, extra_flags: i32) -> Result<OwnedFd, i32> {
     open(path, flags, Mode::empty()).map_err(err_code)
 }
 
-fn proc_fd_link(fd: BorrowedFd<'_>) -> String {
-    format!("/proc/self/fd/{}", fd.as_raw_fd())
+fn proc_fd_link(fd: BorrowedFd<'_>) -> StackBuf<32> {
+    StackBuf::<32>::try_fmt(format_args!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .expect("/proc/self/fd/<fd> fits in 32 bytes")
 }
 
 const fn ftype(st: &libc::stat) -> SFlag {
@@ -59,13 +60,22 @@ fn mode_arg(v: u64) -> libc::mode_t {
 
 /// Run `create` under the umask of task `pid`, as the kernel would have.
 fn with_tracee_umask<T>(pid: u32, create: impl FnOnce() -> T) -> Result<T, i32> {
-    let status =
-        fs::read_to_string(format!("/proc/{pid}/status")).map_err(|e| io_err(&e, libc::EACCES))?;
-    let mask = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Umask:"))
-        .and_then(|value| libc::mode_t::from_str_radix(value.trim(), 8).ok())
-        .ok_or(-libc::EACCES)?;
+    let parse = |status: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Umask:"))
+            .and_then(|value| libc::mode_t::from_str_radix(value.trim(), 8).ok())
+            .ok_or(-libc::EACCES)
+    };
+    let path = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/status")).ok_or(-libc::EACCES)?;
+    let mut stack = [0_u8; 2048];
+    let mask = if let Some(len) =
+        read_small_file_into(path.as_path(), &mut stack).map_err(|e| io_err(&e, libc::EACCES))?
+    {
+        parse(std::str::from_utf8(&stack[..len]).map_err(|_| -libc::EACCES)?)?
+    } else {
+        parse(&fs::read_to_string(path.as_path()).map_err(|e| io_err(&e, libc::EACCES))?)?
+    };
     let own = umask(Mode::from_bits_truncate(mask));
     let created = create();
     umask(own);
@@ -119,65 +129,136 @@ fn approve_symlink_target(
     let Ok(pin) = openat(dir, target, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()) else {
         return false;
     };
-    let (Ok(st), Ok(resolved)) = (fstat(pin.as_fd()), pinned_path(pin.as_fd())) else {
+    let Ok(st) = fstat(pin.as_fd()) else {
         return false;
     };
-    matches!(ftype(&st), SFlag::S_IFDIR | SFlag::S_IFREG)
-        && reviewer.approve_path(PathAccessKind::FileRead, &resolved)
+    if !matches!(ftype(&st), SFlag::S_IFDIR | SFlag::S_IFREG) {
+        return false;
+    }
+    with_pinned_path(pin.as_fd(), |resolved| {
+        Ok(reviewer.approve_path(PathAccessKind::FileRead, resolved))
+    })
+    .unwrap_or(false)
 }
 
-fn resolve_tracee_bytes(pid: u32, dir: i32, raw: Vec<u8>) -> Result<PathBuf, i32> {
+fn resolve_tracee_bytes_into<'a>(
+    pid: u32,
+    dir: i32,
+    raw: &[u8],
+    out: &'a mut StackBuf<PATH_MAX>,
+) -> Result<&'a Path, i32> {
     if raw.is_empty() {
         return Err(-libc::ENOENT);
     }
-    let resolved = if let Some(rest) = raw
+    struct PathParts<'a> {
+        prefix: &'a str,
+        suffix: &'a [u8],
+    }
+    let prefix_buf;
+    let parts = if let Some(rest) = raw
         .strip_prefix(b"/proc/self/")
         .or_else(|| raw.strip_prefix(b"/proc/thread-self/"))
     {
-        [format!("/proc/{pid}/").as_bytes(), rest].concat()
-    } else if matches!(raw.as_slice(), b"/proc/self" | b"/proc/thread-self") {
-        format!("/proc/{pid}").into_bytes()
+        prefix_buf = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/")).ok_or(-libc::EACCES)?;
+        PathParts {
+            prefix: prefix_buf.as_str().map_err(|_| -libc::EACCES)?,
+            suffix: rest,
+        }
+    } else if matches!(raw, b"/proc/self" | b"/proc/thread-self") {
+        prefix_buf = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}")).ok_or(-libc::EACCES)?;
+        PathParts {
+            prefix: prefix_buf.as_str().map_err(|_| -libc::EACCES)?,
+            suffix: b"",
+        }
     } else if raw[0] == b'/' {
-        raw
+        PathParts {
+            prefix: "",
+            suffix: raw,
+        }
+    } else if dir == libc::AT_FDCWD {
+        prefix_buf =
+            StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/cwd/")).ok_or(-libc::EACCES)?;
+        PathParts {
+            prefix: prefix_buf.as_str().map_err(|_| -libc::EACCES)?,
+            suffix: raw,
+        }
     } else {
-        let prefix = if dir == libc::AT_FDCWD {
-            format!("/proc/{pid}/cwd/")
-        } else if Path::new(&format!("/proc/{pid}/fd/{dir}")).is_symlink() {
-            format!("/proc/{pid}/fd/{dir}/")
-        } else {
+        let fd_link =
+            StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/fd/{dir}")).ok_or(-libc::EBADF)?;
+        if !fd_link.as_path().is_symlink() {
             return Err(-libc::EBADF);
-        };
-        [prefix.as_bytes(), &raw].concat()
+        }
+        prefix_buf =
+            StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/fd/{dir}/")).ok_or(-libc::EBADF)?;
+        PathParts {
+            prefix: prefix_buf.as_str().map_err(|_| -libc::EACCES)?,
+            suffix: raw,
+        }
     };
-    if resolved.len() >= PATH_MAX {
+    let total = parts.prefix.len().saturating_add(parts.suffix.len());
+    if total >= PATH_MAX {
         return Err(-libc::ENAMETOOLONG);
     }
-    String::from_utf8(resolved)
-        .map(PathBuf::from)
-        .map_err(|_| -libc::EACCES)
+    let suffix = std::str::from_utf8(parts.suffix).map_err(|_| -libc::EACCES)?;
+    out.clear();
+    if !out.push_str(parts.prefix) || !out.push_str(suffix) {
+        return Err(-libc::ENAMETOOLONG);
+    }
+    Ok(out.as_path())
 }
 
-fn resolve_tracee_path(notif: &SeccompNotif, dir: i32, ptr: u64) -> Result<PathBuf, i32> {
-    resolve_tracee_bytes(notif.pid, dir, mem::read_c_string(notif.pid, ptr)?)
+fn with_resolved_tracee_path<R>(
+    notif: &SeccompNotif,
+    dir: i32,
+    ptr: u64,
+    f: impl FnOnce(&Path) -> Result<R, i32>,
+) -> Result<R, i32> {
+    let mut raw_buf = [0_u8; PATH_MAX];
+    let raw = mem::read_c_string_into(notif.pid, ptr, &mut raw_buf)?;
+    let mut out = StackBuf::<PATH_MAX>::new();
+    let path = resolve_tracee_bytes_into(notif.pid, dir, raw, &mut out)?;
+    f(path)
 }
 
-fn pinned_path(fd: BorrowedFd<'_>) -> Result<PathBuf, i32> {
-    let target = readlink(proc_fd_link(fd).as_str()).map_err(|_| -libc::EACCES)?;
-    let bytes = target.as_bytes();
+fn with_pinned_path<R>(
+    fd: BorrowedFd<'_>,
+    f: impl FnOnce(&Path) -> Result<R, i32>,
+) -> Result<R, i32> {
+    let link = proc_fd_link(fd);
+    let mut buf = [0_u8; PATH_MAX];
+    let owned;
+    let bytes = match agent_sandbox_sysutil::readlink_into(link.as_path(), &mut buf) {
+        Ok(Some(len)) => &buf[..len],
+        Ok(None) => {
+            owned = readlink(link.as_path()).map_err(|_| -libc::EACCES)?;
+            owned.as_bytes()
+        }
+        Err(_) => return Err(-libc::EACCES),
+    };
     if bytes.is_empty() || bytes.len() >= PATH_MAX || bytes[0] != b'/' {
         return Err(-libc::EACCES);
     }
-    let s = target.into_string().map_err(|_| -libc::EACCES)?;
+    let s = std::str::from_utf8(bytes).map_err(|_| -libc::EACCES)?;
     if s.contains(" (deleted)") || s.starts_with("/proc/") || s.starts_with("/sys/") {
         return Err(-libc::EACCES);
     }
-    Ok(PathBuf::from(s))
+    f(Path::new(s))
 }
 
 struct DirEntry {
     dir: OwnedFd,
-    full_path: PathBuf,
-    name: CString,
+    full_path: InlineBuf<256>,
+    name: StackBuf<256>,
+}
+
+impl DirEntry {
+    fn full_path(&self) -> &Path {
+        Path::new(std::ffi::OsStr::from_bytes(self.full_path.as_slice()))
+    }
+
+    fn name_cstr(&self) -> &CStr {
+        CStr::from_bytes_with_nul(self.name.as_bytes()).expect("NUL-terminated DirEntry::name")
+    }
 }
 
 fn capture_entry_path(resolved: &Path) -> Result<DirEntry, i32> {
@@ -193,22 +274,49 @@ fn capture_entry_path(resolved: &Path) -> Result<DirEntry, i32> {
         || name_bytes == b"."
         || name_bytes == b".."
         || name_bytes.len() > NAME_MAX
+        || name_bytes.contains(&0)
     {
         return Err(-libc::EINVAL);
     }
-    let name_str = std::str::from_utf8(name_bytes).map_err(|_| -libc::EACCES)?;
-    let name = CString::new(name_bytes).map_err(|_| -libc::EINVAL)?;
+    let _ = std::str::from_utf8(name_bytes).map_err(|_| -libc::EACCES)?;
+    let mut name = StackBuf::<256>::new();
+    if !name.push_bytes(name_bytes) || !name.push_byte(0) {
+        return Err(-libc::EINVAL);
+    }
     let parent = if slash == 0 {
         Path::new("/")
     } else {
         Path::new(std::str::from_utf8(&raw[..slash]).map_err(|_| -libc::EACCES)?)
     };
     let dir = pin_fd_path(parent, libc::O_DIRECTORY)?;
-    let mut full_path = pinned_path(dir.as_fd())?;
-    full_path.push(name_str);
-    if full_path.as_os_str().len() >= PATH_MAX {
-        return Err(-libc::ENAMETOOLONG);
-    }
+    let full_path = with_pinned_path(dir.as_fd(), |parent_path| {
+        let parent_bytes = parent_path.as_os_str().as_bytes();
+        let sep = usize::from(!parent_bytes.ends_with(b"/"));
+        let total = parent_bytes
+            .len()
+            .saturating_add(sep)
+            .saturating_add(name_bytes.len());
+        if total >= PATH_MAX {
+            return Err(-libc::ENAMETOOLONG);
+        }
+        if total <= 256 {
+            let mut buf = [0_u8; 256];
+            buf[..parent_bytes.len()].copy_from_slice(parent_bytes);
+            if sep == 1 {
+                buf[parent_bytes.len()] = b'/';
+            }
+            buf[parent_bytes.len() + sep..total].copy_from_slice(name_bytes);
+            Ok(InlineBuf::from_slice(&buf[..total]))
+        } else {
+            let mut buf = Vec::with_capacity(total);
+            buf.extend_from_slice(parent_bytes);
+            if sep == 1 {
+                buf.push(b'/');
+            }
+            buf.extend_from_slice(name_bytes);
+            Ok(InlineBuf::from_vec(buf))
+        }
+    })?;
     Ok(DirEntry {
         dir,
         full_path,
@@ -217,7 +325,7 @@ fn capture_entry_path(resolved: &Path) -> Result<DirEntry, i32> {
 }
 
 fn capture_entry(notif: &SeccompNotif, dir: i32, ptr: u64) -> Result<DirEntry, i32> {
-    capture_entry_path(&resolve_tracee_path(notif, dir, ptr)?)
+    with_resolved_tracee_path(notif, dir, ptr, capture_entry_path)
 }
 
 fn parse_open_args(notif: &SeccompNotif) -> Result<OpenArgs, i32> {
@@ -290,7 +398,8 @@ pub fn handle_open(
             mut flags,
             mode,
         } = open_args;
-        let raw_bytes = mem::read_c_string(notif.pid, ptr)?;
+        let mut raw_buf = [0_u8; PATH_MAX];
+        let raw_bytes = mem::read_c_string_into(notif.pid, ptr, &mut raw_buf)?;
         if raw_bytes.is_empty() {
             return Err(-libc::ENOENT);
         }
@@ -300,7 +409,7 @@ pub fn handle_open(
         let writing =
             (flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_TRUNC | libc::O_CREAT)) != 0;
 
-        if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+        if let Ok(raw_str) = std::str::from_utf8(raw_bytes) {
             if let Some(child_fd) = parse_child_fd_path(raw_str) {
                 return dup_fd(notif.pid, child_fd);
             }
@@ -308,16 +417,14 @@ pub fn handle_open(
                 let p = Path::new("/proc/self/maps");
                 approve_ok(reviewer, listener, notif.id, PathAccessKind::FileRead, p)?;
                 let oflags = OFlag::from_bits_retain(flags | libc::O_CLOEXEC);
-                return open(
-                    format!("/proc/{}/maps", notif.pid).as_str(),
-                    oflags,
-                    Mode::empty(),
-                )
-                .map_err(err_code);
+                let maps = StackBuf::<32>::try_fmt(format_args!("/proc/{}/maps", notif.pid))
+                    .ok_or(-libc::EACCES)?;
+                return open(maps.as_path(), oflags, Mode::empty()).map_err(err_code);
             }
         }
 
-        let path = resolve_tracee_bytes(notif.pid, dir, raw_bytes)?;
+        let mut resolved_buf = StackBuf::<PATH_MAX>::new();
+        let path = resolve_tracee_bytes_into(notif.pid, dir, raw_bytes, &mut resolved_buf)?;
         let access_kind = if !writing {
             PathAccessKind::FileRead
         } else if (flags & libc::O_ACCMODE) == libc::O_WRONLY {
@@ -327,45 +434,54 @@ pub fn handle_open(
         };
 
         for attempt in 0..2 {
-            match pin_fd_path(&path, flags & (libc::O_DIRECTORY | libc::O_NOFOLLOW)) {
+            match pin_fd_path(path, flags & (libc::O_DIRECTORY | libc::O_NOFOLLOW)) {
                 Ok(pin) => {
                     let st = fstat(pin.as_fd()).map_err(|_| -libc::EACCES)?;
-                    let real_path = pinned_path(pin.as_fd())?;
                     let ft = ftype(&st);
                     if (flags & (libc::O_CREAT | libc::O_EXCL)) == (libc::O_CREAT | libc::O_EXCL) {
                         return Err(-libc::EEXIST);
                     }
-                    if ft == SFlag::S_IFLNK {
-                        if (flags & libc::O_PATH) == 0 {
-                            return Err(-libc::ELOOP);
+                    with_pinned_path(pin.as_fd(), |real_path| {
+                        if ft == SFlag::S_IFLNK {
+                            if (flags & libc::O_PATH) == 0 {
+                                return Err(-libc::ELOOP);
+                            }
+                            return approve_ok(
+                                reviewer,
+                                listener,
+                                notif.id,
+                                PathAccessKind::FileRead,
+                                real_path,
+                            );
                         }
-                        let k = PathAccessKind::FileRead;
-                        return approve_ok(reviewer, listener, notif.id, k, &real_path)
-                            .map(|()| pin);
-                    }
-                    if ft == SFlag::S_IFCHR && real_path.starts_with("/dev") {
-                        if st.st_rdev == makedev(5, 0) {
-                            return Err(-libc::ENXIO);
-                        }
-                        let dev_kind = match access_kind {
-                            PathAccessKind::FileRead => PathAccessKind::DeviceRead,
-                            PathAccessKind::FileWrite => PathAccessKind::DeviceWrite,
-                            _ => PathAccessKind::DeviceReadWrite,
-                        };
-                        if !reviewer.approve_path(dev_kind, &real_path) {
+                        if ft == SFlag::S_IFCHR && real_path.starts_with("/dev") {
+                            if st.st_rdev == makedev(5, 0) {
+                                return Err(-libc::ENXIO);
+                            }
+                            let dev_kind = match access_kind {
+                                PathAccessKind::FileRead => PathAccessKind::DeviceRead,
+                                PathAccessKind::FileWrite => PathAccessKind::DeviceWrite,
+                                _ => PathAccessKind::DeviceReadWrite,
+                            };
+                            if !reviewer.approve_path(dev_kind, real_path) {
+                                return Err(-libc::EACCES);
+                            }
+                            flags |= libc::O_NOCTTY;
+                        // FIFOs are refused: opening one would block the
+                        // supervisor until a peer appears.
+                        } else if !matches!(ft, SFlag::S_IFREG | SFlag::S_IFDIR)
+                            || (ft == SFlag::S_IFREG
+                                && st.st_nlink > 1
+                                && (writing || st.st_uid == getuid().as_raw()))
+                            || ((writing || reviewer.ca_path() != Some(real_path))
+                                && !reviewer.approve_path(access_kind, real_path))
+                        {
                             return Err(-libc::EACCES);
                         }
-                        flags |= libc::O_NOCTTY;
-                    // FIFOs are refused: opening one would block the supervisor
-                    // until a peer appears.
-                    } else if !matches!(ft, SFlag::S_IFREG | SFlag::S_IFDIR)
-                        || (ft == SFlag::S_IFREG
-                            && st.st_nlink > 1
-                            && (writing || st.st_uid == getuid().as_raw()))
-                        || ((writing || reviewer.ca_path() != Some(real_path.as_path()))
-                            && !reviewer.approve_path(access_kind, &real_path))
-                    {
-                        return Err(-libc::EACCES);
+                        Ok(())
+                    })?;
+                    if ft == SFlag::S_IFLNK {
+                        return Ok(pin);
                     }
                     if !seccomp_notif_id_valid(listener, notif.id) {
                         return Err(-libc::EACCES);
@@ -374,19 +490,19 @@ pub fn handle_open(
                         (flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW))
                             | libc::O_CLOEXEC,
                     );
-                    return open(proc_fd_link(pin.as_fd()).as_str(), reopen, Mode::empty())
-                        .map_err(err_code);
+                    let link = proc_fd_link(pin.as_fd());
+                    return open(link.as_path(), reopen, Mode::empty()).map_err(err_code);
                 }
                 Err(e) if e == -libc::ENOENT && (flags & libc::O_CREAT) != 0 => {
-                    let entry = capture_entry_path(&path)?;
-                    approve_ok(reviewer, listener, notif.id, access_kind, &entry.full_path)?;
+                    let entry = capture_entry_path(path)?;
+                    approve_ok(reviewer, listener, notif.id, access_kind, entry.full_path())?;
                     let cflags = OFlag::from_bits_retain(
                         flags | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                     );
                     let created = with_tracee_umask(notif.pid, || {
                         openat(
                             entry.dir.as_fd(),
-                            entry.name.as_c_str(),
+                            entry.name_cstr(),
                             cflags,
                             Mode::from_bits_truncate(mode & 0o777),
                         )
@@ -464,7 +580,7 @@ pub fn handle_mutate<R: PathReviewer>(
                 listener,
                 notif.id,
                 PathAccessKind::FileWrite,
-                &entry.full_path,
+                entry.full_path(),
             )
         };
         match op {
@@ -477,18 +593,18 @@ pub fn handle_mutate<R: PathReviewer>(
                 )
                 .map_err(err_code)?;
                 approve_src(reviewer)?;
-                unlinkat(entry.dir.as_fd(), entry.name.as_c_str(), flags)
+                unlinkat(entry.dir.as_fd(), entry.name_cstr(), flags)
             }
             Op::Mkdir(mode) => {
                 approve_src(reviewer)?;
                 with_tracee_umask(notif.pid, || {
-                    mkdirat(entry.dir.as_fd(), entry.name.as_c_str(), mode & 0o777)
+                    mkdirat(entry.dir.as_fd(), entry.name_cstr(), mode & 0o777)
                 })?
             }
             Op::Rename { flags, ddir, dptr } => {
                 let st = fstatat(
                     entry.dir.as_fd(),
-                    entry.name.as_c_str(),
+                    entry.name_cstr(),
                     AtFlags::AT_SYMLINK_NOFOLLOW,
                 )
                 .map_err(err_code)?;
@@ -498,15 +614,28 @@ pub fn handle_mutate<R: PathReviewer>(
                 }
                 let dst = capture_entry(notif, ddir, dptr)?;
                 if ft == SFlag::S_IFLNK {
-                    let target = readlinkat(entry.dir.as_fd(), entry.name.as_c_str())
-                        .map_err(|_| -libc::EACCES)?;
-                    if !approve_symlink_target(dst.dir.as_fd(), target.as_os_str(), reviewer) {
+                    let mut target_buf = [0_u8; PATH_MAX];
+                    let owned_target;
+                    let target_os = if let Some(len) = readlinkat_into(
+                        entry.dir.as_fd(),
+                        Path::new(std::ffi::OsStr::from_bytes(entry.name_cstr().to_bytes())),
+                        &mut target_buf,
+                    )
+                    .map_err(|_| -libc::EACCES)?
+                    {
+                        std::ffi::OsStr::from_bytes(&target_buf[..len])
+                    } else {
+                        owned_target = readlinkat(entry.dir.as_fd(), entry.name_cstr())
+                            .map_err(|_| -libc::EACCES)?;
+                        owned_target.as_os_str()
+                    };
+                    if !approve_symlink_target(dst.dir.as_fd(), target_os, reviewer) {
                         return Err(-libc::EACCES);
                     }
                 }
                 // Moving a file lets it be read under its new name, so the
                 // source needs the read right too.
-                if !reviewer.approve_path(PathAccessKind::FileReadWrite, &entry.full_path) {
+                if !reviewer.approve_path(PathAccessKind::FileReadWrite, entry.full_path()) {
                     return Err(-libc::EACCES);
                 }
                 approve_ok(
@@ -514,31 +643,42 @@ pub fn handle_mutate<R: PathReviewer>(
                     listener,
                     notif.id,
                     PathAccessKind::FileWrite,
-                    &dst.full_path,
+                    dst.full_path(),
                 )?;
                 renameat(
                     entry.dir.as_fd(),
-                    entry.name.as_c_str(),
+                    entry.name_cstr(),
                     dst.dir.as_fd(),
-                    dst.name.as_c_str(),
+                    dst.name_cstr(),
                     flags,
                 )
             }
             Op::Symlink(target_ptr) => {
-                let raw_target = mem::read_c_string(notif.pid, target_ptr)?;
+                let mut raw_buf = [0_u8; PATH_MAX];
+                let raw_target = mem::read_c_string_into(notif.pid, target_ptr, &mut raw_buf)?;
                 if raw_target.is_empty() {
                     return Err(-libc::ENOENT);
                 }
-                let c_target = CString::new(raw_target).map_err(|_| -libc::EINVAL)?;
+                let mut c_buf = StackBuf::<PATH_MAX>::new();
+                let target_len = raw_target.len();
+                let owned_c;
+                let c_target = if c_buf.push_bytes(raw_target)
+                    && let Some(c) = c_buf.to_cstr()
+                {
+                    c
+                } else {
+                    owned_c = CString::new(&raw_target[..target_len]).map_err(|_| -libc::EINVAL)?;
+                    owned_c.as_c_str()
+                };
                 if !approve_symlink_target(
                     entry.dir.as_fd(),
-                    std::ffi::OsStr::from_bytes(c_target.as_bytes()),
+                    std::ffi::OsStr::from_bytes(c_target.to_bytes()),
                     reviewer,
                 ) {
                     return Err(-libc::EACCES);
                 }
                 approve_src(reviewer)?;
-                symlinkat(&c_target, entry.dir.as_fd(), entry.name.as_c_str())
+                symlinkat(c_target, entry.dir.as_fd(), entry.name_cstr())
             }
         }
         .map_err(|e| io_err(&e, libc::EACCES))
@@ -597,10 +737,9 @@ pub fn handle_change_output(
                 }
                 dup_fd(notif.pid, dir)?
             } else {
-                pin_fd_path(
-                    &resolve_tracee_path(notif, dir, ptr)?,
-                    flags & libc::O_NOFOLLOW,
-                )?
+                with_resolved_tracee_path(notif, dir, ptr, |path| {
+                    pin_fd_path(path, flags & libc::O_NOFOLLOW)
+                })?
             }
         };
 
@@ -612,30 +751,33 @@ pub fn handle_change_output(
         {
             return Err(-libc::EPERM);
         }
-        let real_path = pinned_path(pin.as_fd()).map_err(|_| -libc::EPERM)?;
-        approve_ok(
-            reviewer,
-            listener,
-            notif.id,
-            PathAccessKind::FileWrite,
-            &real_path,
-        )
+        with_pinned_path(pin.as_fd(), |real_path| {
+            approve_ok(
+                reviewer,
+                listener,
+                notif.id,
+                PathAccessKind::FileWrite,
+                real_path,
+            )
+        })
         .map_err(|_| -libc::EPERM)?;
 
         if is_stamp {
+            let link = proc_fd_link(pin.as_fd());
             utimensat(
                 nix::fcntl::AT_FDCWD,
-                proc_fd_link(pin.as_fd()).as_str(),
+                link.as_path(),
                 &times[0],
                 &times[1],
                 UtimensatFlags::FollowSymlink,
             )
             .map_err(err_code)
         } else if nr == libc::SYS_truncate {
-            let link = CString::new(proc_fd_link(pin.as_fd())).map_err(|_| -libc::EPERM)?;
+            let mut link = proc_fd_link(pin.as_fd());
+            let c_link = link.to_cstr().ok_or(-libc::EPERM)?;
             // The kernel reads the register as a signed length and refuses a
             // negative one.
-            truncate(&link, args[1].cast_signed()).map_err(|e| io_err(&e, libc::EPERM))
+            truncate(c_link, args[1].cast_signed()).map_err(|e| io_err(&e, libc::EPERM))
         } else if (mode & 0o7000) != 0 || (mode & !st.st_mode & 0o666) != 0 {
             // Linkers add execute bits and tools remove rights, but new read or
             // write bits would expose the file to other users.
@@ -683,12 +825,14 @@ impl ExecTracker {
         let path_arg = if is_at { a[1] } else { a[0] };
 
         let run = (|| -> Result<(), i32> {
-            let pin = match resolve_tracee_path(notif, dir, path_arg) {
+            let pin = match with_resolved_tracee_path(notif, dir, path_arg, |path| {
+                pin_fd_path(path, flags & libc::O_NOFOLLOW)
+            }) {
                 Err(e) if e == -libc::ENOENT && (flags & libc::AT_EMPTY_PATH) != 0 => {
                     dup_fd(notif.pid, dir)?
                 }
                 Err(e) => return Err(e),
-                Ok(path) => pin_fd_path(&path, flags & libc::O_NOFOLLOW)?,
+                Ok(pin) => pin,
             };
             if !readable_image(pin.as_fd(), reviewer) || !seccomp_notif_id_valid(listener, notif.id)
             {
@@ -822,19 +966,20 @@ fn readable_image(pin: BorrowedFd<'_>, reviewer: &mut impl PathReviewer) -> bool
     if st.st_nlink > 1 && st.st_uid == getuid().as_raw() {
         return false;
     }
-    pinned_path(pin).is_ok_and(|path| reviewer.approve_path(PathAccessKind::FileExecute, &path))
+    with_pinned_path(pin, |path| {
+        Ok(reviewer.approve_path(PathAccessKind::FileExecute, path))
+    })
+    .unwrap_or(false)
 }
 
-fn inspect_shebang(pin: BorrowedFd<'_>) -> Option<PathBuf> {
+fn inspect_shebang(pin: BorrowedFd<'_>) -> Option<InlineBuf<256>> {
     // Opening anything else, such as a FIFO, could block the supervisor.
     if ftype(&fstat(pin).ok()?) != SFlag::S_IFREG {
         return None;
     }
     let mut head = [0_u8; 256];
-    let n = fs::File::open(proc_fd_link(pin))
-        .ok()?
-        .read(&mut head)
-        .ok()?;
+    let link = proc_fd_link(pin);
+    let n = fs::File::open(link.as_path()).ok()?.read(&mut head).ok()?;
     if n < 3 || &head[..2] != b"#!" {
         return None;
     }
@@ -843,12 +988,22 @@ fn inspect_shebang(pin: BorrowedFd<'_>) -> Option<PathBuf> {
         .trim_start_matches([' ', '\t'])
         .split([' ', '\t'])
         .next()?;
-    (!interp.is_empty()).then(|| PathBuf::from(interp))
+    (!interp.is_empty()).then(|| InlineBuf::from_slice(interp.as_bytes()))
 }
 
-/// `path` as task `pid` resolves it.
-fn in_cwd(pid: impl std::fmt::Display, path: &Path) -> PathBuf {
-    Path::new(&format!("/proc/{pid}/cwd")).join(path)
+/// Call `f` with `path` as task `pid` resolves it.
+fn with_in_cwd<R>(pid: impl std::fmt::Display, path: &Path, f: impl FnOnce(&Path) -> R) -> R {
+    if path.is_absolute() {
+        return f(path);
+    }
+    let mut buf = StackBuf::<PATH_MAX>::new();
+    if std::fmt::Write::write_fmt(&mut buf, format_args!("/proc/{pid}/cwd/")).is_ok()
+        && buf.push_bytes(path.as_os_str().as_bytes())
+    {
+        return f(buf.as_path());
+    }
+    let fallback = PathBuf::from(format!("/proc/{pid}/cwd")).join(path);
+    f(&fallback)
 }
 
 /// The kernel's limit on scripts interpreted by scripts.
@@ -857,8 +1012,14 @@ const MAX_SHEBANG_DEPTH: usize = 5;
 /// Where a `#!` chain ends: the binary the kernel runs, and how many scripts
 /// lead to it.
 struct Shebang {
-    interp: PathBuf,
+    interp: InlineBuf<256>,
     depth: usize,
+}
+
+impl Shebang {
+    fn interp_path(&self) -> &Path {
+        Path::new(std::ffi::OsStr::from_bytes(self.interp.as_slice()))
+    }
 }
 
 fn follow_shebangs(pid: u32, script: BorrowedFd<'_>) -> Option<Shebang> {
@@ -868,7 +1029,8 @@ fn follow_shebangs(pid: u32, script: BorrowedFd<'_>) -> Option<Shebang> {
         let Some(interp) = next.take() else {
             break;
         };
-        next = pin_fd_path(&in_cwd(pid, &interp), 0)
+        let interp_path = Path::new(std::ffi::OsStr::from_bytes(interp.as_slice()));
+        next = with_in_cwd(pid, interp_path, |path| pin_fd_path(path, 0))
             .ok()
             .and_then(|pin| inspect_shebang(pin.as_fd()));
         chain = Some(Shebang { interp, depth });
@@ -877,8 +1039,21 @@ fn follow_shebangs(pid: u32, script: BorrowedFd<'_>) -> Option<Shebang> {
 }
 
 fn verify_shebang_cmdline(pid: Pid, requested: &libc::stat, depth: usize) -> bool {
-    let Ok(data) = fs::read(format!("/proc/{pid}/cmdline")) else {
+    let Some(path) = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/cmdline")) else {
         return false;
+    };
+    let mut stack = [0_u8; 4096];
+    let heap;
+    let data: &[u8] = match read_small_file_into(path.as_path(), &mut stack) {
+        Ok(Some(len)) => &stack[..len],
+        Ok(None) => {
+            let Ok(bytes) = fs::read(path.as_path()) else {
+                return false;
+            };
+            heap = bytes;
+            &heap
+        }
+        Err(_) => return false,
     };
     // Each script in the chain adds its path and at most one option.
     data.split(|&b| b == 0)
@@ -886,12 +1061,16 @@ fn verify_shebang_cmdline(pid: Pid, requested: &libc::stat, depth: usize) -> boo
         .take(2 * depth)
         .filter_map(|b| std::str::from_utf8(b).ok().filter(|s| !s.is_empty()))
         .any(|arg| {
-            let candidate = arg.strip_prefix("/dev/fd/").map_or_else(
-                || in_cwd(pid, Path::new(arg)),
-                |fd_num| PathBuf::from(format!("/proc/{pid}/fd/{fd_num}")),
-            );
-            stat(candidate.as_path())
-                .is_ok_and(|st| st.st_ino == requested.st_ino && st.st_dev == requested.st_dev)
+            let matches_stat = |candidate: &Path| {
+                stat(candidate)
+                    .is_ok_and(|st| st.st_ino == requested.st_ino && st.st_dev == requested.st_dev)
+            };
+            if let Some(fd_num) = arg.strip_prefix("/dev/fd/") {
+                StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/fd/{fd_num}"))
+                    .is_some_and(|p| matches_stat(p.as_path()))
+            } else {
+                with_in_cwd(pid, Path::new(arg), matches_stat)
+            }
         })
 }
 
@@ -924,18 +1103,37 @@ fn approve_mappings(
     requested: &libc::stat,
     reviewer: &mut impl PathReviewer,
 ) -> bool {
-    let expected = pinned_path(pin).ok();
-    let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+    let expected = with_pinned_path(pin, |path| {
+        let mut buf = StackBuf::<PATH_MAX>::new();
+        if buf.push_bytes(path.as_os_str().as_bytes()) {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
+    })
+    .ok()
+    .flatten();
+    let Some(maps_path) = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/maps")) else {
         return false;
     };
-    let mut previous = "";
+    let Ok(mut file) = fs::File::open(maps_path.as_path()) else {
+        return false;
+    };
+    let mut chunk = [0_u8; 4096];
+    let mut line_stack = StackBuf::<4224>::new();
+    let mut line_heap: Option<Vec<u8>> = None;
+    let mut previous = StackBuf::<PATH_MAX>::new();
+    let mut previous_heap: Option<String> = None;
     let mut mapped_any = false;
-    for line in maps.lines() {
+    let mut check_line = |raw_line: &[u8]| -> bool {
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            return false;
+        };
         let Some(mapping) = parse_mapping(line) else {
             return false;
         };
         if mapping.inode == 0 {
-            continue;
+            return true;
         }
         mapped_any = true;
         // A memfd has no path to compare: its device identifies it.
@@ -943,7 +1141,7 @@ fn approve_mappings(
             && requested.st_nlink == 0
             && mapping.dev == requested.st_dev
         {
-            continue;
+            return true;
         }
         if !mapping.path.starts_with('/')
             || mapping.path.contains("\\012")
@@ -952,21 +1150,84 @@ fn approve_mappings(
             return false;
         }
         let path = Path::new(mapping.path);
-        if (mapping.inode == requested.st_ino && expected.as_deref() == Some(path))
-            || mapping.path == previous
+        let prev_matches = previous_heap.as_deref().map_or_else(
+            || previous.as_bytes() == mapping.path.as_bytes(),
+            |p| p == mapping.path,
+        );
+        if (mapping.inode == requested.st_ino
+            && expected.as_ref().map(StackBuf::as_path) == Some(path))
+            || prev_matches
         {
-            continue;
+            return true;
         }
         let Ok(mapped) = pin_fd_path(path, 0) else {
             return false;
         };
         if !(fstat(mapped.as_fd()).is_ok_and(|st| st.st_ino == mapping.inode)
-            && pinned_path(mapped.as_fd()).is_ok_and(|pinned| pinned == path)
+            && with_pinned_path(mapped.as_fd(), |pinned| Ok(pinned == path)).unwrap_or(false)
             && readable_image(mapped.as_fd(), reviewer))
         {
             return false;
         }
-        previous = mapping.path;
+        previous.clear();
+        if previous.push_str(mapping.path) {
+            previous_heap = None;
+        } else {
+            previous_heap = Some(mapping.path.to_owned());
+        }
+        true
+    };
+    loop {
+        let Ok(n) = file.read(&mut chunk) else {
+            return false;
+        };
+        if n == 0 {
+            let leftover = line_heap
+                .as_deref()
+                .unwrap_or_else(|| line_stack.as_bytes());
+            if !leftover.is_empty() && !check_line(leftover) {
+                return false;
+            }
+            break;
+        }
+        let mut slice = &chunk[..n];
+        while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            let part = &slice[..pos];
+            let ok = if let Some(ref mut heap) = line_heap {
+                heap.extend_from_slice(part);
+                let ok = check_line(heap.as_slice());
+                heap.clear();
+                line_heap = None;
+                ok
+            } else if line_stack.is_empty() {
+                check_line(part)
+            } else if line_stack.push_bytes(part) {
+                let ok = check_line(line_stack.as_bytes());
+                line_stack.clear();
+                ok
+            } else {
+                let mut heap = Vec::with_capacity(line_stack.len() + part.len());
+                heap.extend_from_slice(line_stack.as_bytes());
+                heap.extend_from_slice(part);
+                line_stack.clear();
+                check_line(&heap)
+            };
+            if !ok {
+                return false;
+            }
+            slice = &slice[pos + 1..];
+        }
+        if !slice.is_empty() {
+            if let Some(ref mut heap) = line_heap {
+                heap.extend_from_slice(slice);
+            } else if !line_stack.push_bytes(slice) {
+                let mut heap = Vec::with_capacity(line_stack.len() + slice.len());
+                heap.extend_from_slice(line_stack.as_bytes());
+                heap.extend_from_slice(slice);
+                line_stack.clear();
+                line_heap = Some(heap);
+            }
+        }
     }
     mapped_any
 }
@@ -974,9 +1235,12 @@ fn approve_mappings(
 /// Whether the kernel runs the image `prepare_exec` reviewed, and everything it
 /// mapped to run it is executable under policy.
 fn verify_image(pid: Pid, pending: &PendingExec, reviewer: &mut impl PathReviewer) -> bool {
+    let Some(exe_path) = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/exe")) else {
+        return false;
+    };
     let (Ok(requested), Ok(exe_pin)) = (
         fstat(pending.pin.as_fd()),
-        pin_fd_path(Path::new(&format!("/proc/{pid}/exe")), 0),
+        pin_fd_path(exe_path.as_path(), 0),
     ) else {
         return false;
     };
@@ -986,8 +1250,9 @@ fn verify_image(pid: Pid, pending: &PendingExec, reviewer: &mut impl PathReviewe
     let runs = |st: &libc::stat| st.st_dev == running.st_dev && st.st_ino == running.st_ino;
     let expected_image = runs(&requested)
         || pending.shebang.as_ref().is_some_and(|shebang| {
-            stat(&in_cwd(pid, &shebang.interp)).is_ok_and(|st| runs(&st))
-                && verify_shebang_cmdline(pid, &requested, shebang.depth)
+            with_in_cwd(pid, shebang.interp_path(), |p| {
+                stat(p).is_ok_and(|st| runs(&st))
+            }) && verify_shebang_cmdline(pid, &requested, shebang.depth)
         });
     expected_image && approve_mappings(pid, pending.pin.as_fd(), &requested, reviewer)
 }

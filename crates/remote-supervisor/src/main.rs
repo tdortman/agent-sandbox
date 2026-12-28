@@ -55,8 +55,9 @@ use crate::{
         NetState, finish_network_request, handle_socket, handle_uvm_listener, parse_network_request,
     },
     protocol::{
-        BrokerFrame, ConnectKind, PathAccessKind, ReviewAnswer, StartupFrame, SupervisorFrame,
-        invalid_data, read_broker_frame, read_startup_frame, write_magic, write_supervisor_frame,
+        BrokerFrameRef, ConnectKind, PathAccessKind, ReviewAnswer, StartupFrame, SupervisorFrame,
+        invalid_data, read_broker_frame_into, read_startup_frame, write_magic,
+        write_supervisor_frame,
     },
     trust::{exec_sftp_server, install_session_ca},
 };
@@ -94,6 +95,7 @@ struct Supervisor<R, W> {
     in_review: bool,
     broker_in: R,
     broker_out: W,
+    frame_buf: Vec<u8>,
     cache: DecisionCache,
     clock: ClockState,
     net: NetState,
@@ -139,26 +141,26 @@ impl<R: Read, W: Write> Supervisor<R, W> {
     /// frame is a decision answering an active `review()`, or `None` for
     /// background frames (signals, stdin, cache invalidation, proxy streams).
     fn receive_one(&mut self, expect_freeze: bool) -> io::Result<ReceiveStep> {
-        match read_broker_frame(&mut self.broker_in)? {
-            BrokerFrame::Decision(answer) => Ok(ReceiveStep::Answer(answer)),
-            BrokerFrame::Freeze if expect_freeze => Ok(ReceiveStep::Freeze),
-            BrokerFrame::Freeze => Err(invalid_data("unexpected freeze outside review")),
-            BrokerFrame::InvalidateCache => {
+        let step = match read_broker_frame_into(&mut self.broker_in, &mut self.frame_buf)? {
+            BrokerFrameRef::Decision(answer) => Ok(ReceiveStep::Answer(answer)),
+            BrokerFrameRef::Freeze if expect_freeze => Ok(ReceiveStep::Freeze),
+            BrokerFrameRef::Freeze => Err(invalid_data("unexpected freeze outside review")),
+            BrokerFrameRef::InvalidateCache => {
                 self.cache.clear();
                 Ok(ReceiveStep::Handled)
             }
-            BrokerFrame::SafeReadPrefixes(prefixes) => {
+            BrokerFrameRef::SafeReadPrefixes(prefixes) => {
                 self.cache.set_safe_prefixes(prefixes);
                 Ok(ReceiveStep::Handled)
             }
-            BrokerFrame::Signal(sig) => {
+            BrokerFrameRef::Signal(sig) => {
                 let _ = killpg(self.child, sig);
                 Ok(ReceiveStep::Handled)
             }
-            BrokerFrame::StdinData(data) => {
+            BrokerFrameRef::StdinData(data) => {
                 match std::mem::replace(&mut self.child_input, ChildInput::Closed) {
                     ChildInput::Credited(fd) => {
-                        if !data.is_empty() && write_all_fd(fd.as_fd(), &data).is_ok() {
+                        if !data.is_empty() && write_all_fd(fd.as_fd(), data).is_ok() {
                             self.child_input = ChildInput::Waiting(fd);
                         }
                     }
@@ -169,12 +171,16 @@ impl<R: Read, W: Write> Supervisor<R, W> {
                 }
                 Ok(ReceiveStep::Handled)
             }
-            BrokerFrame::Stream(cmd) => {
+            BrokerFrameRef::Stream(cmd) => {
                 self.net
                     .handle_command(cmd, self.in_review, &mut self.broker_out)?;
                 Ok(ReceiveStep::Handled)
             }
+        };
+        if self.frame_buf.capacity() > 64 * 1024 {
+            self.frame_buf.shrink_to(64 * 1024);
         }
+        step
     }
 
     fn review_inner(
@@ -446,17 +452,27 @@ struct NetworkHint {
 }
 
 fn build_network_review_hint(pid: u32, ip: IpAddr) -> NetworkHint {
-    let program = stdfs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
+    let program = agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/exe"))
+        .and_then(|path| stdfs::read_link(path.as_path()).ok())
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| format!("pid {pid}"));
-    let hosts_name = stdfs::read_to_string("/etc/hosts").ok().and_then(|text| {
-        text.lines().find_map(|line| {
-            let mut parts = line.split('#').next()?.split_whitespace();
-            let raw_ip = parts.next()?;
-            let name = parts.next()?;
-            (raw_ip.parse::<IpAddr>().ok() == Some(ip)).then(|| name.to_owned())
-        })
+    let hosts_name = stdfs::File::open("/etc/hosts").ok().and_then(|file| {
+        use std::io::BufRead as _;
+        let mut reader = io::BufReader::new(file);
+        let mut line = String::new();
+        while reader.read_line(&mut line).ok()? > 0 {
+            let found = line.split('#').next().and_then(|content| {
+                let mut parts = content.split_whitespace();
+                let raw_ip = parts.next()?;
+                let name = parts.next()?;
+                (raw_ip.parse::<IpAddr>().ok() == Some(ip)).then(|| name.to_owned())
+            });
+            if found.is_some() {
+                return found;
+            }
+            line.clear();
+        }
+        None
     });
     NetworkHint {
         program,
@@ -621,6 +637,7 @@ fn run(cli: &Cli) -> io::Result<i32> {
         in_review: false,
         broker_in,
         broker_out,
+        frame_buf: Vec::new(),
         cache,
         clock: ClockState::new(pause_clock),
         net: NetState::default(),
@@ -706,33 +723,72 @@ fn main_loop<R: Read + AsFd, W: Write>(
         let fallback = sig_fd.as_fd();
 
         let events = {
-            let mut pollfds: Vec<PollFd<'_>> = Vec::with_capacity(5 + stream_events.len());
-            pollfds.push(PollFd::new(sup.broker_in.as_fd(), PollFlags::POLLIN));
-            pollfds.push(poll_fd_or(
-                child_stdout.as_ref().map(AsFd::as_fd),
-                PollFlags::POLLIN,
-                fallback,
-            ));
-            pollfds.push(poll_fd_or(
-                match &sup.child_input {
-                    ChildInput::Waiting(fd) => Some(fd.as_fd()),
-                    ChildInput::Credited(_) | ChildInput::Closed => None,
-                },
-                PollFlags::POLLOUT,
-                fallback,
-            ));
-            pollfds.push(poll_fd_or(
-                listener.as_ref().map(AsFd::as_fd),
-                PollFlags::POLLIN,
-                fallback,
-            ));
-            pollfds.push(PollFd::new(fallback, PollFlags::POLLIN));
-            for (idx, &ev) in stream_events.iter().enumerate() {
-                pollfds.push(poll_fd_or(sup.net.slot_fd(idx), ev, fallback));
-            }
-            pollfds.extend(sup.net.blocked_fds());
+            let total = 5 + stream_events.len() + sup.net.blocked_poll_count();
+            let mut stack_fds =
+                std::array::from_fn::<_, 64, _>(|_| PollFd::new(fallback, PollFlags::empty()));
+            let mut heap_fds;
+            let pollfds: &mut [PollFd<'_>] = if total <= stack_fds.len() {
+                let slice = &mut stack_fds[..total];
+                slice[0] = PollFd::new(sup.broker_in.as_fd(), PollFlags::POLLIN);
+                slice[1] = poll_fd_or(
+                    child_stdout.as_ref().map(AsFd::as_fd),
+                    PollFlags::POLLIN,
+                    fallback,
+                );
+                slice[2] = poll_fd_or(
+                    match &sup.child_input {
+                        ChildInput::Waiting(fd) => Some(fd.as_fd()),
+                        ChildInput::Credited(_) | ChildInput::Closed => None,
+                    },
+                    PollFlags::POLLOUT,
+                    fallback,
+                );
+                slice[3] = poll_fd_or(
+                    listener.as_ref().map(AsFd::as_fd),
+                    PollFlags::POLLIN,
+                    fallback,
+                );
+                slice[4] = PollFd::new(fallback, PollFlags::POLLIN);
+                let mut offset = 5_usize;
+                for (idx, &ev) in stream_events.iter().enumerate() {
+                    slice[offset] = poll_fd_or(sup.net.slot_fd(idx), ev, fallback);
+                    offset += 1;
+                }
+                for pfd in sup.net.blocked_fds() {
+                    slice[offset] = pfd;
+                    offset += 1;
+                }
+                slice
+            } else {
+                heap_fds = Vec::with_capacity(total);
+                heap_fds.push(PollFd::new(sup.broker_in.as_fd(), PollFlags::POLLIN));
+                heap_fds.push(poll_fd_or(
+                    child_stdout.as_ref().map(AsFd::as_fd),
+                    PollFlags::POLLIN,
+                    fallback,
+                ));
+                heap_fds.push(poll_fd_or(
+                    match &sup.child_input {
+                        ChildInput::Waiting(fd) => Some(fd.as_fd()),
+                        ChildInput::Credited(_) | ChildInput::Closed => None,
+                    },
+                    PollFlags::POLLOUT,
+                    fallback,
+                ));
+                heap_fds.push(poll_fd_or(
+                    listener.as_ref().map(AsFd::as_fd),
+                    PollFlags::POLLIN,
+                    fallback,
+                ));
+                heap_fds.push(PollFd::new(fallback, PollFlags::POLLIN));
+                for (idx, &ev) in stream_events.iter().enumerate() {
+                    heap_fds.push(poll_fd_or(sup.net.slot_fd(idx), ev, fallback));
+                }
+                heap_fds.extend(sup.net.blocked_fds());
+                &mut heap_fds[..]
+            };
 
-            match poll(&mut pollfds, timeout) {
+            match poll(pollfds, timeout) {
                 Ok(_) => {}
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(err) => return Err(io::Error::from(err)),

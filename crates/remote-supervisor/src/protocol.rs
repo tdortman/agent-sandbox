@@ -2,8 +2,9 @@
 //! `agent-sandbox-remote-supervisor` (`--v10`).
 //!
 //! Raw wire tags exist only in this module: inbound frames decode once into
-//! [`BrokerFrame`] or [`StartupFrame`], and outbound [`SupervisorFrame`] values
-//! borrow their payloads and stream directly onto the wire without copying.
+//! [`BrokerFrameRef`] or [`StartupFrame`], and outbound [`SupervisorFrame`]
+//! values borrow their payloads and stream directly onto the wire without
+//! copying.
 
 use std::{
     ffi::CString,
@@ -12,7 +13,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use agent_sandbox_sysutil::remote::{MAX_RUNTIME_FRAME, MAX_SAFE_PREFIXES};
+use agent_sandbox_sysutil::{
+    StackBuf,
+    remote::{MAX_RUNTIME_FRAME, MAX_SAFE_PREFIXES},
+};
 use nix::sys::signal::Signal;
 
 /// Unambiguous 7-byte magic banner emitted before the first protocol frame so
@@ -71,26 +75,26 @@ pub enum ReviewAnswer {
     RedirectQuic,
 }
 
-/// Stream-layer command sent by the broker during a running session.
-#[derive(Debug)]
-pub enum StreamCommand {
+/// Borrowed stream-layer command sent by the broker during a running session.
+#[derive(Debug, Clone, Copy)]
+pub enum StreamCommandRef<'a> {
     Connect { id: u16, origin: Option<u16> },
     Close { id: u16 },
     RequestReview { id: u16 },
     Credit { id: u16, delta: u32 },
-    Data { id: u16, data: Vec<u8> },
+    Data { id: u16, data: &'a [u8] },
 }
 
-/// Inbound frame decoded from broker -> supervisor stdin.
+/// Borrowed inbound frame decoded from broker -> supervisor stdin.
 #[derive(Debug)]
-pub enum BrokerFrame {
+pub enum BrokerFrameRef<'a> {
     Decision(ReviewAnswer),
     Freeze,
     InvalidateCache,
     SafeReadPrefixes(Vec<PathBuf>),
     Signal(Signal),
-    StdinData(Vec<u8>),
-    Stream(StreamCommand),
+    StdinData(&'a [u8]),
+    Stream(StreamCommandRef<'a>),
 }
 
 /// Startup configuration frame before launching the remote command.
@@ -220,9 +224,15 @@ pub fn write_supervisor_frame(out: &mut impl Write, frame: SupervisorFrame<'_>) 
             protocol,
             endpoint,
         } => {
-            let ep = format!("{} {}", endpoint.ip(), endpoint.port());
             let [b0, b1] = id.to_be_bytes();
-            write_parts(out, b'v', &[&[b0, b1, protocol as u8], ep.as_bytes()])
+            if let Some(ep) =
+                StackBuf::<64>::try_fmt(format_args!("{} {}", endpoint.ip(), endpoint.port()))
+            {
+                write_parts(out, b'v', &[&[b0, b1, protocol as u8], ep.as_bytes()])
+            } else {
+                let ep = format!("{} {}", endpoint.ip(), endpoint.port());
+                write_parts(out, b'v', &[&[b0, b1, protocol as u8], ep.as_bytes()])
+            }
         }
         StreamConnected(id) => write_parts(out, b'j', &[&id.to_be_bytes()]),
         StreamError(id) => write_parts(out, b'e', &[&id.to_be_bytes()]),
@@ -235,10 +245,22 @@ pub fn write_supervisor_frame(out: &mut impl Write, frame: SupervisorFrame<'_>) 
             write_parts(out, kind as u8, &[path.as_os_str().as_encoded_bytes()])
         }
         ReviewConnect { kind, endpoint } => {
-            let ep = format!("{} {}", endpoint.ip(), endpoint.port());
-            write_parts(out, kind as u8, &[ep.as_bytes()])
+            if let Some(ep) =
+                StackBuf::<64>::try_fmt(format_args!("{} {}", endpoint.ip(), endpoint.port()))
+            {
+                write_parts(out, kind as u8, &[ep.as_bytes()])
+            } else {
+                let ep = format!("{} {}", endpoint.ip(), endpoint.port());
+                write_parts(out, kind as u8, &[ep.as_bytes()])
+            }
         }
-        ReviewProxy { id } => write_parts(out, b'q', &[id.to_string().as_bytes()]),
+        ReviewProxy { id } => {
+            if let Some(buf) = StackBuf::<16>::try_fmt(format_args!("{id}")) {
+                write_parts(out, b'q', &[buf.as_bytes()])
+            } else {
+                write_parts(out, b'q', &[id.to_string().as_bytes()])
+            }
+        }
     }
 }
 
@@ -300,14 +322,27 @@ pub fn read_startup_frame(input: &mut impl Read) -> io::Result<StartupFrame> {
     }
 }
 
-/// Read and decode one runtime [`BrokerFrame`] from broker stdin.
+fn read_into<'a>(input: &mut impl Read, buf: &'a mut Vec<u8>, len: usize) -> io::Result<&'a [u8]> {
+    buf.clear();
+    if len > 0 {
+        buf.resize(len, 0);
+        input.read_exact(buf)?;
+    }
+    Ok(buf.as_slice())
+}
+
+/// Read and decode one runtime [`BrokerFrameRef`] from broker stdin, reusing
+/// `buf` for variable-length payloads.
 ///
 /// # Errors
 /// Returns an error on EOF, oversize payload, or invalid protocol frame.
-pub fn read_broker_frame(input: &mut impl Read) -> io::Result<BrokerFrame> {
-    use BrokerFrame::*;
+pub fn read_broker_frame_into<'a>(
+    input: &mut impl Read,
+    buf: &'a mut Vec<u8>,
+) -> io::Result<BrokerFrameRef<'a>> {
+    use BrokerFrameRef::*;
     use ReviewAnswer::*;
-    use StreamCommand::*;
+    use StreamCommandRef::*;
     let hdr = read_raw_header(input, MAX_RUNTIME_FRAME)?;
     if hdr.len == 0 {
         return Ok(match hdr.kind {
@@ -321,7 +356,7 @@ pub fn read_broker_frame(input: &mut impl Read) -> io::Result<BrokerFrame> {
             b'f' => Freeze,
             b'I' => InvalidateCache,
             b'K' => SafeReadPrefixes(Vec::new()),
-            b'd' => StdinData(Vec::new()),
+            b'd' => StdinData(&[]),
             _ => return Err(invalid_data("invalid empty broker frame")),
         });
     }
@@ -350,13 +385,14 @@ pub fn read_broker_frame(input: &mut impl Read) -> io::Result<BrokerFrame> {
                 delta: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
             }))
         }
-        b'x' if hdr.len >= 2 => Ok(Stream(Data {
-            id: read_u16(input)?,
-            data: read_vec(input, hdr.len - 2)?,
-        })),
-        b'd' if hdr.len <= 4096 => Ok(StdinData(read_vec(input, hdr.len)?)),
-        b'K' => Ok(SafeReadPrefixes(parse_safe_prefixes(&read_vec(
-            input, hdr.len,
+        b'x' if hdr.len >= 2 => {
+            let id = read_u16(input)?;
+            let data = read_into(input, buf, hdr.len - 2)?;
+            Ok(Stream(Data { id, data }))
+        }
+        b'd' if hdr.len <= 4096 => Ok(StdinData(read_into(input, buf, hdr.len)?)),
+        b'K' => Ok(SafeReadPrefixes(parse_safe_prefixes(read_into(
+            input, buf, hdr.len,
         )?))),
         _ => Err(invalid_data("invalid broker frame")),
     }
