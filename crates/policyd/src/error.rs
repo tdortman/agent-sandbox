@@ -1,5 +1,7 @@
 //! Policy daemon errors (RPC-facing and startup).
 
+use std::borrow::Cow;
+
 use agent_sandbox_core::{ErrorReply, ProjectPolicyError, RpcReply, ScopeResolveError};
 use thiserror::Error;
 
@@ -88,7 +90,7 @@ pub enum PolicydError {
 
     #[error("proxy request failed: {0}")]
     /// The proxy request failed with the underlying error.
-    Proxy(String),
+    Proxy(Cow<'static, str>),
 
     #[error("RPC line too large")]
     /// An RPC line exceeded the maximum allowed size.
@@ -118,6 +120,56 @@ pub enum PolicydError {
 
 impl From<PolicydError> for RpcReply {
     fn from(err: PolicydError) -> Self {
-        Self::Error(ErrorReply::new(err.to_string()))
+        let msg: Cow<'static, str> = match err {
+            PolicydError::InvalidJson => Cow::Borrowed("invalid JSON"),
+            PolicydError::ElevationAbandoned => Cow::Borrowed(
+                "the request no longer waits for this elevation; the command did not run",
+            ),
+            PolicydError::ArgvRequired => {
+                Cow::Borrowed("argv required (non-empty list of strings)")
+            }
+            PolicydError::HostRequired => Cow::Borrowed("host required"),
+            PolicydError::InvalidPort => Cow::Borrowed("invalid port"),
+            PolicydError::InvalidLauncherPid => {
+                Cow::Borrowed("launcher pid does not match the registering peer's parent")
+            }
+            PolicydError::PackageImmutable => {
+                Cow::Borrowed("package is immutable for this session after first registration")
+            }
+            PolicydError::UnknownPendingId => Cow::Borrowed("unknown pending id"),
+            PolicydError::HostDeniedByPolicy => Cow::Borrowed("host denied by policy deny rules"),
+            PolicydError::InvalidDecisionTarget => Cow::Borrowed("invalid approval target"),
+            PolicydError::UnauthorizedRequest => {
+                Cow::Borrowed("request not allowed on sandbox policy socket")
+            }
+            PolicydError::UnauthorizedUiFdRequest => {
+                Cow::Borrowed("request not allowed on inherited UI policy fd")
+            }
+            PolicydError::UnauthorizedApprovalSession => {
+                Cow::Borrowed("approval session does not match pending sandbox session")
+            }
+            PolicydError::UnauthorizedApprovalClient => {
+                Cow::Borrowed("approval not authorized for this connection")
+            }
+            PolicydError::UnauthorizedUiRegistration => {
+                Cow::Borrowed("UI registration uid does not match sandbox owner")
+            }
+            PolicydError::TooManyConnections => Cow::Borrowed("too many connections for this uid"),
+            PolicydError::RpcLineTooLarge => Cow::Borrowed("RPC line too large"),
+            PolicydError::ElevationArgvNotAbsolute => Cow::Borrowed(
+                "elevation argv[0] must be a bare command resolved via /run/current-system/sw/bin \
+                 or an absolute path under /run/current-system, with a regular canonical target \
+                 under /nix/store",
+            ),
+            PolicydError::FuseDisabled => {
+                Cow::Borrowed("FUSE mounts are not enabled in this agent-sandbox")
+            }
+            PolicydError::FuseUnverified => {
+                Cow::Borrowed("FUSE mounts need a verified, unprivileged sandbox process")
+            }
+            PolicydError::FuseRefused(reason) => Cow::Owned(reason),
+            other => Cow::Owned(other.to_string()),
+        };
+        Self::Error(ErrorReply::new(msg))
     }
 }

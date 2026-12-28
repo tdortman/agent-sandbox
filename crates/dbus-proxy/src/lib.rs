@@ -36,7 +36,7 @@ use std::{
 };
 
 use agent_sandbox_core::{
-    peer_cred_unix, peer_exited,
+    StackBuf, WireDbusFdMetadata, WireDbusTarget, WireStringList, peer_cred_unix, peer_exited,
     policy::{DbusBus, DbusFdMetadata, DbusMessageKind, DbusTarget},
     rpc::{RequestContext, RpcReply, RpcRequest},
     rpc_client::PersistentRpcClient,
@@ -121,6 +121,110 @@ impl RelayConfig {
             ready: None,
         }
     }
+}
+
+/// Extract a borrowing policy target from a message and its already-read
+/// header for RPC serialization without allocating for signature or naming
+/// arguments.
+#[must_use]
+pub fn wire_target_from_message<'a>(
+    message: &'a Message,
+    header: &'a zbus::message::Header<'a>,
+    bus: DbusBus,
+    sig_buf: &'a mut StackBuf<260>,
+) -> WireDbusTarget<'a> {
+    let kind = match message.message_type() {
+        Type::MethodCall => DbusMessageKind::MethodCall,
+        Type::MethodReturn => DbusMessageKind::MethodReturn,
+        Type::Error => DbusMessageKind::Error,
+        Type::Signal => DbusMessageKind::Signal,
+    };
+    let interface = header.interface().map_or("", |i| i.as_str());
+    let member = header.member().map_or("", |m| m.as_str());
+    let arguments = if kind == DbusMessageKind::MethodCall {
+        naming_arguments_wire(message, naming_argument_count(interface, member))
+    } else {
+        WireStringList::empty()
+    };
+    let fd_count = header.unix_fds().unwrap_or(0) as usize;
+    let fd_metadata = std::iter::repeat_with(|| WireDbusFdMetadata {
+        kind: Cow::Borrowed("unknown"),
+        read_only: false,
+    })
+    .take(fd_count)
+    .collect();
+    sig_buf.clear();
+    let signature = if std::fmt::Write::write_fmt(sig_buf, format_args!("{}", header.signature()))
+        .is_ok()
+        && let Ok(text) = sig_buf.as_str()
+    {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(header.signature().to_string())
+    };
+    WireDbusTarget {
+        bus,
+        destination: Cow::Borrowed(header.destination().map_or("", |d| d.as_str())),
+        object_path: Cow::Borrowed(header.path().map_or("", |p| p.as_str())),
+        interface: Cow::Borrowed(interface),
+        member: Cow::Borrowed(member),
+        message_kind: kind,
+        signature,
+        fd_metadata,
+        any_fd_metadata: false,
+        arguments,
+    }
+}
+
+fn is_valid_dbus_name(text: &str) -> bool {
+    (1..=NAME_BYTES).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
+}
+
+fn naming_arguments_wire(message: &Message, count: usize) -> WireStringList<'_> {
+    if count == 0 {
+        return WireStringList::empty();
+    }
+    let data = message.data();
+    let context = data.context();
+    let full = data.bytes();
+    let body_offset = fields_end(full, context).next_multiple_of(8);
+    if body_offset > full.len() {
+        return WireStringList::empty();
+    }
+    let bytes = &full[body_offset..];
+    if bytes.len() > ARGUMENT_BODY_BYTES {
+        return WireStringList::empty();
+    }
+    let mut cursor = 0_usize;
+    let mut list = WireStringList::empty();
+    for _ in 0..count {
+        let aligned = cursor.next_multiple_of(4);
+        let Some(end_len) = aligned.checked_add(4) else {
+            return WireStringList::empty();
+        };
+        if end_len > bytes.len() {
+            return WireStringList::empty();
+        }
+        let len = read_word(bytes, aligned, context) as usize;
+        let Some(str_end) = end_len.checked_add(len) else {
+            return WireStringList::empty();
+        };
+        if str_end >= bytes.len() || bytes[str_end] != 0 {
+            return WireStringList::empty();
+        }
+        let Ok(text) = std::str::from_utf8(&bytes[end_len..str_end]) else {
+            return WireStringList::empty();
+        };
+        if !is_valid_dbus_name(text) {
+            return WireStringList::empty();
+        }
+        list.push(Cow::Borrowed(text));
+        cursor = str_end + 1;
+    }
+    list
 }
 
 /// Extract the structured policy target from a message.
@@ -474,8 +578,10 @@ async fn policy_check(
     bus: DbusBus,
     context: &RequestContext<'_>,
 ) -> bool {
+    let header = msg.header();
+    let mut sig_buf = StackBuf::<260>::new();
     let req = RpcRequest::CheckDbus {
-        target: target_from_message(msg, bus),
+        target: wire_target_from_message(msg, &header, bus, &mut sig_buf),
         ctx: context.borrowed(),
     };
     rpc_call!(policy, req, POLICY_TIMEOUT, "CheckDbus", RpcReply::DbusCheck(r) => r.ok && r.verdict.allowed).unwrap_or(false)

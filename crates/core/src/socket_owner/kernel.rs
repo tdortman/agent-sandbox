@@ -32,9 +32,20 @@ grants policy and every unique result is revalidated through procfs.
 */
 #[derive(Debug)]
 pub struct KernelOwnerResolver {
-    state: Mutex<Ebpf>,
+    state: Mutex<ResolverState>,
     hints: Option<Mutex<super::HintPrograms>>,
     clock_ticks: u64,
+}
+
+struct ResolverState {
+    ebpf: Ebpf,
+    data: Vec<u8>,
+}
+
+impl std::fmt::Debug for ResolverState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.ebpf.fmt(f)
+    }
 }
 
 impl KernelOwnerResolver {
@@ -69,7 +80,10 @@ impl KernelOwnerResolver {
         let clock_ticks = clk_tck()?;
 
         Ok(Self {
-            state: Mutex::new(program),
+            state: Mutex::new(ResolverState {
+                ebpf: program,
+                data: Vec::new(),
+            }),
             hints: None,
             clock_ticks,
         })
@@ -133,6 +147,7 @@ impl KernelOwnerResolver {
 
         Array::<_, [u8; 48]>::try_from(
             state
+                .ebpf
                 .map_mut("queries")
                 .ok_or_else(|| invalid("missing ownership query map"))?,
         )
@@ -140,9 +155,9 @@ impl KernelOwnerResolver {
         .set(0, &query, 0)
         .map_err(io::Error::other)?;
 
-        let mut data = Vec::new();
-
-        let iterator: &mut Iter = state
+        let state_ref = &mut *state;
+        let iterator: &mut Iter = state_ref
+            .ebpf
             .program_mut("asbx_owners")
             .ok_or_else(|| invalid("missing ownership iterator"))?
             .try_into()
@@ -150,21 +165,28 @@ impl KernelOwnerResolver {
 
         let link = iterator.attach().map_err(io::Error::other)?;
 
-        iterator
+        state_ref.data.clear();
+        let read_result = iterator
             .take_link(link)
             .map_err(io::Error::other)?
             .into_file()
             .map_err(io::Error::other)?
             .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut data)?;
+            .read_to_end(&mut state_ref.data);
+        read_result?;
+
+        let parsed = if state_ref.data.len() as u64 > MAX_OUTPUT {
+            Err(invalid("ownership iterator output exceeds limit"))
+        } else {
+            Self::parse(&state_ref.data, nonce, tuple, self.clock_ticks)
+        };
+        if state_ref.data.capacity() > 64 * 1024 {
+            state_ref.data.shrink_to(64 * 1024);
+        }
         // The query map must stay locked until the iterator finishes reading.
         drop(state);
 
-        if data.len() as u64 > MAX_OUTPUT {
-            return Err(invalid("ownership iterator output exceeds limit"));
-        }
-
-        Self::parse(&data, nonce, tuple, self.clock_ticks)
+        parsed
     }
 
     fn parse(

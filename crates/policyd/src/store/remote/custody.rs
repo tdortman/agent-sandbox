@@ -13,7 +13,7 @@ use std::{
 
 use agent_sandbox_core::{
     FileAccess, FilesystemRule, NetworkRule, Policy, ResolvedRequestContext, ResourceAccess,
-    ResourceKind, ResourceRule, SocketAccess, hosts::canonicalize_ip, normalize_host,
+    ResourceKind, ResourceRule, SocketAccess, hosts::canonicalize_ip, normalize_host_cow,
 };
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use serde::Deserialize;
@@ -250,7 +250,7 @@ pub fn apply_custody(
         if route.port == 0 {
             return Err(io::Error::other("invalid custody route port"));
         }
-        let host = normalize_host(&route.host);
+        let host = normalize_host_cow(&route.host);
         if host.is_empty() {
             return Err(io::Error::other("invalid custody route host"));
         }

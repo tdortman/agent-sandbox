@@ -83,7 +83,11 @@ pub async fn handle(
     // Without the filesystem gate there is no filesystem policy to consult.
     if matches!(action, Action::Mount { .. }) && args.fs_monitor_cmd.is_some() {
         let verdict = store
-            .check_filesystem(mountpoint.clone(), FileAccess::Write, ctx)
+            .check_filesystem(
+                std::borrow::Cow::Owned(mountpoint.clone()),
+                FileAccess::Write,
+                ctx,
+            )
             .await;
 
         if !verdict.verdict.allowed {

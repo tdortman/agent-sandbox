@@ -1,5 +1,5 @@
 //! Experimental native publication using this daemon's selected file layers.
-use std::{io, path::Path};
+use std::{io, path::Path, sync::Arc};
 
 use agent_sandbox_core::{
     ProcessIds, ResolvedRequestContext, RpcReply, SandboxPaths,
@@ -203,8 +203,8 @@ impl PolicyStore {
         Ok(ResolvedRequestContext {
             paths: SandboxPaths::new(cwd, home, project),
             ids: ProcessIds::new(captured.pid, uid),
-            sandbox_session_id: Some(session.clone()),
-            package: Some(package),
+            sandbox_session_id: Some(Arc::from(session.as_str())),
+            package: Some(Arc::from(package)),
         })
     }
 }

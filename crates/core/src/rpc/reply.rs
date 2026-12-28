@@ -16,10 +16,8 @@ use super::{
 };
 use crate::{
     error::{InvalidScopeError, ScopeResolveError},
-    http::{HttpRequest, HttpRuleTarget},
-    policy::{
-        DbusTarget, FileAccess, Policy, ResourceAccess, ResourceKind, SecretRequest, SecretTarget,
-    },
+    http::HttpRuleTarget,
+    policy::{DbusTarget, FileAccess, ResourceAccess, ResourceKind, SecretTarget},
 };
 
 /// Response envelope for pipelined proxy checks and cancellations.
@@ -202,12 +200,12 @@ pub struct ErrorReply {
     pub ok: bool,
 
     /// Human-readable description of the failure.
-    pub error: String,
+    pub error: Cow<'static, str>,
 }
 
 impl ErrorReply {
     /// Builds an error reply with the given message and `ok: false`.
-    pub fn new(error: impl Into<String>) -> Self {
+    pub fn new(error: impl Into<Cow<'static, str>>) -> Self {
         Self {
             ok: false,
             error: error.into(),
@@ -259,7 +257,7 @@ pub enum VerdictSource {
     /// comment that authorized it.
     Policy {
         /// The policy comment authorizing the verdict, when present.
-        comment: Option<String>,
+        comment: Option<Arc<str>>,
     },
 
     /// A verdict granted via an approval scope (once, session, project, ...).
@@ -290,7 +288,7 @@ impl VerdictSource {
 
     /// A policy verdict carrying the given explanatory comment.
     #[must_use]
-    pub fn policy_with_comment(comment: impl Into<String>) -> Self {
+    pub fn policy_with_comment(comment: impl Into<Arc<str>>) -> Self {
         Self::Policy {
             comment: Some(comment.into()),
         }
@@ -319,28 +317,28 @@ impl VerdictSource {
         Self::Blocked
     }
 
-    fn to_wire(&self, allowed: bool) -> Result<Cow<'_, str>, &'static str> {
+    fn to_wire(&self, allowed: bool) -> Result<WireVerdictSource<'_>, &'static str> {
         match (allowed, self) {
             (
                 true,
                 Self::Policy {
                     comment: Some(comment),
                 },
-            ) => Ok(Cow::Owned(format!("allow:{comment}"))),
+            ) => Ok(WireVerdictSource::AllowComment(comment)),
 
-            (true, Self::Policy { comment: None }) => Ok(Cow::Borrowed("allow")),
-            (false, Self::Policy { .. }) => Ok(Cow::Borrowed("deny")),
-            (true, Self::Scope(scope)) => Ok(Cow::Borrowed(scope.as_str())),
-            (false, Self::User) => Ok(Cow::Borrowed("denied")),
-            (false, Self::Blocked) => Ok(Cow::Borrowed("blocked")),
-            (true, Self::Static) => Ok(Cow::Borrowed("static")),
-            (true, Self::Infrastructure) => Ok(Cow::Borrowed("infrastructure")),
-            (false, Self::PortZero) => Ok(Cow::Borrowed("port-zero")),
+            (true, Self::Policy { comment: None }) => Ok(WireVerdictSource::Plain("allow")),
+            (false, Self::Policy { .. }) => Ok(WireVerdictSource::Plain("deny")),
+            (true, Self::Scope(scope)) => Ok(WireVerdictSource::Plain(scope.as_str())),
+            (false, Self::User) => Ok(WireVerdictSource::Plain("denied")),
+            (false, Self::Blocked) => Ok(WireVerdictSource::Plain("blocked")),
+            (true, Self::Static) => Ok(WireVerdictSource::Plain("static")),
+            (true, Self::Infrastructure) => Ok(WireVerdictSource::Plain("infrastructure")),
+            (false, Self::PortZero) => Ok(WireVerdictSource::Plain("port-zero")),
             _ => Err("inconsistent verdict source for allowed flag"),
         }
     }
 
-    fn from_wire(allowed: bool, value: &str) -> Result<Self, String> {
+    pub(super) fn from_wire(allowed: bool, value: &str) -> Result<Self, String> {
         if allowed {
             if value == "allow" {
                 return Ok(Self::policy());
@@ -350,7 +348,7 @@ impl VerdictSource {
                 return Ok(Self::policy_with_comment(comment));
             }
 
-            if let Ok(scope) = value.parse::<ApprovalScope>() {
+            if let Some(scope) = ApprovalScope::parse_opt(value) {
                 return Ok(Self::Scope(scope));
             }
         }
@@ -434,6 +432,23 @@ impl Verdict {
     }
 }
 
+enum WireVerdictSource<'a> {
+    Plain(&'static str),
+    AllowComment(&'a str),
+}
+
+impl Serialize for WireVerdictSource<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Plain(value) => serializer.serialize_str(value),
+            Self::AllowComment(comment) => serializer.collect_str(&format_args!("allow:{comment}")),
+        }
+    }
+}
+
 impl Serialize for Verdict {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -446,21 +461,22 @@ impl Serialize for Verdict {
 
         let mut state = serializer.serialize_struct("Verdict", 2)?;
         state.serialize_field("allowed", &self.allowed)?;
-        state.serialize_field("source", source.as_ref())?;
+        state.serialize_field("source", &source)?;
         state.end()
     }
 }
 
 #[derive(Deserialize)]
-struct WireVerdict {
+struct WireVerdict<'a> {
     allowed: bool,
-    source: String,
+    #[serde(borrow)]
+    source: Cow<'a, str>,
 }
 
-impl TryFrom<WireVerdict> for Verdict {
+impl TryFrom<WireVerdict<'_>> for Verdict {
     type Error = String;
 
-    fn try_from(wire: WireVerdict) -> Result<Self, Self::Error> {
+    fn try_from(wire: WireVerdict<'_>) -> Result<Self, Self::Error> {
         Ok(Self {
             allowed: wire.allowed,
             source: VerdictSource::from_wire(wire.allowed, &wire.source)?,
@@ -501,7 +517,7 @@ macro_rules! check_reply {
 
             /// Human-readable failure detail, present when the verdict denies access.
             #[serde(skip_serializing_if = "Option::is_none")]
-            pub error: Option<String>,
+            pub error: Option<Cow<'static, str>>,
         }
 
         impl $name {
@@ -529,7 +545,7 @@ macro_rules! check_reply {
             }
 
             /// A blocked reply carrying the given message.
-            pub fn blocked(message: impl Into<String>, $($field: $ty),*) -> Self {
+            pub fn blocked(message: impl Into<Cow<'static, str>>, $($field: $ty),*) -> Self {
                 Self {
                     ok: true,
                     verdict: Verdict::blocked(),
@@ -546,7 +562,7 @@ check_reply! {
     pub struct CheckReply {}
 }
 
-/// HTTP request verdict with the exact normalized request echoed on success.
+/// HTTP request verdict returned to the transparent proxy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpCheckReply {
     /// Whether the request was processed (protocol-level success).
@@ -558,32 +574,27 @@ pub struct HttpCheckReply {
 
     /// Human-readable failure detail, present when the verdict denies access.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-
-    /// The normalized request echoed back on an allowed verdict.
-    pub request: Option<HttpRequest>,
+    pub error: Option<Cow<'static, str>>,
 }
 
 impl HttpCheckReply {
-    /// Builds an allowed reply echoing the normalized `request` and verdict.
+    /// Builds a reply carrying `verdict`.
     #[must_use]
-    pub const fn from_verdict(request: HttpRequest, verdict: Verdict) -> Self {
+    pub const fn from_verdict(verdict: Verdict) -> Self {
         Self {
             ok: true,
             verdict,
             error: None,
-            request: Some(request),
         }
     }
 
-    /// A blocked reply carrying the given message, with no request echoed.
+    /// A blocked reply carrying the given message.
     #[must_use]
-    pub fn blocked(message: impl Into<String>) -> Self {
+    pub fn blocked(message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             ok: false,
             verdict: Verdict::blocked(),
             error: Some(message.into()),
-            request: None,
         }
     }
 }
@@ -678,32 +689,17 @@ impl ElevateReply {
 
 check_reply! {
     /// Result of a filesystem access check.
-    pub struct FilesystemCheckReply {
-        /// The path subjected to the check.
-        path: PathBuf,
-        /// The filesystem access mode checked.
-        access: FileAccess,
-    }
+    pub struct FilesystemCheckReply {}
 }
 
 check_reply! {
     /// Result of a resource access check.
-    pub struct ResourceCheckReply {
-        /// The kind of resource checked.
-        kind: ResourceKind,
-        /// The resource path or device subjected to the check.
-        path: PathBuf,
-        /// The resource access mode checked.
-        access: ResourceAccess,
-    }
+    pub struct ResourceCheckReply {}
 }
 
 check_reply! {
     /// Result of a D-Bus access check.
-    pub struct DbusCheckReply {
-        /// The D-Bus target subjected to the check.
-        target: DbusTarget,
-    }
+    pub struct DbusCheckReply {}
 }
 
 /// Result of resolving a sandbox instance's authoritative package identity.
@@ -727,10 +723,7 @@ impl SandboxPackageReply {
 
 check_reply! {
     /// Result of a Secret Service access check.
-    pub struct SecretCheckReply {
-        /// The normalized runtime secret request subjected to the check.
-        request: SecretRequest,
-    }
+    pub struct SecretCheckReply {}
 }
 
 /// Result of starting or stopping a filesystem monitor.
@@ -960,14 +953,11 @@ impl ScopeActionReply {
     }
 }
 
-/// Process status reply: the merged policy and pending push requests.
+/// Process status reply: pending push requests awaiting approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReply {
     /// Whether the status was retrieved.
     pub ok: bool,
-
-    /// The currently merged policy.
-    pub merged: Arc<Policy>,
 
     /// Summaries of pending push requests awaiting approval.
     pub pending: Vec<super::push::PendingSummary>,

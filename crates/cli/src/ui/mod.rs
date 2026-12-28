@@ -227,7 +227,7 @@ impl UiClient {
                     break r.session_id;
                 }
                 RpcMessage::Reply(RpcReply::Error(e)) => {
-                    return Err(UiCliError::Register(e.error));
+                    return Err(UiCliError::Register(e.error.into_owned()));
                 }
                 RpcMessage::UiPush(push) if queued.len() < MAX_QUEUED_PUSHES => {
                     queued.push_back(push);

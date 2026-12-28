@@ -397,8 +397,26 @@ fn cgroup_for_pid(pid: u32, expected_uid: Option<u32>) -> Result<PathBuf, Cgroup
 
 /// The cgroup v2 directory `pid` belongs to.
 pub(super) fn process_cgroup(pid: u32) -> Result<PathBuf, CgroupFreezeError> {
-    let contents = fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .map_err(|source| CgroupFreezeError::ProcessCgroup { pid, source })?;
+    let proc_path = agent_sandbox_core::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/cgroup"))
+        .ok_or_else(|| CgroupFreezeError::ProcessCgroup {
+            pid,
+            source: io::Error::new(io::ErrorKind::InvalidInput, "proc cgroup path overflow"),
+        })?;
+    let mut raw = [0_u8; 512];
+    let owned;
+    let contents = if let Some(len) =
+        agent_sandbox_core::read_small_file_into(proc_path.as_path(), &mut raw)
+            .map_err(|source| CgroupFreezeError::ProcessCgroup { pid, source })?
+    {
+        std::str::from_utf8(&raw[..len]).map_err(|error| CgroupFreezeError::ProcessCgroup {
+            pid,
+            source: io::Error::new(io::ErrorKind::InvalidData, error),
+        })?
+    } else {
+        owned = fs::read_to_string(proc_path.as_path())
+            .map_err(|source| CgroupFreezeError::ProcessCgroup { pid, source })?;
+        owned.as_str()
+    };
 
     let Some(relative) = contents.lines().find_map(|line| {
         let (hierarchy, path) = line.split_once("::")?;
@@ -417,8 +435,26 @@ pub(super) fn agent_scope_cgroup(pid: u32) -> Option<PathBuf> {
 
 /// The real uid `pid` runs as.
 pub(super) fn process_uid(pid: u32) -> Result<u32, CgroupFreezeError> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status"))
-        .map_err(|source| CgroupFreezeError::ProcessCgroup { pid, source })?;
+    let proc_path = agent_sandbox_core::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/status"))
+        .ok_or_else(|| CgroupFreezeError::ProcessCgroup {
+            pid,
+            source: io::Error::new(io::ErrorKind::InvalidInput, "proc status path overflow"),
+        })?;
+    let mut raw = [0_u8; 2048];
+    let owned;
+    let status = if let Some(len) =
+        agent_sandbox_core::read_small_file_into(proc_path.as_path(), &mut raw)
+            .map_err(|source| CgroupFreezeError::ProcessCgroup { pid, source })?
+    {
+        std::str::from_utf8(&raw[..len]).map_err(|error| CgroupFreezeError::ProcessCgroup {
+            pid,
+            source: io::Error::new(io::ErrorKind::InvalidData, error),
+        })?
+    } else {
+        owned = fs::read_to_string(proc_path.as_path())
+            .map_err(|source| CgroupFreezeError::ProcessCgroup { pid, source })?;
+        owned.as_str()
+    };
 
     let uid = status
         .lines()
@@ -633,6 +669,8 @@ pub(super) struct ScopeLifecycle {
     monitors: Arc<Mutex<Monitors>>,
     /// Where the processes' user namespaces are read.
     proc_root: PathBuf,
+    /// Cached link target of `<proc_root>/self/ns/user`.
+    own_user_ns: std::sync::OnceLock<Option<PathBuf>>,
 }
 
 struct LauncherWatch {
@@ -660,6 +698,7 @@ impl ScopeLifecycle {
             ended: Arc::new(Mutex::new(Vec::new())),
             monitors: Arc::default(),
             proc_root: PathBuf::from("/proc"),
+            own_user_ns: std::sync::OnceLock::new(),
         }
     }
 
@@ -761,13 +800,33 @@ impl ScopeLifecycle {
     /// runs in a user namespace of its own, so a peer outside policyd's is
     /// one; a peer whose namespace cannot be read is treated the same.
     pub(super) fn peer_may_be_sandboxed(&self, pid: u32) -> bool {
-        let user_namespace =
-            |process: &str| fs::read_link(self.proc_root.join(process).join("ns/user"));
+        let own = self
+            .own_user_ns
+            .get_or_init(|| fs::read_link(self.proc_root.join("self/ns/user")).ok());
+        let Some(own) = own.as_ref() else {
+            return true;
+        };
 
-        match (user_namespace("self"), user_namespace(&pid.to_string())) {
-            (Ok(own), Ok(peer)) => own != peer,
-            _ => true,
-        }
+        let peer = if self.proc_root == Path::new("/proc") {
+            let Some(buf) =
+                agent_sandbox_core::StackBuf::<64>::try_fmt(format_args!("/proc/{pid}/ns/user"))
+            else {
+                return true;
+            };
+            fs::read_link(buf.as_path()).ok()
+        } else {
+            let Some(buf) = agent_sandbox_core::StackBuf::<128>::try_fmt(format_args!(
+                "{}/{pid}/ns/user",
+                self.proc_root.display()
+            )) else {
+                return fs::read_link(self.proc_root.join(pid.to_string()).join("ns/user"))
+                    .ok()
+                    .is_none_or(|peer| own != &peer);
+            };
+            fs::read_link(buf.as_path()).ok()
+        };
+
+        peer.is_none_or(|peer| own != &peer)
     }
 
     /// Record a filesystem monitor for `mount_namespace`. False when the

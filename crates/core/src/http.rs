@@ -14,13 +14,44 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use url::Url;
 
-use crate::hosts::{build_glob, glob_matches, normalize_dns_name};
+use crate::hosts::{build_glob, normalize_dns_name_cow};
 
 const MAX_METHOD_BYTES: usize = 64;
 
+#[derive(Debug, Clone)]
+enum HttpMethodRepr {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Connect,
+    Options,
+    Trace,
+    Patch,
+    Other(Arc<str>),
+}
+
+impl HttpMethodRepr {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Connect => "CONNECT",
+            Self::Options => "OPTIONS",
+            Self::Trace => "TRACE",
+            Self::Patch => "PATCH",
+            Self::Other(s) => s,
+        }
+    }
+}
+
 /// A validated HTTP method token.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HttpMethod(Box<str>);
+#[derive(Debug, Clone)]
+pub struct HttpMethod(HttpMethodRepr);
 
 impl HttpMethod {
     /// Parse an HTTP method without trimming or case folding it.
@@ -30,21 +61,60 @@ impl HttpMethod {
     /// Returns [`HttpParseError::InvalidMethod`] when `value` is empty, too
     /// long, or contains a byte outside the HTTP method token grammar.
     pub fn parse(value: &str) -> Result<Self, HttpParseError> {
-        if value.is_empty() || value.len() > MAX_METHOD_BYTES {
-            return Err(HttpParseError::InvalidMethod);
-        }
+        let repr = match value {
+            "GET" => HttpMethodRepr::Get,
+            "HEAD" => HttpMethodRepr::Head,
+            "POST" => HttpMethodRepr::Post,
+            "PUT" => HttpMethodRepr::Put,
+            "DELETE" => HttpMethodRepr::Delete,
+            "CONNECT" => HttpMethodRepr::Connect,
+            "OPTIONS" => HttpMethodRepr::Options,
+            "TRACE" => HttpMethodRepr::Trace,
+            "PATCH" => HttpMethodRepr::Patch,
+            _ => {
+                if value.is_empty()
+                    || value.len() > MAX_METHOD_BYTES
+                    || !value.bytes().all(is_method_byte)
+                {
+                    return Err(HttpParseError::InvalidMethod);
+                }
+                HttpMethodRepr::Other(Arc::from(value))
+            }
+        };
 
-        if !value.bytes().all(is_method_byte) {
-            return Err(HttpParseError::InvalidMethod);
-        }
-
-        Ok(Self(value.into()))
+        Ok(Self(repr))
     }
 
     /// Return the canonical method token.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
+    }
+}
+
+impl PartialEq for HttpMethod {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for HttpMethod {}
+
+impl PartialOrd for HttpMethod {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HttpMethod {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::hash::Hash for HttpMethod {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
     }
 }
 
@@ -81,12 +151,17 @@ impl HttpMethodMatcher {
     ///
     /// Returns [`HttpParseError::InvalidMethod`] when any element is invalid.
     pub fn from_methods(methods: &[String]) -> Result<Self, HttpParseError> {
-        let methods = methods
-            .iter()
-            .map(|method| HttpMethod::parse(method))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(Self::from_http_methods(methods))
+        match methods {
+            [] => Ok(Self::All),
+            [single] => Ok(Self::Exact(HttpMethod::parse(single)?)),
+            _ => {
+                let parsed = methods
+                    .iter()
+                    .map(|method| HttpMethod::parse(method))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::from_http_methods(parsed))
+            }
+        }
     }
 
     fn from_http_methods(mut methods: Vec<HttpMethod>) -> Self {
@@ -243,7 +318,7 @@ pub enum HttpHost {
     Ip(IpAddr),
 
     /// A normalized DNS hostname authority.
-    Dns(Box<str>),
+    Dns(Arc<str>),
 }
 
 impl HttpHost {
@@ -264,8 +339,9 @@ impl HttpHost {
             return Ok(Self::Ip(ip));
         }
 
-        let normalized = normalize_dns_name(host).map_err(|_| HttpParseError::InvalidAuthority)?;
-        Ok(Self::Dns(normalized.into_boxed_str()))
+        let normalized =
+            normalize_dns_name_cow(host).map_err(|_| HttpParseError::InvalidAuthority)?;
+        Ok(Self::Dns(Arc::from(normalized.as_ref())))
     }
 
     /// Return whether this host is an IPv6 literal.
@@ -301,13 +377,86 @@ impl HttpAuthority {
     pub fn parse(scheme: HttpScheme, authority: &str) -> Result<Self, HttpParseError> {
         if authority.is_empty()
             || authority.contains(['/', '?', '#', '@'])
+            || authority.bytes().any(|b| b.is_ascii_control())
             || authority.chars().any(char::is_whitespace)
         {
             return Err(HttpParseError::InvalidAuthority);
         }
 
-        let candidate = format!("{}://{authority}/", scheme.as_str());
-        let parsed = Url::parse(&candidate).map_err(|_| HttpParseError::InvalidAuthority)?;
+        // Fast RFC 3986 path avoiding `url::Url::parse` heap allocations for
+        // IPv4 dotted-quad, bracketed IPv6, and plain ASCII DNS names.
+        if let Some(rest) = authority.strip_prefix('[') {
+            if let Some(close) = rest.find(']') {
+                let ip_str = &rest[..close];
+                let after = &rest[close + 1..];
+                let port = if after.is_empty() {
+                    NonZeroU16::new(scheme.default_port()).ok_or(HttpParseError::InvalidPort)?
+                } else if let Some(port_str) = after.strip_prefix(':') {
+                    parse_port_str(port_str)?
+                } else {
+                    return Err(HttpParseError::InvalidAuthority);
+                };
+                if let Ok(v6) = ip_str.parse::<std::net::Ipv6Addr>() {
+                    return Ok(Self {
+                        host: HttpHost::Ip(IpAddr::V6(v6)),
+                        port,
+                    });
+                }
+            }
+        } else {
+            let (host_raw, port_raw) = match authority.split_once(':') {
+                Some((h, p)) if !p.contains(':') => (h, Some(p)),
+                None => (authority, None),
+                Some(_) => (authority, None),
+            };
+            let is_single_colon = !host_raw.contains(':');
+            if is_single_colon && !host_raw.is_empty() {
+                let port = match port_raw {
+                    Some(p) => parse_port_str(p)?,
+                    None => {
+                        NonZeroU16::new(scheme.default_port()).ok_or(HttpParseError::InvalidPort)?
+                    }
+                };
+                if let Ok(v4) = host_raw.parse::<std::net::Ipv4Addr>() {
+                    return Ok(Self {
+                        host: HttpHost::Ip(IpAddr::V4(v4)),
+                        port,
+                    });
+                }
+                // Only take the DNS fast path when the final non-empty label
+                // starts with an ASCII letter (rules out WHATWG numeric IPv4
+                // shorthands like `127.1` or `0x7f000001`).
+                let trimmed_host = host_raw.trim_end_matches('.');
+                let last_label = trimmed_host.rsplit('.').next().unwrap_or(trimmed_host);
+                if last_label
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                    && host_raw
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    && let Ok(normalized) = normalize_dns_name_cow(host_raw)
+                {
+                    return Ok(Self {
+                        host: HttpHost::Dns(Arc::from(normalized.as_ref())),
+                        port,
+                    });
+                }
+            }
+        }
+
+        let candidate_buf = agent_sandbox_sysutil::StackBuf::<280>::try_fmt(format_args!(
+            "{}://{authority}/",
+            scheme.as_str()
+        ));
+        let owned_candidate;
+        let candidate = if let Some(buf) = &candidate_buf {
+            buf.as_str().map_err(|_| HttpParseError::InvalidAuthority)?
+        } else {
+            owned_candidate = format!("{}://{authority}/", scheme.as_str());
+            owned_candidate.as_str()
+        };
+        let parsed = Url::parse(candidate).map_err(|_| HttpParseError::InvalidAuthority)?;
 
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(HttpParseError::CredentialsNotAllowed);
@@ -373,21 +522,44 @@ impl HttpAuthority {
     }
 }
 
+#[derive(Debug, Clone)]
+enum NormalizedPathRepr {
+    Root,
+    Owned(Arc<str>),
+}
+
 /// Canonical HTTP path used for policy matching.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NormalizedHttpPath(Box<str>);
+#[derive(Debug, Clone)]
+pub struct NormalizedHttpPath(NormalizedPathRepr);
 
 impl NormalizedHttpPath {
-    /// Parse and normalize an absolute HTTP path, decoding percent escapes and
-    /// collapsing `.` and `..` segments.
+    /// Return the root path `"/"` without allocating.
+    #[must_use]
+    pub const fn root() -> Self {
+        Self(NormalizedPathRepr::Root)
+    }
+
+    /// Construct from an already normalized path string.
+    #[must_use]
+    pub fn from_normalized_cow(normalized: &str) -> Self {
+        if normalized == "/" {
+            Self::root()
+        } else {
+            Self(NormalizedPathRepr::Owned(Arc::from(normalized)))
+        }
+    }
+
+    /// Parse and normalize an absolute HTTP path, borrowing from `raw` when no
+    /// normalization or percent-decoding is needed.
+    ///
     /// # Errors
     ///
     /// Returns [`HttpParseError::InvalidPath`] when `raw` is not an absolute
     /// path, or [`HttpParseError::QueryOrFragmentNotAllowed`] when it contains
     /// a query or fragment.
-    pub fn parse(raw: &str) -> Result<Self, HttpParseError> {
+    pub fn parse_cow(raw: &str) -> Result<Cow<'_, str>, HttpParseError> {
         if raw.is_empty() {
-            return Ok(Self("/".into()));
+            return Ok(Cow::Borrowed("/"));
         }
 
         if !raw.starts_with('/') {
@@ -399,6 +571,17 @@ impl NormalizedHttpPath {
         }
 
         let decoded = decode_path(raw)?;
+        if decoded == "/"
+            || (decoded.starts_with('/')
+                && !decoded.ends_with('/')
+                && decoded
+                    .split('/')
+                    .skip(1)
+                    .all(|segment| segment != "." && segment != ".."))
+        {
+            return Ok(decoded);
+        }
+
         let mut segments = Vec::new();
 
         for segment in decoded.split('/').skip(1) {
@@ -427,13 +610,27 @@ impl NormalizedHttpPath {
             normalized.pop();
         }
 
-        Ok(Self(normalized.into_boxed_str()))
+        Ok(Cow::Owned(normalized))
+    }
+
+    /// Parse and normalize an absolute HTTP path, decoding percent escapes and
+    /// collapsing `.` and `..` segments.
+    /// # Errors
+    ///
+    /// Returns [`HttpParseError::InvalidPath`] when `raw` is not an absolute
+    /// path, or [`HttpParseError::QueryOrFragmentNotAllowed`] when it contains
+    /// a query or fragment.
+    pub fn parse(raw: &str) -> Result<Self, HttpParseError> {
+        Ok(Self::from_normalized_cow(&Self::parse_cow(raw)?))
     }
 
     /// Return the normalized path string.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        match &self.0 {
+            NormalizedPathRepr::Root => "/",
+            NormalizedPathRepr::Owned(path) => path,
+        }
     }
 
     /// Return whether this path matches `request` as a directory prefix.
@@ -456,6 +653,32 @@ impl NormalizedHttpPath {
     }
 }
 
+impl PartialEq for NormalizedHttpPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for NormalizedHttpPath {}
+
+impl PartialOrd for NormalizedHttpPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NormalizedHttpPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::hash::Hash for NormalizedHttpPath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
 impl fmt::Display for NormalizedHttpPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -472,6 +695,38 @@ pub enum HttpTarget {
     Asterisk,
 }
 
+#[derive(Debug, Clone)]
+struct CompiledHttpPattern {
+    raw: Arc<str>,
+    matcher: Arc<globset::GlobMatcher>,
+}
+
+impl PartialEq for CompiledHttpPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for CompiledHttpPattern {}
+
+impl PartialOrd for CompiledHttpPattern {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompiledHttpPattern {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.raw.cmp(&other.raw)
+    }
+}
+
+impl std::hash::Hash for CompiledHttpPattern {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.raw.hash(state);
+    }
+}
+
 /// Canonical scheme, authority, and path used by HTTP policy.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HttpUrl {
@@ -484,7 +739,7 @@ pub struct HttpUrl {
     /// The request target: a normalized path or the `OPTIONS *` asterisk.
     pub target: HttpTarget,
 
-    pattern: Option<Box<str>>,
+    pattern: Option<CompiledHttpPattern>,
 }
 
 impl HttpUrl {
@@ -521,22 +776,51 @@ impl HttpUrl {
         }
 
         let mut pattern = url.to_string();
+        let mut utf8_buf = [0_u8; 4];
 
         for PatternToken {
             token,
             metacharacter,
         } in tokens
         {
-            if pattern.matches(&token).count() != 1 {
+            let Some(pos) = pattern.find(&token) else {
+                return Err(HttpParseError::InvalidUrl);
+            };
+            if pattern[pos + token.len()..].contains(&token) {
                 return Err(HttpParseError::InvalidUrl);
             }
 
-            pattern = pattern.replacen(&token, &metacharacter.to_string(), 1);
+            let replacement = metacharacter.encode_utf8(&mut utf8_buf);
+            pattern.replace_range(pos..pos + token.len(), replacement);
         }
 
-        build_glob(&pattern).map_err(|_| HttpParseError::InvalidUrl)?;
-        url.pattern = Some(pattern.into_boxed_str());
+        let match_pattern = glob_pattern_for_matching(&url, &pattern);
+        let matcher = Arc::new(
+            build_glob(&match_pattern)
+                .map_err(|_| HttpParseError::InvalidUrl)?
+                .compile_matcher(),
+        );
+        url.pattern = Some(CompiledHttpPattern {
+            raw: Arc::from(pattern),
+            matcher,
+        });
         Ok(url)
+    }
+
+    /// Construct a canonical URL from already-validated typed components
+    /// without re-parsing or allocating.
+    #[must_use]
+    pub const fn from_typed(
+        scheme: HttpScheme,
+        authority: HttpAuthority,
+        target: HttpTarget,
+    ) -> Self {
+        Self {
+            scheme,
+            authority,
+            target,
+            pattern: None,
+        }
     }
 
     /// Construct a canonical URL from its scheme, authority, and target
@@ -636,8 +920,30 @@ impl HttpUrl {
     #[must_use]
     pub fn matches(&self, request: &Self) -> bool {
         if let Some(pattern) = &self.pattern {
-            let pattern = glob_pattern_for_matching(self, pattern);
-            return glob_matches(&pattern, &request.to_string());
+            if let Some(buf) =
+                agent_sandbox_sysutil::StackBuf::<512>::try_fmt(format_args!("{request}"))
+                && let Ok(displayed) = buf.as_str()
+            {
+                return pattern.matcher.is_match(displayed);
+            }
+            return pattern.matcher.is_match(request.to_string());
+        }
+
+        self.covers(request)
+    }
+
+    /// Return whether this URL uses a glob pattern.
+    #[must_use]
+    pub const fn has_pattern(&self) -> bool {
+        self.pattern.is_some()
+    }
+
+    /// Return whether this URL matches `request`, reusing a pre-formatted
+    /// display string for `request` when matching glob patterns.
+    #[must_use]
+    pub fn matches_with_display(&self, request: &Self, displayed: &str) -> bool {
+        if let Some(pattern) = &self.pattern {
+            return pattern.matcher.is_match(displayed);
         }
 
         self.covers(request)
@@ -647,7 +953,7 @@ impl HttpUrl {
 impl fmt::Display for HttpUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(pattern) = &self.pattern {
-            return f.write_str(pattern);
+            return f.write_str(&pattern.raw);
         }
 
         write!(f, "{}://", self.scheme.as_str())?;
@@ -756,9 +1062,452 @@ fn check_session_values(values: [Option<&str>; 3]) -> Result<(), HttpParseError>
     Ok(())
 }
 
+/// Borrowed wire form of [`HttpSessionMetadata`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireHttpSessionMetadata<'a> {
+    /// Session kind label (e.g. `websocket`, `webtransport`, `connect-udp`).
+    #[serde(
+        borrow,
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::rpc::borrow::optional_text"
+    )]
+    pub kind: Option<Cow<'a, str>>,
+
+    /// Session protocol token.
+    #[serde(
+        borrow,
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::rpc::borrow::optional_text"
+    )]
+    pub protocol: Option<Cow<'a, str>>,
+
+    /// Session target descriptor.
+    #[serde(
+        borrow,
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::rpc::borrow::optional_text"
+    )]
+    pub target: Option<Cow<'a, str>>,
+}
+
+impl WireHttpSessionMetadata<'_> {
+    /// Validate and convert into an owned [`HttpSessionMetadata`].
+    ///
+    /// # Errors
+    /// Returns [`HttpParseError::InvalidSessionMetadata`] when any present
+    /// field is empty or contains a control character.
+    pub fn into_owned(self) -> Result<HttpSessionMetadata, HttpParseError> {
+        check_session_values([
+            self.kind.as_deref(),
+            self.protocol.as_deref(),
+            self.target.as_deref(),
+        ])?;
+        Ok(HttpSessionMetadata {
+            kind: self.kind.map(Cow::into_owned),
+            protocol: self.protocol.map(Cow::into_owned),
+            target: self.target.map(Cow::into_owned),
+        })
+    }
+
+    fn validate(&self) -> Result<(), HttpParseError> {
+        check_session_values([
+            self.kind.as_deref(),
+            self.protocol.as_deref(),
+            self.target.as_deref(),
+        ])
+    }
+}
+
+/// Borrowed wire representation of [`HttpRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHttpRequest<'a> {
+    /// HTTP method token.
+    #[serde(borrow)]
+    pub method: Cow<'a, str>,
+
+    /// Canonical request URL string.
+    #[serde(borrow)]
+    pub url: Cow<'a, str>,
+
+    /// Optional extended-session attribution metadata.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<WireHttpSessionMetadata<'a>>,
+}
+
+impl<'a> WireHttpRequest<'a> {
+    /// Borrow `request` into a wire request using `url_buf` for zero-alloc URL
+    /// formatting when it fits within 512 bytes.
+    pub fn from_request_into(
+        request: &'a HttpRequest,
+        url_buf: &'a mut agent_sandbox_sysutil::StackBuf<512>,
+    ) -> Self {
+        let url = if std::fmt::Write::write_fmt(url_buf, format_args!("{}", request.url)).is_ok()
+            && let Ok(text) = url_buf.as_str()
+        {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(request.url.to_string())
+        };
+        let session = request.session.as_ref().map(|s| WireHttpSessionMetadata {
+            kind: s.kind.as_deref().map(Cow::Borrowed),
+            protocol: s.protocol.as_deref().map(Cow::Borrowed),
+            target: s.target.as_deref().map(Cow::Borrowed),
+        });
+        Self {
+            method: Cow::Borrowed(request.method.as_str()),
+            url,
+            session,
+        }
+    }
+
+    /// Parse and validate without allocating for canonical standard requests.
+    ///
+    /// # Errors
+    /// Returns [`HttpParseError`] when method, URL, `OPTIONS *`, or session
+    /// metadata is invalid.
+    pub fn parse_ref(&'a self) -> Result<ParsedHttpRequestRef<'a>, HttpParseError> {
+        let method = HttpMethodRef::parse(&self.method)?;
+        let (scheme_raw, rest) = self
+            .url
+            .split_once("://")
+            .ok_or(HttpParseError::InvalidUrl)?;
+        let scheme = HttpScheme::parse(scheme_raw)?;
+
+        let ParsedUrlParts { host, port, target } =
+            if let Some(authority_raw) = rest.strip_suffix(" *") {
+                let ParsedAuthorityRef { host, port } = parse_authority_ref(scheme, authority_raw)?;
+                ParsedUrlParts {
+                    host,
+                    port,
+                    target: HttpTargetRef::Asterisk,
+                }
+            } else {
+                let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                let authority_raw = &rest[..authority_end];
+                let suffix = &rest[authority_end..];
+                if suffix.contains(['?', '#']) {
+                    return Err(HttpParseError::QueryOrFragmentNotAllowed);
+                }
+                let ParsedAuthorityRef { host, port } = parse_authority_ref(scheme, authority_raw)?;
+                let path = NormalizedHttpPath::parse_cow(suffix)?;
+                ParsedUrlParts {
+                    host,
+                    port,
+                    target: HttpTargetRef::Path(path),
+                }
+            };
+
+        if matches!(target, HttpTargetRef::Asterisk) && method.as_str() != "OPTIONS" {
+            return Err(HttpParseError::AsteriskRequiresOptions);
+        }
+        if let Some(session) = &self.session {
+            session.validate()?;
+        }
+
+        Ok(ParsedHttpRequestRef {
+            method,
+            scheme,
+            host,
+            port,
+            target,
+            session: self.session.as_ref(),
+        })
+    }
+}
+
+/// Borrowed HTTP method reference returned by [`WireHttpRequest::parse_ref`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethodRef<'a> {
+    /// `GET`.
+    Get,
+    /// `HEAD`.
+    Head,
+    /// `POST`.
+    Post,
+    /// `PUT`.
+    Put,
+    /// `DELETE`.
+    Delete,
+    /// `CONNECT`.
+    Connect,
+    /// `OPTIONS`.
+    Options,
+    /// `TRACE`.
+    Trace,
+    /// `PATCH`.
+    Patch,
+    /// Validated extension method token.
+    Other(&'a str),
+}
+
+impl<'a> HttpMethodRef<'a> {
+    fn parse(value: &'a str) -> Result<Self, HttpParseError> {
+        Ok(match value {
+            "GET" => Self::Get,
+            "HEAD" => Self::Head,
+            "POST" => Self::Post,
+            "PUT" => Self::Put,
+            "DELETE" => Self::Delete,
+            "CONNECT" => Self::Connect,
+            "OPTIONS" => Self::Options,
+            "TRACE" => Self::Trace,
+            "PATCH" => Self::Patch,
+            _ => {
+                if value.is_empty()
+                    || value.len() > MAX_METHOD_BYTES
+                    || !value.bytes().all(is_method_byte)
+                {
+                    return Err(HttpParseError::InvalidMethod);
+                }
+                Self::Other(value)
+            }
+        })
+    }
+
+    /// Return the method token string.
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Connect => "CONNECT",
+            Self::Options => "OPTIONS",
+            Self::Trace => "TRACE",
+            Self::Patch => "PATCH",
+            Self::Other(s) => s,
+        }
+    }
+
+    fn into_owned(self) -> HttpMethod {
+        let repr = match self {
+            Self::Get => HttpMethodRepr::Get,
+            Self::Head => HttpMethodRepr::Head,
+            Self::Post => HttpMethodRepr::Post,
+            Self::Put => HttpMethodRepr::Put,
+            Self::Delete => HttpMethodRepr::Delete,
+            Self::Connect => HttpMethodRepr::Connect,
+            Self::Options => HttpMethodRepr::Options,
+            Self::Trace => HttpMethodRepr::Trace,
+            Self::Patch => HttpMethodRepr::Patch,
+            Self::Other(s) => HttpMethodRepr::Other(Arc::from(s)),
+        };
+        HttpMethod(repr)
+    }
+}
+
+/// Borrowed HTTP host reference returned by [`WireHttpRequest::parse_ref`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpHostRef<'a> {
+    /// Parsed IP address literal.
+    Ip(IpAddr),
+    /// Canonical lowercase ASCII DNS name without trailing dot.
+    Dns(Cow<'a, str>),
+}
+
+impl HttpHostRef<'_> {
+    /// Return the host as an [`HttpHost`] (allocating an `Arc<str>` for DNS).
+    #[must_use]
+    pub fn into_owned(self) -> HttpHost {
+        match self {
+            Self::Ip(ip) => HttpHost::Ip(ip),
+            Self::Dns(name) => HttpHost::Dns(Arc::from(name.as_ref())),
+        }
+    }
+}
+
+impl fmt::Display for HttpHostRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Dns(name) => f.write_str(name),
+        }
+    }
+}
+
+/// Borrowed request target returned by [`WireHttpRequest::parse_ref`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpTargetRef<'a> {
+    /// Normalized request path.
+    Path(Cow<'a, str>),
+    /// Reserved `OPTIONS *` target.
+    Asterisk,
+}
+
+/// Validated borrowed HTTP request avoiding heap allocation on fast paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpRequestRef<'a> {
+    /// Request method.
+    pub method: HttpMethodRef<'a>,
+    /// URL scheme.
+    pub scheme: HttpScheme,
+    /// Canonical host.
+    pub host: HttpHostRef<'a>,
+    /// Effective nonzero port.
+    pub port: NonZeroU16,
+    /// Normalized path or asterisk target.
+    pub target: HttpTargetRef<'a>,
+    /// Optional validated session metadata.
+    pub session: Option<&'a WireHttpSessionMetadata<'a>>,
+}
+
+impl ParsedHttpRequestRef<'_> {
+    /// Convert into an owned [`HttpRequest`].
+    #[must_use]
+    pub fn into_owned(self) -> HttpRequest {
+        let host = self.host.into_owned();
+        let target = match self.target {
+            HttpTargetRef::Asterisk => HttpTarget::Asterisk,
+            HttpTargetRef::Path(p) => HttpTarget::Path(NormalizedHttpPath::from_normalized_cow(&p)),
+        };
+        let session = self.session.map(|s| HttpSessionMetadata {
+            kind: s.kind.as_deref().map(str::to_owned),
+            protocol: s.protocol.as_deref().map(str::to_owned),
+            target: s.target.as_deref().map(str::to_owned),
+        });
+        HttpRequest {
+            method: self.method.into_owned(),
+            url: HttpUrl {
+                scheme: self.scheme,
+                authority: HttpAuthority {
+                    host,
+                    port: self.port,
+                },
+                target,
+                pattern: None,
+            },
+            session,
+        }
+    }
+
+    /// Write the canonical URL representation matching [`HttpUrl`]'s `Display`.
+    ///
+    /// # Errors
+    /// Propagates any formatter error from `f`.
+    pub fn write_url(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://", self.scheme.as_str())?;
+        match &self.host {
+            HttpHostRef::Ip(IpAddr::V6(v6)) => write!(f, "[{v6}]")?,
+            HttpHostRef::Ip(IpAddr::V4(v4)) => write!(f, "{v4}")?,
+            HttpHostRef::Dns(name) => f.write_str(name)?,
+        }
+        if self.port.get() != self.scheme.default_port() {
+            write!(f, ":{}", self.port)?;
+        }
+        match &self.target {
+            HttpTargetRef::Path(path) => f.write_str(path),
+            HttpTargetRef::Asterisk => f.write_str(" *"),
+        }
+    }
+}
+
+struct DisplayParsedUrl<'a>(&'a ParsedHttpRequestRef<'a>);
+
+impl fmt::Display for DisplayParsedUrl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write_url(f)
+    }
+}
+
+struct ParsedAuthorityRef<'a> {
+    host: HttpHostRef<'a>,
+    port: NonZeroU16,
+}
+
+struct ParsedUrlParts<'a> {
+    host: HttpHostRef<'a>,
+    port: NonZeroU16,
+    target: HttpTargetRef<'a>,
+}
+
+fn parse_authority_ref(
+    scheme: HttpScheme,
+    authority: &str,
+) -> Result<ParsedAuthorityRef<'_>, HttpParseError> {
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority.bytes().any(|b| b.is_ascii_control())
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(HttpParseError::InvalidAuthority);
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            let ip_str = &rest[..close];
+            let after = &rest[close + 1..];
+            let port = if after.is_empty() {
+                NonZeroU16::new(scheme.default_port()).ok_or(HttpParseError::InvalidPort)?
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                parse_port_str(port_str)?
+            } else {
+                return Err(HttpParseError::InvalidAuthority);
+            };
+            if let Ok(v6) = ip_str.parse::<std::net::Ipv6Addr>() {
+                return Ok(ParsedAuthorityRef {
+                    host: HttpHostRef::Ip(IpAddr::V6(v6)),
+                    port,
+                });
+            }
+        }
+    } else {
+        let (host_raw, port_raw) = match authority.split_once(':') {
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            None => (authority, None),
+            Some(_) => (authority, None),
+        };
+        if !host_raw.contains(':') && !host_raw.is_empty() {
+            let port = match port_raw {
+                Some(p) => parse_port_str(p)?,
+                None => {
+                    NonZeroU16::new(scheme.default_port()).ok_or(HttpParseError::InvalidPort)?
+                }
+            };
+            if let Ok(v4) = host_raw.parse::<std::net::Ipv4Addr>() {
+                return Ok(ParsedAuthorityRef {
+                    host: HttpHostRef::Ip(IpAddr::V4(v4)),
+                    port,
+                });
+            }
+            let trimmed_host = host_raw.trim_end_matches('.');
+            let last_label = trimmed_host.rsplit('.').next().unwrap_or(trimmed_host);
+            if last_label
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+                && host_raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                && let Ok(normalized) = normalize_dns_name_cow(host_raw)
+            {
+                return Ok(ParsedAuthorityRef {
+                    host: HttpHostRef::Dns(normalized),
+                    port,
+                });
+            }
+        }
+    }
+
+    let parsed = HttpAuthority::parse(scheme, authority)?;
+    let host = match parsed.host {
+        HttpHost::Ip(ip) => HttpHostRef::Ip(ip),
+        HttpHost::Dns(name) => HttpHostRef::Dns(Cow::Owned(name.to_string())),
+    };
+    Ok(ParsedAuthorityRef {
+        host,
+        port: parsed.port,
+    })
+}
+
 /// One observed HTTP request. Query strings are intentionally outside policy.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "WireHttpRequest")]
+#[serde(try_from = "RawHttpRequest")]
 pub struct HttpRequest {
     /// The HTTP method of the request.
     pub method: HttpMethod,
@@ -772,17 +1521,17 @@ pub struct HttpRequest {
 }
 
 #[derive(Deserialize)]
-struct WireHttpRequest {
+struct RawHttpRequest {
     method: HttpMethod,
     url: HttpUrl,
     #[serde(default)]
     session: Option<HttpSessionMetadata>,
 }
 
-impl TryFrom<WireHttpRequest> for HttpRequest {
+impl TryFrom<RawHttpRequest> for HttpRequest {
     type Error = HttpParseError;
 
-    fn try_from(wire: WireHttpRequest) -> Result<Self, Self::Error> {
+    fn try_from(wire: RawHttpRequest) -> Result<Self, Self::Error> {
         Self::validate(wire.method, wire.url, wire.session)
     }
 }
@@ -868,8 +1617,11 @@ impl HttpRuleTarget {
         let method = HttpMethodMatcher::from_methods(&rule.methods)?;
         let NormalizedRuleUrl { url, port } =
             HttpRule::normalize_url_and_port(&rule.url, Some(rule.port))?;
-        let parsed = HttpUrl::parse_pattern(&url)?;
+        let mut parsed = HttpUrl::parse_pattern(&url)?;
         let effective = if port.get() == parsed.scheme.default_port() {
+            parsed
+        } else if !parsed.has_pattern() {
+            parsed.authority.port = port;
             parsed
         } else {
             HttpUrl::parse_pattern(&inject_rule_port(&url, port)?)?
@@ -884,6 +1636,56 @@ impl HttpRuleTarget {
     #[must_use]
     pub fn matches(&self, request: &HttpRequest) -> bool {
         self.method.matches(&request.method) && self.url.matches(&request.url)
+    }
+
+    /// Return whether this target matches a borrowed parsed HTTP request.
+    #[must_use]
+    pub fn matches_ref(&self, request: &ParsedHttpRequestRef<'_>) -> bool {
+        let method_ok = match &self.method {
+            HttpMethodMatcher::Exact(method) => method.as_str() == request.method.as_str(),
+            HttpMethodMatcher::AnyOf(methods) => methods
+                .iter()
+                .any(|method| method.as_str() == request.method.as_str()),
+            HttpMethodMatcher::All => true,
+        };
+        if !method_ok {
+            return false;
+        }
+        if let Some(pattern) = &self.url.pattern {
+            if let Some(buf) = agent_sandbox_sysutil::StackBuf::<512>::try_fmt(format_args!(
+                "{}",
+                DisplayParsedUrl(request)
+            )) && let Ok(displayed) = buf.as_str()
+            {
+                return pattern.matcher.is_match(displayed);
+            }
+            return pattern
+                .matcher
+                .is_match(format!("{}", DisplayParsedUrl(request)));
+        }
+
+        if self.url.scheme != request.scheme || self.url.authority.port != request.port {
+            return false;
+        }
+        let host_ok = match (&self.url.authority.host, &request.host) {
+            (HttpHost::Ip(a), HttpHostRef::Ip(b)) => a == b,
+            (HttpHost::Dns(a), HttpHostRef::Dns(b)) => a.as_ref() == b.as_ref(),
+            _ => false,
+        };
+        if !host_ok {
+            return false;
+        }
+        match (&self.url.target, &request.target) {
+            (HttpTarget::Asterisk, HttpTargetRef::Asterisk) => true,
+            (HttpTarget::Path(rule), HttpTargetRef::Path(req_path)) => {
+                rule.as_str() == "/"
+                    || rule.as_str() == req_path.as_ref()
+                    || req_path
+                        .strip_prefix(rule.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+            _ => false,
+        }
     }
 
     /// Return whether this target covers every request covered by `other`.
@@ -924,7 +1726,7 @@ pub struct HttpRule {
 
     /// Optional human-readable comment associated with the rule.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
+    pub comment: Option<Arc<str>>,
 }
 
 impl Default for HttpRule {
@@ -947,7 +1749,7 @@ struct WireHttpRule {
     #[serde(default)]
     port: Option<NonZeroU16>,
     #[serde(default)]
-    comment: Option<String>,
+    comment: Option<Arc<str>>,
 }
 
 impl TryFrom<WireHttpRule> for HttpRule {
@@ -1003,7 +1805,7 @@ impl HttpRule {
     pub fn new(
         methods: Vec<String>,
         url: impl Into<String>,
-        comment: impl Into<String>,
+        comment: impl Into<Arc<str>>,
     ) -> Result<Self, HttpParseError> {
         let mut url = url.into();
         let port = strip_embedded_port(&mut url, None)?;
@@ -1018,7 +1820,7 @@ impl HttpRule {
     /// Construct a rule from a validated effective URL without re-parsing user
     /// input. Used at production boundaries where `url` is already validated.
     #[must_use]
-    pub fn from_url(methods: Vec<String>, url: &HttpUrl, comment: Option<String>) -> Self {
+    pub fn from_url(methods: Vec<String>, url: &HttpUrl, comment: Option<Arc<str>>) -> Self {
         let port = url.authority.port();
         let mut url = url.to_string();
         if let Ok(RuleAuthoritySpan {
@@ -1340,13 +2142,20 @@ struct PatternToken {
     metacharacter: char,
 }
 
-struct SanitizedPattern {
-    sanitized: String,
+struct SanitizedPattern<'a> {
+    sanitized: Cow<'a, str>,
     tokens: Vec<PatternToken>,
 }
 
-fn replace_pattern_metacharacters(raw: &str) -> SanitizedPattern {
-    let mut sanitized = String::with_capacity(raw.len());
+fn replace_pattern_metacharacters(raw: &str) -> SanitizedPattern<'_> {
+    if !raw.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+        return SanitizedPattern {
+            sanitized: Cow::Borrowed(raw),
+            tokens: Vec::new(),
+        };
+    }
+
+    let mut sanitized: Option<String> = None;
     let mut tokens = Vec::new();
     let mut index = 0usize;
     let span = rule_authority_span(raw).ok();
@@ -1358,26 +2167,45 @@ fn replace_pattern_metacharacters(raw: &str) -> SanitizedPattern {
             .unwrap_or(false);
 
         if in_ipv6_literal || !matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
-            sanitized.push(character);
+            if let Some(buf) = &mut sanitized {
+                buf.push(character);
+            }
             continue;
         }
 
+        let buf = sanitized.get_or_insert_with(|| {
+            let mut s = String::with_capacity(raw.len() + 16);
+            s.push_str(&raw[..position]);
+            s
+        });
+
         let token = loop {
-            let candidate = format!("glob{index}x");
+            let candidate =
+                agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("glob{index}x"));
             index += 1;
-            if !raw.contains(&candidate) {
-                break candidate;
+            if let Some(cand) = candidate
+                && let Ok(cand_str) = cand.as_str()
+                && !raw.contains(cand_str)
+            {
+                break cand_str.to_owned();
+            }
+            let fallback = format!("glob{}x", index - 1);
+            if !raw.contains(&fallback) {
+                break fallback;
             }
         };
 
-        sanitized.push_str(&token);
+        buf.push_str(&token);
         tokens.push(PatternToken {
             token,
             metacharacter: character,
         });
     }
 
-    SanitizedPattern { sanitized, tokens }
+    SanitizedPattern {
+        sanitized: sanitized.map_or(Cow::Borrowed(raw), Cow::Owned),
+        tokens,
+    }
 }
 
 const fn is_method_byte(byte: u8) -> bool {
@@ -1408,8 +2236,18 @@ fn hex_digit(byte: u8) -> Result<u8, HttpParseError> {
         .ok_or(HttpParseError::MalformedEscape)
 }
 
-fn decode_path(raw: &str) -> Result<String, HttpParseError> {
+fn decode_path(raw: &str) -> Result<Cow<'_, str>, HttpParseError> {
     let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') {
+        if bytes
+            .iter()
+            .any(|&byte| byte >= 0x80 || byte.is_ascii_control() || byte == b'\\')
+        {
+            return Err(HttpParseError::InvalidPathByte);
+        }
+        return Ok(Cow::Borrowed(raw));
+    }
+
     let mut out = String::with_capacity(raw.len());
     let mut index = 0;
 
@@ -1441,5 +2279,76 @@ fn decode_path(raw: &str) -> Result<String, HttpParseError> {
         index += 3;
     }
 
-    Ok(out)
+    Ok(Cow::Owned(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_http_path_fast_and_slow_paths() {
+        for (raw, expected) in [
+            ("/", "/"),
+            ("//", "/"),
+            ("/a/", "/a"),
+            ("/a//b", "/a//b"),
+            ("/a/./b", "/a/b"),
+            ("/a/../b", "/b"),
+            ("/a/b", "/a/b"),
+            ("/a/%7Euser", "/a/~user"),
+        ] {
+            assert_eq!(
+                NormalizedHttpPath::parse(raw).unwrap().as_str(),
+                expected,
+                "raw={raw}"
+            );
+        }
+        assert!(NormalizedHttpPath::parse("/a%2Fb").is_err());
+    }
+
+    #[test]
+    fn http_authority_fast_and_fallback_and_ordering() {
+        let ipv4 = HttpAuthority::parse(HttpScheme::Https, "127.0.0.1:8443").unwrap();
+        assert_eq!(ipv4.host(), &HttpHost::Ip("127.0.0.1".parse().unwrap()));
+        assert_eq!(ipv4.port().get(), 8443);
+
+        let ipv6 = HttpAuthority::parse(HttpScheme::Http, "[::1]:8080").unwrap();
+        assert_eq!(ipv6.host(), &HttpHost::Ip("::1".parse().unwrap()));
+        assert_eq!(ipv6.port().get(), 8080);
+
+        let ipv6_default = HttpAuthority::parse(HttpScheme::Https, "[::1]").unwrap();
+        assert_eq!(ipv6_default.port().get(), 443);
+
+        // Legacy WHATWG shorthand IPv4 and punycode go through Url::parse
+        // fallback.
+        let shorthand = HttpAuthority::parse(HttpScheme::Http, "127.1").unwrap();
+        assert_eq!(
+            shorthand.host(),
+            &HttpHost::Ip("127.0.0.1".parse().unwrap())
+        );
+        let idn = HttpAuthority::parse(HttpScheme::Https, "xn--bcher-kva.example").unwrap();
+        assert_eq!(idn.port().get(), 443);
+
+        assert!(HttpAuthority::parse(HttpScheme::Http, "example.com:0").is_err());
+        assert!(HttpAuthority::parse(HttpScheme::Http, "user:pass@example.com").is_err());
+
+        // HttpMethod and NormalizedHttpPath::Root serde round-trip and
+        // ordering.
+        let get = HttpMethod::parse("GET").unwrap();
+        let custom = HttpMethod::parse("MKCOL").unwrap();
+        assert!(get < custom);
+        let json = serde_json::to_string(&get).unwrap();
+        assert_eq!(serde_json::from_str::<HttpMethod>(&json).unwrap(), get);
+
+        let root = NormalizedHttpPath::root();
+        let sub = NormalizedHttpPath::parse("/a").unwrap();
+        assert!(root < sub);
+        let root_url = HttpUrl::from_typed(HttpScheme::Https, ipv4, HttpTarget::Path(root));
+        let root_json = serde_json::to_string(&root_url).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HttpUrl>(&root_json).unwrap(),
+            root_url
+        );
+    }
 }

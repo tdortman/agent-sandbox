@@ -1,21 +1,20 @@
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use agent_sandbox_core::{
     FileAccess, FilesystemRule, FilesystemRuleKey, FilesystemSection, InodeIdentity,
     NetworkRuleKey, Policy, ResolvedRequestContext, ResourceAccess, ResourceKind, SocketAccess,
-    Verdict, contains_glob_syntax, discover_git_project_root, expand_policy_path,
-    host_pattern_matches, normalize_directory_traverse_access, normalize_host, rpc::RpcReply,
-    with_canonical_memo,
+    Verdict, contains_glob_syntax, discover_git_project_root, expanded_policy_path,
+    host_pattern_matches, normalize_host_cow, rpc::RpcReply, with_canonical_memo,
 };
 
 use super::{
     ContextKey,
-    types::{DenyCacheEntry, DenyFingerprint, DenyInodeCache, PolicyDecisionState, PolicyStore},
+    types::{DenyFingerprint, DenyInodeCache, FileAccessMask, PolicyDecisionState, PolicyStore},
 };
 
 /// Upper bound on files indexed by the deny inode cache across all deny
@@ -68,10 +67,27 @@ impl PolicyStore {
         port: u16,
         ctx: &ResolvedRequestContext,
     ) -> bool {
-        self.policy_denied_normalized(&normalize_host(host), port, ctx)
+        self.policy_denied_normalized(&normalize_host_cow(host), port, ctx)
     }
 
-    /// [`Self::policy_denied`] for a `host` that [`normalize_host`] already
+    /// Check whether a merged policy denies `host:port` without re-fetching
+    /// the policy snapshot or allocating a normalized copy.
+    pub(crate) fn policy_denied_in(
+        merged: &agent_sandbox_core::Policy,
+        host: &str,
+        port: u16,
+    ) -> bool {
+        let host = normalize_host_cow(host);
+        merged.custody_failed
+            || merged
+                .network
+                .direct
+                .deny
+                .iter()
+                .any(|rule| host_pattern_matches(&rule.host, &host) && rule.port == port)
+    }
+
+    /// [`Self::policy_denied`] for a `host` that `normalize_host_cow` already
     /// returned.
     pub(crate) fn policy_denied_normalized(
         &self,
@@ -105,6 +121,26 @@ impl PolicyStore {
     }
 }
 
+/// Candidate project roots for matching project-relative allow rules without
+/// allocating a `Vec` for at most two roots.
+pub(super) struct AllowRoots<'a> {
+    primary: Option<Cow<'a, Path>>,
+    secondary: Option<PathBuf>,
+}
+
+impl AllowRoots<'_> {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.secondary.is_none()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Path> {
+        self.primary
+            .as_deref()
+            .into_iter()
+            .chain(self.secondary.as_deref())
+    }
+}
+
 /// Candidate project roots for matching project-relative allow rules.
 ///
 /// Includes the resolved sandbox context root and, when the requested path lies
@@ -113,24 +149,15 @@ impl PolicyStore {
 pub(super) fn project_roots_for_allow<'a>(
     ctx_root: Option<&'a Path>,
     path: &Path,
-) -> Vec<Cow<'a, Path>> {
-    let mut roots: Vec<Cow<'a, Path>> = Vec::new();
+) -> AllowRoots<'a> {
+    let primary = ctx_root
+        .filter(|root| !root.as_os_str().is_empty())
+        .map(Cow::Borrowed);
+    let secondary = discover_git_project_root(path).filter(|git_root| {
+        !git_root.as_os_str().is_empty() && primary.as_deref() != Some(git_root.as_path())
+    });
 
-    let mut push = |root: Cow<'a, Path>| {
-        if !root.as_os_str().is_empty() && !roots.contains(&root) {
-            roots.push(root);
-        }
-    };
-
-    if let Some(pr) = ctx_root {
-        push(Cow::Borrowed(pr));
-    }
-
-    if let Some(git_root) = discover_git_project_root(path) {
-        push(Cow::Owned(git_root));
-    }
-
-    roots
+    AllowRoots { primary, secondary }
 }
 
 pub(super) fn filesystem_rules_match_allow(
@@ -149,7 +176,7 @@ pub(super) fn filesystem_rules_match_allow(
         roots.iter().any(|root| {
             rules
                 .iter()
-                .any(|rule| rule.matches(path, access, Some(&**root)))
+                .any(|rule| rule.matches(path, access, Some(root)))
         })
     })
 }
@@ -181,11 +208,13 @@ impl PolicyStore {
                 filesystem: custody_unavailable(),
             };
         }
-        let fingerprint = Self::blocking(|| {
-            Self::deny_fingerprint(&merged, ctx.paths.home(), ctx.paths.project_root())
-        });
         let denied_inodes = self
-            .with_deny_inode_cache(fingerprint, |cache| cache.inodes.keys().copied().collect())
+            .with_matching_deny_inode_cache(
+                &merged,
+                ctx.paths.home(),
+                ctx.paths.project_root(),
+                |cache| cache.inodes.keys().copied().collect(),
+            )
             .await;
         let mut filesystem = Cow::Borrowed(&merged.filesystem);
         self.append_session_filesystem(&mut filesystem, &*self.inner.lock().await, ctx);
@@ -227,8 +256,8 @@ impl PolicyStore {
             Self::deciding_ui_session_ids(&inner.ui_clients, &inner.ui_context_by_session, ctx);
         let decided = |buckets: &HashMap<String, HashSet<FilesystemRuleKey>>| -> BTreeSet<_> {
             session_ids
-                .iter()
-                .filter_map(|id| buckets.get(*id))
+                .clone()
+                .filter_map(|id| buckets.get(id))
                 .flatten()
                 .map(|entry| FilesystemRule::new(entry.path.clone(), entry.access, ""))
                 .collect()
@@ -263,32 +292,6 @@ impl PolicyStore {
                     && other.cgroup.as_ref() == Some(cgroup)
             })
         })
-    }
-
-    pub(crate) async fn filesystem_policy_denied(
-        &self,
-        path: &Path,
-        access: FileAccess,
-        ctx: &ResolvedRequestContext,
-    ) -> bool {
-        let access = normalize_directory_traverse_access(path, access);
-        let project_root = ctx.paths.project_root();
-        let merged = self.merged_for_worker(ctx);
-        let home = ctx.paths.home();
-
-        let path_match = merged
-            .filesystem
-            .deny
-            .iter()
-            .any(|rule| rule.matches(path, access, project_root));
-
-        if path_match {
-            return true;
-        }
-
-        let fingerprint = Self::deny_fingerprint(&merged, home, project_root);
-        self.deny_inode_denied(InodeIdentity::of_entry(path), access, fingerprint)
-            .await
     }
 
     pub(crate) async fn static_filesystem_allowed(
@@ -335,24 +338,102 @@ impl PolicyStore {
             .insert(session_id.to_owned(), rules);
     }
 
-    /// Whether the file `identity` names is one a deny rule of `fingerprint`
-    /// covers.
-    pub(super) async fn deny_inode_denied(
-        &self,
-        identity: Option<InodeIdentity>,
-        access: FileAccess,
-        fingerprint: Vec<DenyFingerprint>,
+    /// Check `cache` against the concrete deny rules of `merged` without
+    /// allocating a fingerprint vector or path copies when paths are canonical.
+    pub(super) fn fingerprint_matches(
+        cache: &DenyInodeCache,
+        merged: &Policy,
+        home: Option<&Path>,
+        project_root: Option<&Path>,
     ) -> bool {
-        self.with_deny_inode_cache(fingerprint, |cache| {
-            identity.is_some_and(|identity| Self::is_denied_by_inode(identity, access, cache))
-        })
-        .await
+        let fs_rules = merged
+            .filesystem
+            .deny
+            .iter()
+            .map(|r| (r.path.as_path(), r.access));
+        let res_rules = merged
+            .resources
+            .deny
+            .iter()
+            .map(|r| (r.path.as_path(), FileAccess::All));
+
+        let mut expected = cache.fingerprint.iter();
+        for (path, access) in fs_rules.chain(res_rules) {
+            let expanded = expanded_policy_path(path, home, project_root);
+            if contains_glob_syntax(&expanded.to_string_lossy()) {
+                continue;
+            }
+            let Some(entry) = expected.next() else {
+                return false;
+            };
+            if entry.access != access || entry.path.as_path() != expanded.as_ref() {
+                return false;
+            }
+            let mtime = std::fs::metadata(expanded.as_ref())
+                .and_then(|m| m.modified())
+                .ok();
+            if entry.mtime != mtime {
+                return false;
+            }
+        }
+        expected.next().is_none()
+    }
+
+    /// Snapshot the up-to-4 cached deny inode tables without holding `inner`
+    /// across disk stats.
+    pub(super) async fn snapshot_deny_inode_caches(
+        &self,
+    ) -> [Option<Arc<DenyInodeCache>>; DENY_INODE_CACHES] {
+        let inner = self.inner.lock().await;
+        let mut out: [Option<Arc<DenyInodeCache>>; DENY_INODE_CACHES] = Default::default();
+        for (slot, cache) in out.iter_mut().zip(inner.deny_inode_caches.iter()) {
+            *slot = Some(Arc::clone(cache));
+        }
+        drop(inner);
+        out
+    }
+
+    /// Find a cached deny inode table matching `merged`, checking in place
+    /// inside `Self::blocking` and rebuilding only on a miss.
+    pub(super) async fn with_matching_deny_inode_cache<T>(
+        &self,
+        merged: &Policy,
+        home: Option<&Path>,
+        project_root: Option<&Path>,
+        f: impl FnOnce(&DenyInodeCache) -> T,
+    ) -> T {
+        let caches = self.snapshot_deny_inode_caches().await;
+        let hit = Self::blocking(|| {
+            caches.iter().enumerate().find_map(|(index, cache)| {
+                let cache = cache.as_ref()?;
+                Self::fingerprint_matches(cache, merged, home, project_root)
+                    .then(|| (index, Arc::clone(cache)))
+            })
+        });
+
+        if let Some((position, cache)) = hit {
+            if position > 0 {
+                let mut inner = self.inner.lock().await;
+                if let Some(live_pos) = inner
+                    .deny_inode_caches
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(entry, &cache))
+                    && live_pos > 0
+                {
+                    inner.deny_inode_caches[..=live_pos].rotate_right(1);
+                }
+            }
+            return f(&cache);
+        }
+
+        let fingerprint = Self::blocking(|| Self::deny_fingerprint(merged, home, project_root));
+        self.with_deny_inode_cache(fingerprint, f).await
     }
 
     /// Run `f` on the deny inode cache built for `fingerprint`. Rebuilds run
     /// under the single-flight guard, which `f` also holds, so a concurrent
     /// rebuild for another sandbox cannot swap the cache underneath it.
-    async fn with_deny_inode_cache<T>(
+    pub(super) async fn with_deny_inode_cache<T>(
         &self,
         fingerprint: Vec<DenyFingerprint>,
         f: impl FnOnce(&DenyInodeCache) -> T,
@@ -370,38 +451,48 @@ impl PolicyStore {
                 inner.deny_inode_caches[..=position].rotate_right(1);
             }
 
-            drop(inner);
-            hit.is_some()
+            inner
+                .deny_inode_caches
+                .first()
+                .filter(|_| hit.is_some())
+                .map(Arc::clone)
         };
 
-        if !cached {
-            // The walk can hit disk for a long time; keep it off the
-            // async runtime so other requests stay responsive.
+        if let Some(cache) = cached {
+            return f(&cache);
+        }
+
+        // The walk can hit disk for a long time; keep it off the
+        // async runtime so other requests stay responsive.
+        let rebuilt =
             match tokio::task::spawn_blocking(move || Self::rebuild_deny_inode_cache(fingerprint))
                 .await
             {
                 Ok(new_cache) => {
+                    let arc = Arc::new(new_cache);
                     let mut inner = self.inner.lock().await;
-                    inner.deny_inode_caches.insert(0, new_cache);
+                    inner.deny_inode_caches.insert(0, Arc::clone(&arc));
                     inner.deny_inode_caches.truncate(DENY_INODE_CACHES);
+                    drop(inner);
+                    Some(arc)
                 }
 
                 Err(err) => {
                     tracing::error!(error = %err, "deny inode cache rebuild panicked");
+                    None
                 }
-            }
-        }
+            };
 
-        let inner = self.inner.lock().await;
-        match inner.deny_inode_caches.first() {
-            Some(cache) => f(cache),
-            None => f(&DenyInodeCache::default()),
+        if let Some(cache) = rebuilt {
+            f(&cache)
+        } else {
+            f(&DenyInodeCache::default())
         }
     }
 
     /// Compute a fingerprint for the deny rules: one `DenyFingerprint` per
-    /// concrete (non-glob) deny rule path. When this changes the inode
-    /// cache must be rebuilt.
+    /// concrete (non-glob) deny rule path in deterministic rule order. When
+    /// this changes the inode cache must be rebuilt.
     pub(super) fn deny_fingerprint(
         merged: &Policy,
         home: Option<&Path>,
@@ -418,24 +509,23 @@ impl PolicyStore {
             .iter()
             .map(|r| (r.path.as_path(), FileAccess::All));
 
-        let mut fps: Vec<DenyFingerprint> = fs_rules
+        fs_rules
             .chain(res_rules)
             .filter_map(|(path, access)| {
-                let expanded = expand_policy_path(path, home, project_root);
+                let expanded = expanded_policy_path(path, home, project_root);
                 if contains_glob_syntax(&expanded.to_string_lossy()) {
                     return None;
                 }
-                let mtime = std::fs::metadata(&expanded).and_then(|m| m.modified()).ok();
+                let mtime = std::fs::metadata(expanded.as_ref())
+                    .and_then(|m| m.modified())
+                    .ok();
                 Some(DenyFingerprint {
-                    path: expanded,
+                    path: expanded.into_owned(),
                     access,
                     mtime,
                 })
             })
-            .collect();
-
-        fps.sort_by(|a, b| a.path.cmp(&b.path));
-        fps
+            .collect()
     }
 
     fn fingerprint_changed(cache: &DenyInodeCache, fingerprint: &[DenyFingerprint]) -> bool {
@@ -452,7 +542,7 @@ impl PolicyStore {
     /// so hardlinks to files inside a denied directory are caught by inode
     /// comparison regardless of the path the tracee used.
     fn rebuild_deny_inode_cache(fingerprint: Vec<DenyFingerprint>) -> DenyInodeCache {
-        let mut inodes: HashMap<InodeIdentity, Vec<DenyCacheEntry>> = HashMap::new();
+        let mut inodes: HashMap<InodeIdentity, FileAccessMask> = HashMap::new();
         let mut budget = MAX_DENY_INODE_ENTRIES;
 
         for entry in &fingerprint {
@@ -482,11 +572,11 @@ impl PolicyStore {
                          (path-based deny rules still apply)"
                     );
                 }
-            } else if let Some(identity) = InodeIdentity::from_path(&entry.path) {
-                inodes.entry(identity).or_default().push(DenyCacheEntry {
-                    path: entry.path.clone(),
-                    access: entry.access,
-                });
+            } else {
+                inodes
+                    .entry(InodeIdentity::from_metadata(&meta))
+                    .or_default()
+                    .insert(entry.access);
             }
         }
 
@@ -510,7 +600,7 @@ impl PolicyStore {
     fn walk_dir_inodes(
         dir: &Path,
         access: FileAccess,
-        inodes: &mut HashMap<InodeIdentity, Vec<DenyCacheEntry>>,
+        inodes: &mut HashMap<InodeIdentity, FileAccessMask>,
         visited_dirs: &mut HashSet<InodeIdentity>,
         budget: &mut usize,
     ) -> bool {
@@ -538,26 +628,28 @@ impl PolicyStore {
                 continue;
             };
             let entry_path = entry.path();
-            if file_type.is_dir()
-                || (std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir()))
-            {
+            if file_type.is_dir() {
                 if !Self::walk_dir_inodes(&entry_path, access, inodes, visited_dirs, budget) {
                     return false;
                 }
                 continue;
             }
-            if std::fs::metadata(&entry_path).is_err() {
+            let Ok(meta) = std::fs::metadata(&entry_path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if !Self::walk_dir_inodes(&entry_path, access, inodes, visited_dirs, budget) {
+                    return false;
+                }
                 continue;
             }
 
             *budget -= 1;
 
-            if let Some(identity) = InodeIdentity::from_path(&entry_path) {
-                inodes.entry(identity).or_default().push(DenyCacheEntry {
-                    path: entry_path,
-                    access,
-                });
-            }
+            inodes
+                .entry(InodeIdentity::from_metadata(&meta))
+                .or_default()
+                .insert(access);
         }
 
         true
@@ -567,7 +659,7 @@ impl PolicyStore {
     /// matches any deny rule target, including files inside denied
     /// directories. Only denies if the deny rule's access covers the
     /// requested access.
-    fn is_denied_by_inode(
+    pub(super) fn is_denied_by_inode(
         identity: InodeIdentity,
         access: FileAccess,
         cache: &DenyInodeCache,
@@ -575,7 +667,7 @@ impl PolicyStore {
         cache
             .inodes
             .get(&identity)
-            .is_some_and(|entries| entries.iter().any(|e| e.access.covers(access)))
+            .is_some_and(|mask| mask.covers(access))
     }
 }
 
@@ -639,17 +731,6 @@ fn is_protected_host_ipc_socket(kind: ResourceKind, path: &Path, access: Resourc
 }
 
 impl PolicyStore {
-    pub(crate) async fn resource_policy_denied(
-        &self,
-        kind: ResourceKind,
-        path: &Path,
-        access: ResourceAccess,
-        ctx: &ResolvedRequestContext,
-    ) -> bool {
-        self.resource_denied_by(&self.merged_for_worker(ctx), kind, path, access, ctx)
-            .await
-    }
-
     /// Whether `merged` denies a resource request, by rule or by inode.
     pub(super) async fn resource_denied_by(
         &self,
@@ -681,9 +762,10 @@ impl PolicyStore {
 
         // Hardlink defense: check if the request path's inode matches any
         // resource deny rule target.
-        let fingerprint = Self::deny_fingerprint(merged, home, project_root);
-
-        self.deny_inode_denied(InodeIdentity::from_path(path), FileAccess::All, fingerprint)
-            .await
+        let identity = InodeIdentity::from_path(path);
+        self.with_matching_deny_inode_cache(merged, home, project_root, |cache| {
+            identity.is_some_and(|id| Self::is_denied_by_inode(id, FileAccess::All, cache))
+        })
+        .await
     }
 }

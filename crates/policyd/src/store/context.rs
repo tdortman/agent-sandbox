@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -39,6 +39,12 @@ const STORE_POLICY_COPY_GLOBS: [&str; 3] = [
     "/nix/store/**/agent-sandbox/{policy.json,packages,packages/**}",
     "/nix/store/*/.git{,/**}",
 ];
+
+static STORE_POLICY_COPY_PATHS: OnceLock<[PathBuf; 3]> = OnceLock::new();
+
+fn store_policy_copy_paths() -> &'static [PathBuf; 3] {
+    STORE_POLICY_COPY_PATHS.get_or_init(|| STORE_POLICY_COPY_GLOBS.map(PathBuf::from))
+}
 
 /// Distinct contexts whose merged policy is kept before the cache is cleared.
 const MERGED_CACHE_CAP: usize = 64;
@@ -99,12 +105,47 @@ struct LayerStamp {
     stamp: PolicyStamp,
 }
 
+/// Pre-compiled HTTP rule stored alongside a cached merged policy.
+pub(super) struct CompiledHttpRule {
+    pub(super) target: Arc<agent_sandbox_core::HttpRuleTarget>,
+    pub(super) comment: Option<Arc<str>>,
+}
+
+fn compile_http_rules(rules: &[agent_sandbox_core::HttpRule]) -> Box<[CompiledHttpRule]> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let target = rule.target().ok()?;
+            Some(CompiledHttpRule {
+                target,
+                comment: rule.comment.as_deref().map(Arc::from),
+            })
+        })
+        .collect()
+}
+
 /// A merged policy with the layer files it was built from.
-struct MergedEntry {
+pub(super) struct MergedEntry {
     /// When the layer sources were resolved.
     built: Instant,
     layers: Vec<LayerStamp>,
-    merged: Arc<Policy>,
+    pub(super) merged: Arc<Policy>,
+    pub(super) http_allow: Box<[CompiledHttpRule]>,
+    pub(super) http_deny: Box<[CompiledHttpRule]>,
+}
+
+impl MergedEntry {
+    fn new(built: Instant, layers: Vec<LayerStamp>, merged: Arc<Policy>) -> Self {
+        let http_allow = compile_http_rules(&merged.network.http.allow);
+        let http_deny = compile_http_rules(&merged.network.http.deny);
+        Self {
+            built,
+            layers,
+            merged,
+            http_allow,
+            http_deny,
+        }
+    }
 }
 
 /// A merge and the stamps of its layers, `None` when a layer cannot be
@@ -125,7 +166,7 @@ pub(super) struct MergedPolicyCache {
 }
 
 impl MergedPolicyCache {
-    fn current(&self, key: &MergedKey<'_>) -> Option<Arc<Policy>> {
+    fn current(&self, key: &MergedKey<'_>) -> Option<Arc<MergedEntry>> {
         let entry = lock_unpoisoned(&self.entries).get(key).cloned()?;
 
         (entry.built.elapsed() < POLICY_CACHE_TTL
@@ -133,7 +174,7 @@ impl MergedPolicyCache {
                 .layers
                 .iter()
                 .all(|layer| layer.stamp.is_current(&layer.path)))
-        .then(|| Arc::clone(&entry.merged))
+        .then_some(entry)
     }
 
     /// Forget every merge: something no layer stamp shows changed.
@@ -151,7 +192,7 @@ impl MergedPolicyCache {
 
     /// Keep `entry` for `key`. Returns whether an earlier merge for `key`
     /// may have differed: it did, or it was dropped with a full cache.
-    fn store(&self, epoch: u64, key: MergedKey<'static>, entry: MergedEntry) -> bool {
+    fn store(&self, epoch: u64, key: MergedKey<'static>, entry: Arc<MergedEntry>) -> bool {
         let mut entries = lock_unpoisoned(&self.entries);
         if self.epoch() != epoch {
             return true;
@@ -166,7 +207,7 @@ impl MergedPolicyCache {
 
         cleared
             || entries
-                .insert(key, Arc::new(entry))
+                .insert(key, entry)
                 .is_some_and(|previous| previous.merged != merged)
     }
 }
@@ -178,7 +219,7 @@ const HOME_CACHE_TTL: std::time::Duration = POLICY_CACHE_TTL;
 /// A passwd home and when it was read.
 struct HomeEntry {
     read: Instant,
-    home: Option<PathBuf>,
+    home: Option<Arc<Path>>,
 }
 
 /// Passwd homes by uid.
@@ -438,7 +479,7 @@ impl PolicyStore {
         let mut resolved = self.resolve_from_peer(ctx, peer);
 
         if resolved.sandbox_session_id.is_none() {
-            resolved.sandbox_session_id = ctx.sandbox_session_id.as_deref().map(str::to_owned);
+            resolved.sandbox_session_id = ctx.sandbox_session_id.as_deref().map(Arc::from);
         }
 
         resolved
@@ -565,7 +606,7 @@ impl PolicyStore {
             // The paths of a context that names a process may have been read
             // from that process, so the passwd home wins and an attributed
             // session's registered project root wins over any claimed one.
-            let home = passwd_home.or_else(|| claimed.home.map(Path::to_path_buf));
+            let home = passwd_home.or_else(|| claimed.home.map(Arc::from));
 
             let registered_root = attribution
                 .evidence
@@ -580,28 +621,32 @@ impl PolicyStore {
                     })
                 });
 
-            let project_root = registered_root.or_else(|| {
-                attribution
-                    .evidence
-                    .and_then(|_| claimed.project_root.map(Path::to_path_buf))
-            });
+            let project_root = registered_root
+                .or_else(|| {
+                    attribution
+                        .evidence
+                        .and_then(|_| claimed.project_root.map(Path::to_path_buf))
+                })
+                .map(|p| Arc::from(p.into_boxed_path()));
             // A claimed directory is the one the sandbox was launched in, so
             // it stands only for a process that cannot be read.
-            let cwd = process_cwd(pid).or_else(|| claimed.cwd.map(Path::to_path_buf));
-            SandboxPaths::from_wire(cwd, home, project_root)
+            let cwd = process_cwd(pid)
+                .or_else(|| claimed.cwd.map(Path::to_path_buf))
+                .map(|p| Arc::from(p.into_boxed_path()));
+            SandboxPaths::from_shared(cwd, home, project_root)
         } else {
-            SandboxPaths::from_wire(
-                claimed.cwd.map(Path::to_path_buf),
-                claimed.home.map(Path::to_path_buf).or(passwd_home),
-                claimed.project_root.map(Path::to_path_buf),
+            SandboxPaths::from_shared(
+                claimed.cwd.map(Arc::from),
+                claimed.home.map(Arc::from).or(passwd_home),
+                claimed.project_root.map(Arc::from),
             )
         };
 
         ResolvedRequestContext {
             paths,
             ids: ProcessIds::from_options(pid, uid),
-            sandbox_session_id: attribution.session_id,
-            package: attribution.package,
+            sandbox_session_id: attribution.session_id.map(Arc::from),
+            package: attribution.package.map(Arc::from),
         }
     }
 
@@ -642,15 +687,22 @@ impl PolicyStore {
         let home = self.home_for_uid(peer.uid);
 
         ResolvedRequestContext {
-            paths: SandboxPaths::from_wire(resolved.paths.cwd, home, resolved.paths.project_root),
+            paths: SandboxPaths::from_shared(
+                resolved.paths.cwd.map(|p| Arc::from(p.into_boxed_path())),
+                home,
+                resolved
+                    .paths
+                    .project_root
+                    .map(|p| Arc::from(p.into_boxed_path())),
+            ),
             ids: ProcessIds::from_options(resolved.verified_pid, Some(peer.uid)),
-            sandbox_session_id: resolved.attribution.session_id,
-            package: resolved.attribution.package,
+            sandbox_session_id: resolved.attribution.session_id.map(Arc::from),
+            package: resolved.attribution.package.map(Arc::from),
         }
     }
 
     /// The passwd home of `uid`, reread once [`HOME_CACHE_TTL`] has passed.
-    fn home_for_uid(&self, uid: u32) -> Option<PathBuf> {
+    fn home_for_uid(&self, uid: u32) -> Option<Arc<Path>> {
         let mut homes = lock_unpoisoned(&self.home_cache.homes);
 
         if let Some(entry) = homes.get(&uid)
@@ -659,7 +711,7 @@ impl PolicyStore {
             return entry.home.clone();
         }
 
-        let home = home_from_uid(Some(uid)).map(PathBuf::from);
+        let home: Option<Arc<Path>> = home_from_uid(Some(uid)).map(|s| Arc::from(Path::new(&s)));
         homes.insert(uid, HomeEntry {
             read: Instant::now(),
             home: home.clone(),
@@ -692,6 +744,10 @@ impl PolicyStore {
     /// would return and [`POLICY_CACHE_TTL`] has not passed since the sources
     /// were resolved.
     pub fn merged_for(&self, ctx: &ResolvedRequestContext) -> Arc<Policy> {
+        Arc::clone(&self.merged_entry_for(ctx).merged)
+    }
+
+    pub(super) fn merged_entry_for(&self, ctx: &ResolvedRequestContext) -> Arc<MergedEntry> {
         let key = MergedKey {
             uid: ctx.ids.uid(),
             home: ctx.paths.home().map(Cow::Borrowed),
@@ -699,8 +755,8 @@ impl PolicyStore {
             package: ctx.package.as_deref().map(Cow::Borrowed),
         };
 
-        if let Some(merged) = self.merged_cache.current(&key) {
-            return merged;
+        if let Some(entry) = self.merged_cache.current(&key) {
+            return entry;
         }
 
         let epoch = self.merged_cache.epoch();
@@ -711,19 +767,18 @@ impl PolicyStore {
         // A context whose layers resolve to other files than before (a
         // retargeted project policy link) merges differently without any
         // file changing, so the merge itself is compared.
-        if let Some(layers) = layers
-            && self
+        if let Some(layers) = layers {
+            let entry = Arc::new(MergedEntry::new(Instant::now(), layers, merged));
+            if self
                 .merged_cache
-                .store(epoch, key.into_owned(), MergedEntry {
-                    built: Instant::now(),
-                    layers,
-                    merged: Arc::clone(&merged),
-                })
-        {
-            self.decision_generation.bump();
+                .store(epoch, key.into_owned(), Arc::clone(&entry))
+            {
+                self.decision_generation.bump();
+            }
+            return entry;
         }
 
-        merged
+        Arc::new(MergedEntry::new(Instant::now(), Vec::new(), merged))
     }
 
     /// Move the decision generation when a policy file changed since the
@@ -817,7 +872,7 @@ impl PolicyStore {
 
         self.publish_policy_changes();
 
-        let mut merged = merge_layers(&layers);
+        let mut merged = std::sync::Arc::unwrap_or_clone(merge_layers(&layers));
         withheld.apply_denies(&mut merged);
 
         if super::remote::enabled() {
@@ -843,8 +898,8 @@ impl PolicyStore {
 
         let trusted_root = project_root_path.and_then(|r| trusted_project_policy_path(r).ok());
         let exports = [self.args.export_json.clone()];
-        let store_copies = STORE_POLICY_COPY_GLOBS.iter().map(PathBuf::from);
-        let session_exports = self.session_export_dir();
+        let store_copies = store_policy_copy_paths().iter().cloned();
+        let session_exports = self.session_export_dir().map(Path::to_path_buf);
         let policy_files: Vec<PathBuf> = [0, 3, 1, 2, 5]
             .into_iter()
             .filter_map(|i| sources[i].take())
@@ -1035,16 +1090,32 @@ impl PolicyStore {
             .map(|entry| entry.path.clone());
 
         let home_extension = home_path.map(|home| {
-            home.join(".config")
-                .join("agent-sandbox")
-                .join("packages")
-                .join(format!("{package}.json"))
+            let mut path = PathBuf::with_capacity(
+                home.as_os_str().len()
+                    + "/.config/agent-sandbox/packages/".len()
+                    + package.len()
+                    + 5,
+            );
+            path.push(home);
+            path.push(".config/agent-sandbox/packages");
+            let mut file = path.into_os_string();
+            file.push("/");
+            file.push(package);
+            file.push(".json");
+            PathBuf::from(file)
         });
 
         let project = project_root_path.map(|root| {
-            root.join(".agent-sandbox")
-                .join("packages")
-                .join(format!("{package}.json"))
+            let mut path = PathBuf::with_capacity(
+                root.as_os_str().len() + "/.agent-sandbox/packages/".len() + package.len() + 5,
+            );
+            path.push(root);
+            path.push(".agent-sandbox/packages");
+            let mut file = path.into_os_string();
+            file.push("/");
+            file.push(package);
+            file.push(".json");
+            PathBuf::from(file)
         });
 
         PackageLayerPaths {
@@ -1058,6 +1129,12 @@ impl PolicyStore {
     /// runtime.
     pub(crate) fn merged_for_worker(&self, ctx: &ResolvedRequestContext) -> Arc<Policy> {
         Self::blocking(|| self.merged_for(ctx))
+    }
+
+    /// Load cached merged policy entry (including pre-compiled HTTP rules)
+    /// from async handlers without blocking the Tokio runtime.
+    pub(super) fn merged_entry_for_worker(&self, ctx: &ResolvedRequestContext) -> Arc<MergedEntry> {
+        Self::blocking(|| self.merged_entry_for(ctx))
     }
 
     /// Run filesystem-heavy policy work from async handlers without blocking
@@ -1089,10 +1166,9 @@ impl PolicyStore {
 
         let merged = self.merged_for(&ctx);
 
-        atomic_write_text(
-            &self.args.export_json,
-            &(agent_sandbox_core::merge_policy::policy_json(&merged)? + "\n"),
-        )?;
+        let mut json = agent_sandbox_core::merge_policy::policy_json(&merged)?;
+        json.push('\n');
+        atomic_write_text(&self.args.export_json, &json)?;
 
         self.export_session_filesystems();
 
@@ -1144,7 +1220,17 @@ fn sandbox_top_process(launcher: u32, pid: u32) -> Option<u32> {
 /// everything after the last `)`. The state field is then skipped, and the
 /// next field is the parent pid.
 pub(super) fn read_proc_ppid(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let path_buf = agent_sandbox_core::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/stat"))?;
+    let mut raw = [0_u8; 512];
+    let owned;
+    let stat = if let Some(len) =
+        agent_sandbox_core::read_small_file_into(path_buf.as_path(), &mut raw).ok()?
+    {
+        std::str::from_utf8(&raw[..len]).ok()?
+    } else {
+        owned = std::fs::read_to_string(path_buf.as_path()).ok()?;
+        owned.as_str()
+    };
     let end = stat.rfind(')')?;
     let mut fields = stat[end + 1..].split_whitespace();
     fields.next()?;

@@ -24,7 +24,9 @@ pub use self::{
 
 /// Whether brokered remote hosts are enabled on this host.
 pub fn enabled() -> bool {
-    std::env::var_os("AGENT_SANDBOX_REMOTE_HOSTS").is_some_and(|s| s == "1")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("AGENT_SANDBOX_REMOTE_HOSTS").is_some_and(|s| s == "1"))
 }
 
 /// Deduplication key and metadata for a remote approval prompt.
@@ -130,12 +132,12 @@ pub(in crate::store) fn save_remote(
                         .map(|m| m.as_str().to_owned())
                         .collect(),
                     &edited.url,
-                    Some(comment.to_owned()),
+                    Some(std::sync::Arc::from(comment)),
                 ),
                 _ => HttpRule::from_url(
                     vec![request.method.as_str().to_owned()],
                     &request.url,
-                    Some(comment.to_owned()),
+                    Some(std::sync::Arc::from(comment)),
                 ),
             };
             if rule.port.get() == 53 {

@@ -1,17 +1,15 @@
 //! Per-connection read loop and reply framing.
 
-use std::{borrow::Cow, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use agent_sandbox_core::{
-    Heartbeat, ProxyReply, ProxyRequestId, RpcMessage, RpcReply, RpcRequest, parse_rpc_envelope,
+    AttributionToken, HttpRequest, ProxyReply, ProxyRequestId, ResolvedRequestContext, RpcReply,
+    RpcRequest, parse_rpc_envelope,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{
-        UnixStream,
-        unix::{OwnedReadHalf, OwnedWriteHalf},
-    },
-    sync::{Mutex, watch},
+    net::{UnixStream, unix::OwnedReadHalf},
+    sync::{Mutex, oneshot, watch},
     time,
 };
 
@@ -19,7 +17,10 @@ use super::dispatch::SocketRole;
 use crate::{
     error::PolicydError,
     server::ClientPeer,
-    store::{ConnectionBucket, MAX_RPC_LINE_BYTES, PolicyStore, ProxyCheckId, UiClientHandle},
+    store::{
+        BufferedWriter, ConnectionBucket, FastHttpCheck, FastNetworkCheck, MAX_RPC_LINE_BYTES,
+        NetworkCheck, PolicyStore, ProxyCheckId, UiClientHandle,
+    },
 };
 
 /// How often a heartbeat line is written while policyd is still working on a
@@ -35,58 +36,29 @@ const HEARTBEAT_WRITE_LIMIT: Duration = Duration::from_secs(2);
 /// does not stay allocated for as long as the connection lives.
 const RETAINED_LINE_CAPACITY: usize = 8 * 1024;
 
-/// A proxy check detached from its request line, so it can run on a task of
-/// its own.
-struct ProxyCheck {
-    id: ProxyCheckId,
-    request: RpcRequest<'static>,
+/// A proxy check that missed the inline fast path and needs a spawned task
+/// for interactive approval.
+enum DeferredProxyCheck {
+    Http {
+        id: ProxyCheckId,
+        attribution_token: AttributionToken,
+        request: HttpRequest,
+        ctx: Arc<ResolvedRequestContext>,
+        cancel_rx: oneshot::Receiver<()>,
+    },
+    Network {
+        id: ProxyCheckId,
+        flow: NetworkCheck,
+        cancel_rx: oneshot::Receiver<()>,
+        aliases: Vec<String>,
+    },
 }
 
-/// Where one request of a connection runs.
-enum Routed<'a> {
-    /// A check, on its own task.
-    Detached(ProxyCheck),
-    /// Any other request, in the read loop.
-    Inline(RpcRequest<'a>),
-}
-
-fn detach_proxy_check(req: RpcRequest<'_>) -> Routed<'_> {
-    match req {
-        RpcRequest::CheckHttp {
-            proxy_session,
-            request_id,
-            attribution_token,
-            request,
-        } => Routed::Detached(ProxyCheck {
-            id: ProxyCheckId {
-                session: proxy_session,
-                request: request_id,
-            },
-            request: RpcRequest::CheckHttp {
-                proxy_session,
-                request_id,
-                attribution_token,
-                request: Cow::Owned(request.into_owned()),
-            },
-        }),
-        RpcRequest::CheckNetworkFlow {
-            proxy_session,
-            request_id,
-            attribution_token,
-            aliases,
-        } => Routed::Detached(ProxyCheck {
-            id: ProxyCheckId {
-                session: proxy_session,
-                request: request_id,
-            },
-            request: RpcRequest::CheckNetworkFlow {
-                proxy_session,
-                request_id,
-                attribution_token,
-                aliases: Cow::Owned(aliases.into_owned()),
-            },
-        }),
-        other => Routed::Inline(other),
+impl DeferredProxyCheck {
+    const fn id(&self) -> ProxyCheckId {
+        match self {
+            Self::Http { id, .. } | Self::Network { id, .. } => *id,
+        }
     }
 }
 
@@ -101,7 +73,7 @@ pub async fn handle_client(
     if !store.try_acquire_connection(&bucket) {
         let (_reader, writer) = stream.into_split();
         reply(
-            &Mutex::new(writer),
+            &Mutex::new(BufferedWriter::new(writer)),
             &PolicydError::TooManyConnections.into(),
         )
         .await;
@@ -109,10 +81,10 @@ pub async fn handle_client(
     }
 
     let (reader, writer) = stream.into_split();
-    let client = PolicyStore::new_client_handle(Arc::new(Mutex::new(writer)));
+    let client = PolicyStore::new_client_handle(Arc::new(Mutex::new(BufferedWriter::new(writer))));
     let mut reader = BufReader::new(reader);
     let mut read_error = None;
-    let active_checks: Arc<Mutex<Vec<ProxyCheckId>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut active_checks: Option<Arc<Mutex<Vec<ProxyCheckId>>>> = None;
     let mut proxy_session_owner = false;
     let mut line_buffer = Vec::new();
 
@@ -138,7 +110,11 @@ pub async fn handle_client(
         };
 
         if role == SocketRole::Proxy
-            && (proxy_session_owner || !active_checks.lock().await.is_empty())
+            && (proxy_session_owner
+                || match &active_checks {
+                    Some(active) => !active.lock().await.is_empty(),
+                    None => false,
+                })
         {
             break;
         }
@@ -153,24 +129,146 @@ pub async fn handle_client(
         };
 
         let heartbeat = envelope.heartbeat.then_some(HEARTBEAT_INTERVAL);
-        let mut req = envelope.request;
+        let req = envelope.request;
 
         if role == SocketRole::Proxy {
-            req = match detach_proxy_check(req) {
-                Routed::Detached(check) => {
-                    spawn_proxy_check(
-                        store.clone(),
-                        client.clone(),
-                        active_checks.clone(),
-                        peer,
-                        check,
-                        heartbeat,
+            let deferred = match req {
+                RpcRequest::CheckHttp {
+                    proxy_session,
+                    request_id,
+                    attribution_token,
+                    request,
+                } => {
+                    match store
+                        .try_fast_check_http(proxy_session, request_id, attribution_token, &request)
+                        .await
+                    {
+                        Ok(FastHttpCheck::Resolved(res)) => {
+                            let resp = RpcReply::Proxy(ProxyReply::from_reply(
+                                request_id,
+                                RpcReply::HttpCheck(res),
+                            ));
+                            reply(&client.writer, &resp).await;
+                            continue;
+                        }
+                        Err(err) => {
+                            let resp =
+                                RpcReply::Proxy(ProxyReply::from_reply(request_id, err.into()));
+                            reply(&client.writer, &resp).await;
+                            continue;
+                        }
+                        Ok(FastHttpCheck::NeedsPrompt {
+                            ctx,
+                            cancel_rx,
+                            request,
+                        }) => Some(DeferredProxyCheck::Http {
+                            id: ProxyCheckId {
+                                session: proxy_session,
+                                request: request_id,
+                            },
+                            attribution_token,
+                            request,
+                            ctx,
+                            cancel_rx,
+                        }),
+                    }
+                }
+                RpcRequest::CheckNetworkFlow {
+                    proxy_session,
+                    request_id,
+                    attribution_token,
+                    aliases,
+                } => {
+                    match store
+                        .try_fast_check_network_flow(
+                            proxy_session,
+                            request_id,
+                            attribution_token,
+                            &aliases,
+                        )
+                        .await
+                    {
+                        Ok(FastNetworkCheck::Resolved(res)) => {
+                            let resp = RpcReply::Proxy(ProxyReply::from_reply(
+                                request_id,
+                                RpcReply::Check(res),
+                            ));
+                            reply(&client.writer, &resp).await;
+                            continue;
+                        }
+                        Err(err) => {
+                            let resp =
+                                RpcReply::Proxy(ProxyReply::from_reply(request_id, err.into()));
+                            reply(&client.writer, &resp).await;
+                            continue;
+                        }
+                        Ok(FastNetworkCheck::NeedsPrompt { flow, cancel_rx }) => {
+                            Some(DeferredProxyCheck::Network {
+                                id: ProxyCheckId {
+                                    session: proxy_session,
+                                    request: request_id,
+                                },
+                                flow,
+                                cancel_rx,
+                                aliases: aliases.into_owned_vec(),
+                            })
+                        }
+                    }
+                }
+                other => {
+                    let request_id = proxy_request_id(&other);
+                    let is_open_proxy_session = matches!(
+                        &other,
+                        RpcRequest::OpenProxySession | RpcRequest::ResumeProxySession { .. }
+                    );
+                    let frozen_cgroups = matches!(other, RpcRequest::SubscribeFrozenCgroups { .. })
+                        .then(|| store.cgroup_freeze.watch_frozen());
+                    let generation =
+                        matches!(other, RpcRequest::SubscribeDecisionGeneration { .. })
+                            .then(|| store.decision_generation.subscribe());
+                    let is_register = matches!(other, RpcRequest::RegisterUi { .. });
+                    let resp = dispatch_enveloped(
+                        &store, &client, peer, role, request_id, heartbeat, other,
                     )
                     .await;
+                    let register_succeeded = is_register && resp.is_ok();
+                    reply(&client.writer, &resp).await;
+                    if let Some(frozen_cgroups) = frozen_cgroups
+                        && resp.is_ok()
+                    {
+                        publish_changes(&client.writer, &mut reader, frozen_cgroups, |cgroups| {
+                            RpcReply::FrozenCgroups { cgroups }
+                        })
+                        .await;
+                        break;
+                    }
+                    if let Some(generation) = generation
+                        && resp.is_ok()
+                    {
+                        publish_changes(&client.writer, &mut reader, generation, |generation| {
+                            RpcReply::DecisionGeneration { generation }
+                        })
+                        .await;
+                        break;
+                    }
+                    if is_open_proxy_session && resp.is_ok() {
+                        proxy_session_owner = true;
+                    }
+                    if is_register && register_succeeded {
+                        store.settle_covered_pendings().await;
+                        store.flush_pending_to_ui().await;
+                    }
                     continue;
                 }
-                Routed::Inline(req) => req,
             };
+            if let Some(check) = deferred {
+                let checks = active_checks
+                    .get_or_insert_with(|| Arc::new(Mutex::new(Vec::new())))
+                    .clone();
+                spawn_proxy_check(store.clone(), client.clone(), checks, check, heartbeat).await;
+                continue;
+            }
+            continue;
         }
 
         let request_id = proxy_request_id(&req);
@@ -234,12 +332,14 @@ async fn finish_client(
     client: UiClientHandle,
     bucket: ConnectionBucket,
     role: SocketRole,
-    active_checks: Arc<Mutex<Vec<ProxyCheckId>>>,
+    active_checks: Option<Arc<Mutex<Vec<ProxyCheckId>>>>,
     read_error: Option<std::io::Error>,
 ) -> std::io::Result<()> {
-    let active_checks = {
+    let active_checks = if let Some(active_checks) = active_checks {
         let mut active = active_checks.lock().await;
         std::mem::take(&mut *active)
+    } else {
+        Vec::new()
     };
 
     for check in active_checks {
@@ -264,24 +364,53 @@ async fn spawn_proxy_check(
     store: Arc<PolicyStore>,
     client: UiClientHandle,
     active_checks: Arc<Mutex<Vec<ProxyCheckId>>>,
-    peer: ClientPeer,
-    check: ProxyCheck,
+    check: DeferredProxyCheck,
     heartbeat: Option<Duration>,
 ) {
-    let ProxyCheck { id, request } = check;
+    let id = check.id();
     active_checks.lock().await.push(id);
 
     tokio::spawn(async move {
-        let resp = dispatch_enveloped(
-            &store,
-            &client,
-            peer,
-            SocketRole::Proxy,
-            Some(id.request),
-            heartbeat,
-            request,
-        )
+        let resp = with_heartbeats(&client.writer, heartbeat, async {
+            match check {
+                DeferredProxyCheck::Http {
+                    id,
+                    attribution_token,
+                    request,
+                    ctx,
+                    cancel_rx,
+                } => store
+                    .finish_prompt_http_check(
+                        id.session,
+                        id.request,
+                        attribution_token,
+                        request,
+                        ctx,
+                        cancel_rx,
+                    )
+                    .await
+                    .map(RpcReply::HttpCheck),
+                DeferredProxyCheck::Network {
+                    id,
+                    flow,
+                    cancel_rx,
+                    aliases,
+                } => store
+                    .finish_prompt_network_check(id.session, id.request, flow, cancel_rx, aliases)
+                    .await
+                    .map(RpcReply::Check),
+            }
+        })
         .await;
+
+        let resp = match resp {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(error = %err, "policyd dispatch error");
+                err.into()
+            }
+        };
+        let resp = RpcReply::Proxy(ProxyReply::from_reply(id.request, resp));
 
         // Publish completion with the reply. A sequential client may send its
         // next request as soon as it reads this reply, but cannot overtake
@@ -373,7 +502,7 @@ async fn read_line_limited<'a>(
 /// The subscription is not a request in flight: it carries no heartbeats and
 /// has no deadline, however long the value stays the same.
 async fn publish_changes<T: Clone>(
-    writer: &Mutex<OwnedWriteHalf>,
+    writer: &Mutex<BufferedWriter>,
     reader: &mut BufReader<OwnedReadHalf>,
     mut watched: watch::Receiver<T>,
     publication: impl Fn(T) -> RpcReply,
@@ -399,7 +528,7 @@ async fn publish_changes<T: Clone>(
 /// Callers write the reply only after this returns, so no heartbeat can
 /// follow it.
 async fn with_heartbeats<T>(
-    writer: &Mutex<OwnedWriteHalf>,
+    writer: &Mutex<BufferedWriter>,
     interval: Option<Duration>,
     work: impl Future<Output = T>,
 ) -> T {
@@ -415,7 +544,7 @@ async fn with_heartbeats<T>(
         tokio::select! {
             output = &mut work => return output,
             _ = ticker.tick() => {
-                let beat = send(writer, &RpcMessage::Heartbeat(Heartbeat::Alive));
+                let beat = write_static(writer, b"{\"type\":\"heartbeat\"}\n");
 
                 // A client that stopped reading must not hold the request
                 // back: it gets no further heartbeats, and the request runs
@@ -430,35 +559,38 @@ async fn with_heartbeats<T>(
 
 /// Write a reply. [`RpcMessage`] is untagged, so a reply serializes the same
 /// bare as inside its envelope.
-async fn reply(writer: &Mutex<OwnedWriteHalf>, payload: &RpcReply) {
-    write_line(writer, serde_json::to_vec(payload)).await;
+async fn reply(writer: &Mutex<BufferedWriter>, payload: &RpcReply) {
+    write_json_line(writer, payload).await;
 }
 
-async fn send(writer: &Mutex<OwnedWriteHalf>, message: &RpcMessage) {
-    write_line(writer, serde_json::to_vec(message)).await;
-}
-
-/// Write one serialized message and its newline.
-async fn write_line(
-    writer: &Mutex<OwnedWriteHalf>,
-    serialized: Result<Vec<u8>, serde_json::Error>,
-) {
-    let mut line = match serialized {
-        Ok(line) => line,
-        Err(error) => {
-            tracing::error!(%error, "failed to serialize policyd RPC message");
-            return;
-        }
-    };
-    line.push(b'\n');
-
+async fn write_static(writer: &Mutex<BufferedWriter>, bytes: &[u8]) {
     let mut w = writer.lock().await;
-
-    if w.write_all(&line).await.is_err() {
+    if w.half.write_all(bytes).await.is_err() {
         return;
     }
+    let _ = w.half.flush().await;
+    drop(w);
+}
 
-    drop(line);
-    let _ = w.flush().await;
+/// Serialize `payload` into the connection's reusable buffer and write it with
+/// its trailing newline.
+async fn write_json_line(writer: &Mutex<BufferedWriter>, payload: &(impl serde::Serialize + Sync)) {
+    let mut w = writer.lock().await;
+    let buf_writer = &mut *w;
+    buf_writer.buf.clear();
+    if let Err(error) = serde_json::to_writer(&mut buf_writer.buf, payload) {
+        tracing::error!(%error, "failed to serialize policyd RPC message");
+        return;
+    }
+    buf_writer.buf.push(b'\n');
+
+    let write_res = buf_writer.half.write_all(&buf_writer.buf).await;
+    if buf_writer.buf.capacity() > 64 * 1024 {
+        buf_writer.buf.shrink_to(64 * 1024);
+    }
+    if write_res.is_err() {
+        return;
+    }
+    let _ = buf_writer.half.flush().await;
     drop(w);
 }

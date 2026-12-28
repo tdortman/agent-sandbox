@@ -186,11 +186,50 @@ impl FileVersion {
     }
 }
 
-pub fn read_proc_status_field(path: &Path, prefix: &str) -> Option<String> {
-    let status = fs::read_to_string(path.join("status")).ok()?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix(prefix).map(|rest| rest.trim().to_owned()))
+pub fn with_proc_status_field<R>(
+    path: &Path,
+    prefix: &str,
+    on_value: impl FnOnce(&str) -> R,
+) -> Option<R> {
+    use std::io::{BufRead, BufReader};
+
+    let status_path = if let Some(buf) =
+        agent_sandbox_sysutil::StackBuf::<64>::try_fmt(format_args!("{}/status", path.display()))
+    {
+        return with_status_file(buf.as_path(), prefix, on_value);
+    } else {
+        path.join("status")
+    };
+    return with_status_file(&status_path, prefix, on_value);
+
+    fn with_status_file<R>(
+        status_path: &Path,
+        prefix: &str,
+        on_value: impl FnOnce(&str) -> R,
+    ) -> Option<R> {
+        let mut raw = [0_u8; 2048];
+        if let Some(len) =
+            agent_sandbox_sysutil::read_small_file_into(status_path, &mut raw).ok()?
+        {
+            let status = std::str::from_utf8(&raw[..len]).ok()?;
+            return status
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .map(|rest| on_value(rest.trim()));
+        }
+
+        let mut reader = BufReader::new(fs::File::open(status_path).ok()?);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if let Some(rest) = line.trim_end_matches(['\r', '\n']).strip_prefix(prefix) {
+                return Some(on_value(rest.trim()));
+            }
+        }
+    }
 }
 
 pub fn peer_pidfd_exited(fd: impl AsFd) -> io::Result<bool> {

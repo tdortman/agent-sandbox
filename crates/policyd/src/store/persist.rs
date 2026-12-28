@@ -15,7 +15,7 @@ use agent_sandbox_core::{
     ResourceRule, ResourceRuleKey, RuleSection, SecretRule, SecretTarget, SudoRule,
     atomic_write_policy, contract_home_path,
     merge_policy::{load_policy_stamped, validate_policy},
-    normalize_host, trusted_project_policy_path,
+    normalize_host_cow, trusted_project_policy_path,
 };
 
 use super::types::PolicyStore;
@@ -208,12 +208,12 @@ fn same_http_url(rule: &HttpRule, target: &HttpRuleTarget) -> bool {
 
 impl PolicyStore {
     persist_method!(persist_network_rule(host: &str, port: u16) in (label, home) {
-        let host_norm = normalize_host(host);
+        let host_norm = normalize_host_cow(host);
         let key = NetworkSortKey::new(&host_norm, port);
         let same = |r: &NetworkRule| NetworkSortKey::new(&r.host, r.port) == key;
     } => {
         sec: |p| &mut p.network.direct, init: (), other: same, merge: |(), r| same(r),
-        build: |()| NetworkRule::new(host_norm, port, label),
+        build: |()| NetworkRule::new(host_norm.into_owned(), port, label),
         sort: |sec| sort_lists(sec, |a, b| NetworkSortKey::new(&a.host, a.port).cmp(&NetworkSortKey::new(&b.host, b.port))),
     });
 
@@ -221,7 +221,7 @@ impl PolicyStore {
         let hit = |r: &SudoRule| r.argv.is_empty() || r.argv == argv;
     } => {
         sec: |p| &mut p.sudo, init: (), other: hit, merge: |(), r| hit(r),
-        build: |()| SudoRule { argv: argv.to_vec(), comment: Some(label.to_owned()) },
+        build: |()| SudoRule { argv: argv.to_vec(), comment: Some(std::sync::Arc::from(label)) },
         sort: |sec| sort_lists(sec, |a, b| a.argv.cmp(&b.argv)),
     });
 
@@ -294,7 +294,11 @@ impl PolicyStore {
                     }
                 },
                 |merged| {
-                    HttpRule::from_url(merged.into_methods(), &target.url, Some(label.to_owned()))
+                    HttpRule::from_url(
+                        merged.into_methods(),
+                        &target.url,
+                        Some(std::sync::Arc::from(label)),
+                    )
                 },
             );
         })

@@ -154,15 +154,28 @@ impl ExportReader {
     /// Whether `pid` (process or thread id) belongs to this recorded reader.
     #[must_use]
     pub fn is_thread_of_reader(self, pid: u32) -> bool {
-        let tgid = std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix("Tgid:"))?
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            });
+        let Some(path_buf) =
+            agent_sandbox_core::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/status"))
+        else {
+            return false;
+        };
+        let mut raw = [0_u8; 2048];
+        let owned;
+        let status = match agent_sandbox_core::read_small_file_into(path_buf.as_path(), &mut raw) {
+            Ok(Some(len)) => std::str::from_utf8(&raw[..len]).ok(),
+            Ok(None) => {
+                owned = std::fs::read_to_string(path_buf.as_path()).ok();
+                owned.as_deref()
+            }
+            Err(_) => None,
+        };
+        let tgid = status.and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Tgid:"))?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        });
         tgid == Some(self.pid) && Self::of(self.pid) == Some(self)
     }
 }
@@ -423,7 +436,7 @@ pub enum PendingRequest {
 /// which shares it with whoever reads it after releasing the state lock.
 pub struct Pending {
     /// Stable id identifying this pending request.
-    pub id: String,
+    pub id: Arc<str>,
     /// Creation timestamp (epoch seconds, fractional).
     pub created_at: f64,
     /// Kind-specific request.
@@ -435,7 +448,7 @@ impl Pending {
     #[must_use]
     pub fn new_http(created_at: f64, http: HttpPending) -> Self {
         Self {
-            id: http.pending_id.to_string(),
+            id: Arc::from(http.pending_id.to_string()),
             created_at,
             request: PendingRequest::Http(http),
         }
@@ -512,7 +525,7 @@ impl Pending {
 
 impl From<&Pending> for PendingSummary {
     fn from(pending: &Pending) -> Self {
-        let id = || pending.id.clone();
+        let id = || pending.id.as_ref().to_owned();
         let cwd = pending.cwd().map(Path::to_path_buf);
         let home = pending.home().map(Path::to_path_buf);
         let project_root = || pending.project_root().map(Path::to_path_buf);
@@ -643,12 +656,34 @@ pub struct HandedOverUiSession {
     pub context: UiSessionContext,
 }
 
+/// Buffered Unix socket writer reusing one buffer across replies, heartbeats,
+/// and UI pushes.
+pub struct BufferedWriter {
+    pub(crate) half: OwnedWriteHalf,
+    pub(crate) buf: Vec<u8>,
+}
+
+impl BufferedWriter {
+    pub(crate) const fn new(half: OwnedWriteHalf) -> Self {
+        Self {
+            half,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl AsRef<tokio::net::UnixStream> for BufferedWriter {
+    fn as_ref(&self) -> &tokio::net::UnixStream {
+        self.half.as_ref()
+    }
+}
+
 /// Handle to a connected UI approval client.
 #[derive(Clone)]
 pub struct UiClientHandle {
     /// Client id of the UI.
     pub id: u64,
-    pub(crate) writer: Arc<Mutex<OwnedWriteHalf>>,
+    pub(crate) writer: Arc<Mutex<BufferedWriter>>,
 }
 
 /// A live UI approval client connection.
@@ -656,7 +691,7 @@ pub struct UiClient {
     /// Session id the UI is bound to.
     pub session_id: String,
     /// Writer half to push messages to the client.
-    pub writer: Arc<Mutex<OwnedWriteHalf>>,
+    pub writer: Arc<Mutex<BufferedWriter>>,
 }
 
 /// Opaque generation counter bumped after anything that may change a check
@@ -732,6 +767,7 @@ impl SessionRegistrations {
 /// The policy daemon's central state and decision engine.
 pub struct PolicyStore {
     pub(crate) args: Arc<PolicydArgs>,
+    pub(crate) session_export_dir: Option<PathBuf>,
     pub(crate) inner: Mutex<PolicyDecisionState>,
     pub(super) network_observation: StdMutex<super::network_snapshot::NetworkObservationState>,
     pub(crate) network_revocation:
@@ -788,6 +824,8 @@ pub struct ProxyFlowState {
 
 /// Outstanding proxy cancellation signal.
 pub enum ProxyCancellation {
+    /// Check is still running inline on the server task; no oneshot allocated.
+    Inline,
     /// Cancellation is still pending; sender fires on completion.
     Active(oneshot::Sender<()>),
     /// The proxy was canceled.
@@ -807,20 +845,100 @@ pub struct DenyFingerprint {
     pub mtime: Option<std::time::SystemTime>,
 }
 
-/// Inode→entries cache for hardlink defense against deny rule bypass.
+/// Bitmask of [`FileAccess`] levels covered by deny rules targeting an inode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileAccessMask(u8);
+
+impl FileAccessMask {
+    const ALL_RULE: u8 = 1 << 4;
+    const EXECUTE: u8 = 1 << 3;
+    const READ: u8 = 1 << 0;
+    const READ_WRITE: u8 = 1 << 2;
+    const WRITE: u8 = 1 << 1;
+
+    const fn bit(access: FileAccess) -> u8 {
+        match access {
+            FileAccess::Read => Self::READ,
+            FileAccess::Write => Self::WRITE,
+            FileAccess::ReadWrite => Self::READ_WRITE,
+            FileAccess::Execute => Self::EXECUTE,
+            FileAccess::All => Self::ALL_RULE,
+        }
+    }
+
+    const fn covered_bits(access: FileAccess) -> u8 {
+        match access {
+            FileAccess::All => {
+                Self::READ | Self::WRITE | Self::READ_WRITE | Self::EXECUTE | Self::ALL_RULE
+            }
+            FileAccess::ReadWrite => Self::READ | Self::WRITE | Self::READ_WRITE,
+            FileAccess::Write => Self::WRITE | Self::READ_WRITE,
+            FileAccess::Read => Self::READ,
+            FileAccess::Execute => Self::EXECUTE,
+        }
+    }
+
+    /// Record every access level covered by `access`.
+    pub const fn insert(&mut self, access: FileAccess) {
+        self.0 |= Self::covered_bits(access);
+    }
+
+    /// Whether any recorded deny rule covers `requested`.
+    #[must_use]
+    pub const fn covers(self, requested: FileAccess) -> bool {
+        (self.0 & Self::bit(requested)) != 0
+    }
+}
+
+/// Inode→access-mask cache for hardlink defense against deny rule bypass.
 #[derive(Debug, Clone, Default)]
 pub struct DenyInodeCache {
-    /// Inode→denied-entry map for hardlink defense.
-    pub inodes: HashMap<agent_sandbox_core::InodeIdentity, Vec<DenyCacheEntry>>,
+    /// Inode→covered-access mask map for hardlink defense.
+    pub inodes: HashMap<agent_sandbox_core::InodeIdentity, FileAccessMask>,
     /// Fingerprints of the deny rules backing the cache.
     pub fingerprint: Vec<DenyFingerprint>,
 }
 
-/// A single entry in the deny inode cache.
-#[derive(Debug, Clone)]
-pub struct DenyCacheEntry {
-    /// Canonical path of the denied file.
-    pub path: PathBuf,
-    /// Access level the deny rule covers.
-    pub access: FileAccess,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_access_mask_matches_covers_for_all_singles_and_pairs() {
+        let all = [
+            FileAccess::Read,
+            FileAccess::Write,
+            FileAccess::ReadWrite,
+            FileAccess::Execute,
+            FileAccess::All,
+        ];
+        for r1 in all {
+            let mut single = FileAccessMask::default();
+            single.insert(r1);
+            for req in all {
+                assert_eq!(
+                    single.covers(req),
+                    r1.covers(req),
+                    "single rule={r1:?} req={req:?}"
+                );
+            }
+            for r2 in all {
+                let mut pair = FileAccessMask::default();
+                pair.insert(r1);
+                pair.insert(r2);
+                for req in all {
+                    assert_eq!(
+                        pair.covers(req),
+                        r1.covers(req) || r2.covers(req),
+                        "pair=({r1:?}, {r2:?}) req={req:?}"
+                    );
+                }
+            }
+        }
+        // Explicitly verify ReadWrite + Execute does not cover All.
+        let mut rw_exec = FileAccessMask::default();
+        rw_exec.insert(FileAccess::ReadWrite);
+        rw_exec.insert(FileAccess::Execute);
+        assert!(!rw_exec.covers(FileAccess::All));
+    }
 }

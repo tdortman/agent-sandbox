@@ -117,10 +117,10 @@ impl PolicyStore {
         if !self.args.interactive_approval || ctx.paths.project_root().is_none() {
             return;
         }
-        let session = ctx
-            .sandbox_session_id
-            .as_ref()
-            .map_or_else(|| scope_of(ctx), |id| ScopeKey::Session(id.clone()));
+        let session = ctx.sandbox_session_id.as_ref().map_or_else(
+            || scope_of(ctx),
+            |id| ScopeKey::Session(id.as_ref().to_owned()),
+        );
 
         while let Some(file) = Self::blocking(|| self.unknown_project_file(ctx, &session, asks)) {
             let key = file.key.clone();
@@ -207,12 +207,12 @@ impl PolicyStore {
     /// Withdraw questions whose requests all gave up waiting.
     pub(super) async fn drop_abandoned_questions(&self) {
         let mut inner = self.inner.lock().await;
-        let questions: Vec<String> = inner
+        let questions: Vec<std::sync::Arc<str>> = inner
             .pending
             .pending
             .values()
             .filter(|pending| matches!(pending.request, PendingRequest::ProjectFile { .. }))
-            .map(|pending| pending.id.clone())
+            .map(|pending| std::sync::Arc::clone(&pending.id))
             .collect();
         for id in questions {
             inner.pending.leave_closed(&id);

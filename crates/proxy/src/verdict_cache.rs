@@ -26,8 +26,6 @@ use agent_sandbox_core::{
     log_pace::{LogPace, STATS_LOG_INTERVAL},
 };
 
-use crate::policy::HttpCheck;
-
 /// How long a stored reply may be served.
 // shortcut: bounds a change the decision generation misses (a policy file
 // policyd no longer tracks), upgrade when every such change is published.
@@ -47,8 +45,6 @@ pub struct Generation {
 }
 
 struct Entry {
-    /// The normalized request of the allow.
-    request: Arc<HttpRequest>,
     generation: Generation,
     stored: Instant,
 }
@@ -57,7 +53,11 @@ struct Entry {
 struct State {
     known: Option<Generation>,
     subscriptions: u64,
-    flows: HashMap<AttributionToken, HashMap<HttpRequest, Entry>>,
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "HttpUrl hash and equality ignore compiled glob cache"
+    )]
+    flows: HashMap<AttributionToken, HashMap<Arc<HttpRequest>, Entry>>,
     entries: usize,
     hits: u64,
     misses: u64,
@@ -117,9 +117,9 @@ impl VerdictCache {
             state
                 .flows
                 .get(token)?
-                .get(request)
-                .filter(|entry| entry.generation == known && entry.stored.elapsed() < MAX_AGE)
-                .map(|entry| Arc::clone(&entry.request))
+                .get_key_value(request)
+                .filter(|(_, entry)| entry.generation == known && entry.stored.elapsed() < MAX_AGE)
+                .map(|(key, _)| Arc::clone(key))
         });
         if reply.is_some() {
             state.hits += 1;
@@ -143,15 +143,13 @@ impl VerdictCache {
         reply
     }
 
-    /// Keep the allow `check` gave for `request` when it may be stored and the
-    /// generation known before the check was sent (`before`) is still the
-    /// known one.
+    /// Keep the allow for `request` when it may be stored and the generation
+    /// known before the check was sent (`before`) is still the known one.
     pub fn store(
         &self,
         token: AttributionToken,
-        request: HttpRequest,
+        request: Arc<HttpRequest>,
         source: &VerdictSource,
-        check: &HttpCheck,
         before: Option<Generation>,
     ) {
         let mut state = self.lock();
@@ -160,13 +158,9 @@ impl VerdictCache {
             return;
         };
 
-        let Some(normalized) = check
-            .request
-            .as_ref()
-            .filter(|_| check.allowed && storable(source))
-        else {
+        if !storable(source) {
             return;
-        };
+        }
 
         if state.entries >= MAX_ENTRIES {
             state.sweep();
@@ -183,7 +177,6 @@ impl VerdictCache {
             .entry(token)
             .or_default()
             .insert(request, Entry {
-                request: Arc::clone(normalized),
                 generation: known,
                 stored: Instant::now(),
             });

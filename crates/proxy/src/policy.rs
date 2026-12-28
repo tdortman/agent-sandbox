@@ -18,10 +18,11 @@ use std::{
 
 use agent_sandbox_core::{
     APPROVED_BINDINGS_PATH, ApprovedBindings, AttributionToken, CheckReply, FlowClaimReply,
-    FlowProtocol, HttpCheckReply, HttpRequest, NetworkFlowKey, NetworkFlowSelector,
-    NormalizedPolicyHost, PersistentRpcClient, ProxyConnectionId, ProxyReply, ProxyReplyBody,
-    ProxyRequestId, ProxySessionReply, ProxySessionToken, RpcClientError, RpcConnection,
-    RpcMessage, RpcReply, RpcRequest, hosts::sanitize_aliases, lookup_dns_names,
+    FlowProtocol, HttpAuthority, HttpCheckReply, HttpHost, HttpRequest, NetworkFlowKey,
+    NetworkFlowSelector, NormalizedPolicyHost, PersistentRpcClient, ProxyConnectionId, ProxyReply,
+    ProxyReplyBody, ProxyRequestId, ProxySessionReply, ProxySessionToken, RpcClientError,
+    RpcConnection, RpcMessage, RpcReply, RpcRequest, StackBuf, WireHttpRequest, WireStringList,
+    hosts::sanitize_aliases, lookup_dns_names,
 };
 use rama_core::error::{BoxError, BoxErrorExt};
 use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, watch};
@@ -165,8 +166,8 @@ async fn with_timeout<T, E: std::fmt::Display>(
 ) -> Result<T, PolicyError> {
     tokio::time::timeout(timeout, future)
         .await
-        .map_err(|_| PolicyError::Rpc("policy RPC timed out".to_owned()))?
-        .map_err(|error| PolicyError::Rpc(error.to_string()))
+        .map_err(|_| PolicyError::Rpc(Cow::Borrowed("policy RPC timed out")))?
+        .map_err(|error| PolicyError::Rpc(Cow::Owned(error.to_string())))
 }
 
 /// Connect to policyd, waiting up to `timeout` for its socket to appear.
@@ -437,7 +438,7 @@ impl PolicySession {
         let reply = client
             .request(&request, self.timeout)
             .await
-            .map_err(|error| PolicyError::Rpc(error.to_string()))?;
+            .map_err(|error| PolicyError::Rpc(Cow::Owned(error.to_string())))?;
         let result = decode(reply)?;
         // Interrupted, failed, or malformed exchanges drop their connection.
         // Never hold the idle-list lock across an RPC or wait for a busy
@@ -641,12 +642,14 @@ impl PolicySession {
         attribution_token: AttributionToken,
         request: &HttpRequest,
     ) -> Result<HttpCheckReply, PolicyError> {
+        let mut url_buf = StackBuf::<512>::new();
+        let wire_req = WireHttpRequest::from_request_into(request, &mut url_buf);
         self.rpc(
             RpcRequest::CheckHttp {
                 proxy_session: self.token,
                 request_id,
                 attribution_token,
-                request: Cow::Borrowed(request),
+                request: wire_req,
             },
             |reply| {
                 decode_proxy_reply(reply, request_id, "check_http", |body| match body {
@@ -724,31 +727,28 @@ impl PolicySession {
         // generation is still the known one when it arrives.
         let generation = self.verdicts.known();
 
-        let HttpCheckReply {
-            ok,
-            verdict,
-            request: normalized,
-            ..
-        } = self
+        let HttpCheckReply { ok, verdict, .. } = self
             .run_cancellable_check(active_checks, owner_cgroup, shutdown, |request_id| {
                 tracing::debug!("HTTP check sent to policyd");
                 self.check_http(request_id, attribution_token, &request)
             })
             .await?;
 
-        let check = HttpCheck {
-            allowed: ok && verdict.allowed,
-            request: normalized.map(Arc::new),
-        };
-        self.verdicts.store(
-            attribution_token,
-            request,
-            &verdict.source,
-            &check,
-            generation,
-        );
+        let allowed = ok && verdict.allowed;
+        let shared = allowed.then(|| Arc::new(request));
+        if let Some(ref req) = shared {
+            self.verdicts.store(
+                attribution_token,
+                Arc::clone(req),
+                &verdict.source,
+                generation,
+            );
+        }
 
-        Ok(check)
+        Ok(HttpCheck {
+            allowed,
+            request: shared,
+        })
     }
 
     /// Ask policyd for a connection-level decision on a claimed flow whose
@@ -794,7 +794,7 @@ impl PolicySession {
                 proxy_session: self.token,
                 request_id,
                 attribution_token,
-                aliases: Cow::Borrowed(aliases),
+                aliases: WireStringList::from_strings(aliases),
             },
             |reply| {
                 decode_proxy_reply(reply, request_id, "check_network_flow", |body| match body {
@@ -917,34 +917,37 @@ fn session_ready_path() -> Option<PathBuf> {
 
 fn mark_session_ready(path: &Path) -> Result<(), PolicyError> {
     let invocation_id = env::var("INVOCATION_ID")
-        .map_err(|_| PolicyError::Rpc("systemd invocation ID is unavailable".to_owned()))?;
+        .map_err(|_| PolicyError::Rpc(Cow::Borrowed("systemd invocation ID is unavailable")))?;
 
     if invocation_id.len() != 32
         || !invocation_id.bytes().all(|byte| {
             byte.is_ascii_digit() || byte.is_ascii_hexdigit() && byte.is_ascii_lowercase()
         })
     {
-        return Err(PolicyError::Rpc(
-            "systemd invocation ID is not lowercase hexadecimal".to_owned(),
-        ));
+        return Err(PolicyError::Rpc(Cow::Borrowed(
+            "systemd invocation ID is not lowercase hexadecimal",
+        )));
     }
 
     let temporary = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
 
-    fs::write(&temporary, format!("{invocation_id}\n"))
-        .map_err(|error| PolicyError::Rpc(format!("write proxy readiness marker: {error}")))?;
+    fs::write(&temporary, format!("{invocation_id}\n")).map_err(|error| {
+        PolicyError::Rpc(Cow::Owned(format!("write proxy readiness marker: {error}")))
+    })?;
 
     #[cfg(unix)]
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)).map_err(|error| {
-        PolicyError::Rpc(format!("set proxy readiness marker permissions: {error}"))
+        PolicyError::Rpc(Cow::Owned(format!(
+            "set proxy readiness marker permissions: {error}"
+        )))
     })?;
 
     if let Err(error) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
 
-        return Err(PolicyError::Rpc(format!(
+        return Err(PolicyError::Rpc(Cow::Owned(format!(
             "install proxy readiness marker: {error}"
-        )));
+        ))));
     }
 
     Ok(())
@@ -955,7 +958,7 @@ fn mark_session_ready(path: &Path) -> Result<(), PolicyError> {
 pub enum PolicyError {
     /// The policy RPC failed.
     #[error("policy RPC failed: {0}")]
-    Rpc(String),
+    Rpc(Cow<'static, str>),
 
     /// Policyd returned an unexpected reply for the named operation.
     #[error("policyd returned an unexpected reply for {0}")]
@@ -1000,45 +1003,170 @@ pub fn flow_key(
     ))
 }
 
-fn nonzero_port(port: u16, msg: &str) -> Result<NonZeroU16, PolicyError> {
-    NonZeroU16::new(port).ok_or_else(|| PolicyError::Rpc(msg.to_owned()))
+fn nonzero_port(port: u16, msg: &'static str) -> Result<NonZeroU16, PolicyError> {
+    NonZeroU16::new(port).ok_or(PolicyError::Rpc(Cow::Borrowed(msg)))
 }
 
 /// Parsed components of a policyd-normalized upstream HTTP target.
 pub(crate) struct ParsedPolicyTarget {
-    /// The target URL, which always has a host.
-    pub(crate) url: url::Url,
+    pub(crate) scheme: agent_sandbox_core::HttpScheme,
+    pub(crate) host: agent_sandbox_core::HttpHost,
     pub(crate) port: u16,
-    pub(crate) authority: String,
 }
 
-/// Extract the parsed URL, port, and canonical policy authority from a
-/// normalized policy target.
-pub(crate) fn parse_policy_target(
-    normalized: &HttpRequest,
-) -> Result<ParsedPolicyTarget, BoxError> {
-    let url = url::Url::parse(&normalized.url.to_string())?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| BoxError::from_static_str("normalized policy target has no host"))?;
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| BoxError::from_static_str("normalized policy target has no port"))?;
-    let authority = authority_for_policy(host, port);
-    Ok(ParsedPolicyTarget {
-        url,
-        port,
-        authority,
-    })
+/// Format a policy host and port into `buf` without allocating when it fits.
+pub(crate) fn format_policy_authority<'a>(
+    host: &HttpHost,
+    port: u16,
+    buf: &'a mut StackBuf<260>,
+) -> &'a str {
+    use std::fmt::Write as _;
+    let _ = match host {
+        HttpHost::Ip(ip) => {
+            let ip = agent_sandbox_core::hosts::canonicalize_ip(*ip);
+            match ip {
+                IpAddr::V6(_) => write!(buf, "[{ip}]:{port}"),
+                IpAddr::V4(_) => write!(buf, "{ip}:{port}"),
+            }
+        }
+        HttpHost::Dns(name) => {
+            if name.contains(':') {
+                write!(buf, "[{name}]:{port}")
+            } else {
+                write!(buf, "{name}:{port}")
+            }
+        }
+    };
+    buf.as_str().unwrap_or("")
+}
+
+/// Extract the parsed scheme, host, and port from a normalized policy target
+/// without re-formatting or re-parsing through `url`.
+pub(crate) fn parse_policy_target(normalized: &HttpRequest) -> ParsedPolicyTarget {
+    ParsedPolicyTarget {
+        scheme: normalized.url.scheme,
+        host: normalized.url.authority.host().clone(),
+        port: normalized.url.authority.port_number(),
+    }
 }
 
 /// Format a host and port as a policy authority.
 #[must_use]
 pub fn authority_for_policy(host: &str, port: u16) -> String {
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V6(_)) => format!("[{host}]:{port}"),
-        _ => format!("{host}:{port}"),
+    use std::fmt::Write as _;
+
+    let is_ipv6 = host.contains(':');
+    let mut out = String::with_capacity(host.len() + if is_ipv6 { 8 } else { 6 });
+    if is_ipv6 {
+        out.push('[');
+        out.push_str(host);
+        out.push(']');
+    } else {
+        out.push_str(host);
     }
+    let _ = write!(&mut out, ":{port}");
+    out
+}
+
+pub(crate) fn parse_authority_with_fallback(
+    value: &str,
+    fallback_port: u16,
+) -> Result<HttpAuthority, PolicyError> {
+    if fallback_port != 0 {
+        let has_port = if let Some(rest) = value.strip_prefix('[') {
+            rest.find(']')
+                .is_some_and(|close| rest[close + 1..].starts_with(':'))
+        } else {
+            value
+                .split_once(':')
+                .is_some_and(|(_, port)| !port.contains(':'))
+        };
+        let with_port_buf = if has_port {
+            None
+        } else {
+            StackBuf::<280>::try_fmt(format_args!("{value}:{fallback_port}"))
+        };
+        let candidate = match (&with_port_buf, has_port) {
+            (Some(buf), false) => buf.as_str().ok(),
+            (_, true) => Some(value),
+            (None, false) => None,
+        };
+        if let Some(candidate) = candidate
+            && let Ok(parsed) =
+                HttpAuthority::parse(agent_sandbox_core::HttpScheme::Http, candidate)
+        {
+            return Ok(parsed);
+        }
+    }
+
+    let candidate_buf = StackBuf::<280>::try_fmt(format_args!("http://{value}/"));
+    let owned;
+    let candidate = if let Some(buf) = &candidate_buf {
+        buf.as_str().map_err(|error| {
+            PolicyError::Rpc(Cow::Owned(format!("invalid HTTP authority: {error}")))
+        })?
+    } else {
+        owned = format!("http://{value}/");
+        owned.as_str()
+    };
+    let url = url::Url::parse(candidate).map_err(|error| {
+        PolicyError::Rpc(Cow::Owned(format!("invalid HTTP authority: {error}")))
+    })?;
+    let host = url.host_str().ok_or(PolicyError::Rpc(Cow::Borrowed(
+        "HTTP authority has no host",
+    )))?;
+    let port = url.port().unwrap_or(fallback_port);
+    let authority_buf = StackBuf::<280>::try_fmt(format_args!("{host}:{port}"));
+    if let Some(buf) = &authority_buf
+        && let Ok(s) = buf.as_str()
+        && let Ok(parsed) = HttpAuthority::parse(agent_sandbox_core::HttpScheme::Http, s)
+    {
+        return Ok(parsed);
+    }
+    Err(PolicyError::Rpc(Cow::Borrowed("invalid HTTP authority")))
+}
+
+/// Normalize an HTTP authority into a typed [`HttpAuthority`] without
+/// allocating a formatted `String`.
+///
+/// # Errors
+///
+/// Returns an error when the authority is malformed or has no host.
+pub(crate) fn normalize_authority_value(
+    value: &str,
+    fallback_port: u16,
+) -> Result<HttpAuthority, PolicyError> {
+    parse_authority_with_fallback(value, fallback_port)
+}
+
+/// Reconcile HTTP authority candidates into one typed [`HttpAuthority`].
+///
+/// # Errors
+///
+/// Returns an error when the candidates disagree or none is present.
+pub(crate) fn reconcile_authority_values(
+    candidates: &[&str],
+    fallback_port: u16,
+) -> Result<HttpAuthority, PolicyError> {
+    let mut canonical: Option<HttpAuthority> = None;
+
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidates[..index].contains(candidate) {
+            continue;
+        }
+        let parsed = normalize_authority_value(candidate, fallback_port)?;
+        if canonical
+            .as_ref()
+            .is_some_and(|existing| existing != &parsed)
+        {
+            return Err(PolicyError::AuthorityConflict);
+        }
+        canonical = Some(parsed);
+    }
+
+    canonical.ok_or(PolicyError::Rpc(Cow::Borrowed(
+        "HTTP request has no authority",
+    )))
 }
 
 /// Normalize an HTTP authority and apply a fallback port when absent.
@@ -1047,16 +1175,15 @@ pub fn authority_for_policy(host: &str, port: u16) -> String {
 ///
 /// Returns an error when the authority is malformed or has no host.
 pub fn normalize_authority(value: &str, fallback_port: u16) -> Result<String, PolicyError> {
-    let url = url::Url::parse(&format!("http://{value}/"))
-        .map_err(|error| PolicyError::Rpc(format!("invalid HTTP authority: {error}")))?;
-
-    let host = url
-        .host_str()
-        .ok_or_else(|| PolicyError::Rpc("HTTP authority has no host".to_owned()))?;
-
+    let parsed = normalize_authority_value(value, fallback_port)?;
+    let mut buf = StackBuf::<260>::new();
+    let s = format_policy_authority(parsed.host(), parsed.port().get(), &mut buf);
+    if !s.is_empty() {
+        return Ok(s.to_owned());
+    }
     Ok(authority_for_policy(
-        host,
-        url.port().unwrap_or(fallback_port),
+        &parsed.host().to_string(),
+        parsed.port().get(),
     ))
 }
 
@@ -1071,26 +1198,16 @@ pub fn reconcile_authorities(
     candidates: &[&str],
     fallback_port: u16,
 ) -> Result<String, PolicyError> {
-    let mut canonical: Option<String> = None;
-
-    for (index, candidate) in candidates.iter().enumerate() {
-        // An identical spelling normalizes identically.
-        if candidates[..index].contains(candidate) {
-            continue;
-        }
-        let normalized = normalize_authority(candidate, fallback_port)?;
-
-        if canonical
-            .as_deref()
-            .is_some_and(|existing| existing != normalized)
-        {
-            return Err(PolicyError::AuthorityConflict);
-        }
-
-        canonical = Some(normalized);
+    let parsed = reconcile_authority_values(candidates, fallback_port)?;
+    let mut buf = StackBuf::<260>::new();
+    let s = format_policy_authority(parsed.host(), parsed.port().get(), &mut buf);
+    if !s.is_empty() {
+        return Ok(s.to_owned());
     }
-
-    canonical.ok_or_else(|| PolicyError::Rpc("HTTP request has no authority".to_owned()))
+    Ok(authority_for_policy(
+        &parsed.host().to_string(),
+        parsed.port().get(),
+    ))
 }
 
 /// Prompt hints for a raw flow: the other names its destination address is

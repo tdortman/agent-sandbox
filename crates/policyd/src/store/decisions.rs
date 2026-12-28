@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use agent_sandbox_core::{
-    ApprovalScope, ApprovalTarget, ResolvedRequestContext, RpcReply, normalize_host,
+    ApprovalScope, ApprovalTarget, ResolvedRequestContext, RpcReply, normalize_host_cow,
 };
 
 use super::types::{Pending, PolicyStore};
@@ -49,9 +49,11 @@ impl PolicyStore {
             owner_uid: wire.owner_uid,
             sandbox_session_id: wire
                 .sandbox_session_id
-                .or_else(|| context.sandbox_session_id.clone()),
+                .or_else(|| context.sandbox_session_id.as_deref().map(str::to_owned)),
             comment: wire.comment,
-            package: wire.package.or_else(|| context.package.clone()),
+            package: wire
+                .package
+                .or_else(|| context.package.as_deref().map(str::to_owned)),
         }
     }
 
@@ -71,13 +73,14 @@ impl PolicyStore {
         let inner = self.inner.lock().await;
         let session_ids =
             Self::deciding_ui_session_ids(&inner.ui_clients, &inner.ui_context_by_session, context);
-        if !scope_wire
+        let replacement = (!scope_wire
             .session_id
             .as_deref()
-            .is_some_and(|id| session_ids.contains(id))
-            && let Some(id) = session_ids.into_iter().min()
-        {
-            scope_wire.session_id = Some(id.to_owned());
+            .is_some_and(|id| session_ids.clone().any(|s| s == id)))
+        .then(|| session_ids.min().map(str::to_owned))
+        .flatten();
+        if let Some(id) = replacement {
+            scope_wire.session_id = Some(id);
         }
         drop(inner);
         scope_wire
@@ -166,7 +169,7 @@ impl PolicyStore {
         session_id: Option<String>,
         mut ctx: ResolvedRequestContext,
     ) -> RpcReply {
-        let policy_host = normalize_host(&host);
+        let policy_host = normalize_host_cow(&host);
         if policy_host.is_empty() {
             return PolicydError::HostRequired.into();
         }
@@ -181,7 +184,13 @@ impl PolicyStore {
         ctx.package = package;
         let wire = ScopeWire::from_resolved(ctx, session_id);
         let reply = self
-            .apply_network_scope(policy_host, port, scope, &wire, DecisionAction::Approve)
+            .apply_network_scope(
+                policy_host.into_owned(),
+                port,
+                scope,
+                &wire,
+                DecisionAction::Approve,
+            )
             .await;
         if scope != ApprovalScope::Once {
             self.settle_covered_pendings().await;

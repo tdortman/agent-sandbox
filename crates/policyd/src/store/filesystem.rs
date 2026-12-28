@@ -1,6 +1,7 @@
 //! Policy store: filesystem (fanotify monitor spawn and declarative checks).
 
 use std::{
+    borrow::Cow,
     io::BufRead,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -229,36 +230,28 @@ impl PolicyStore {
     /// if not already allowed, route it to an interactive approval.
     pub async fn check_filesystem(
         &self,
-        path: PathBuf,
+        path: Cow<'_, Path>,
         access: FileAccess,
         ctx: ResolvedRequestContext,
     ) -> FilesystemCheckReply {
         let access = normalize_directory_traverse_access(&path, access);
         if let Some(verdict) = self.filesystem_allow_source(&path, access, &ctx).await {
-            return FilesystemCheckReply::from_verdict(verdict, path, access);
-        }
-        if self.filesystem_policy_denied(&path, access, &ctx).await {
-            return FilesystemCheckReply::denied(VerdictSource::policy(), path, access);
+            return FilesystemCheckReply::from_verdict(verdict);
         }
         if !self.args.interactive_approval {
-            return FilesystemCheckReply::denied(VerdictSource::Blocked, path, access);
+            return FilesystemCheckReply::denied(VerdictSource::Blocked);
         }
+        let path = path.into_owned();
         let cached = self
             .cached_verdict_for(&VerdictKey::filesystem(&ctx, &path, access))
             .await;
         if let Some(verdict) = cached {
-            return FilesystemCheckReply::from_verdict(verdict, path, access);
+            return FilesystemCheckReply::from_verdict(verdict);
         }
-        // The queued prompt and this reply each own the path.
-        let prompt = PendingKind::Filesystem {
-            path: path.clone(),
-            access,
-        };
+        let prompt = PendingKind::Filesystem { path, access };
         match self.prompt_verdict(prompt, ctx).await {
-            PromptOutcome::Verdict(s) => {
-                FilesystemCheckReply::from_verdict(s.verdict, s.target_path.unwrap_or(path), access)
-            }
-            PromptOutcome::Blocked(msg) => FilesystemCheckReply::blocked(msg, path, access),
+            PromptOutcome::Verdict(s) => FilesystemCheckReply::from_verdict(s.verdict),
+            PromptOutcome::Blocked(msg) => FilesystemCheckReply::blocked(msg),
         }
     }
 }

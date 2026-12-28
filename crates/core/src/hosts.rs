@@ -55,8 +55,6 @@ pub fn glob_matches(pattern: &str, value: &str) -> bool {
     compile_glob(pattern).is_ok_and(|matcher| matcher.is_match(value))
 }
 
-use crate::dns_cache::lookup_dns_name;
-
 /// Whether `host` (after trimming and optional IPv6 bracket stripping) parses
 /// as an [`std::net::IpAddr`] literal.
 #[must_use]
@@ -77,19 +75,31 @@ pub const fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Canonicalize a hostname or IP literal for policy matching, borrowing when
+/// `host` is already normalized.
+#[must_use]
+pub fn normalize_host_cow(host: &str) -> Cow<'_, str> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Cow::Owned(canonicalize_ip(ip).to_string());
+    }
+
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_ascii() && !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
+    }
+}
+
 /// Canonicalize a hostname or IP literal for policy matching.
 ///
 /// Trims surrounding whitespace and IPv6 brackets, lowercases, canonicalizes
 /// IPv4-mapped IPv6 addresses to IPv4, and strips a trailing dot.
 #[must_use]
 pub fn normalize_host(host: &str) -> String {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return canonicalize_ip(ip).to_string();
-    }
-
-    host.trim_end_matches('.').to_lowercase()
+    normalize_host_cow(host).into_owned()
 }
 
 /// Hostnames kept per destination as attribution hints or shown in a prompt.
@@ -171,31 +181,68 @@ pub enum DnsNameError {
     LabelTooLong,
 }
 
-/// Canonicalize a DNS name to lowercase ASCII without a terminal dot.
+/// Canonicalize a DNS name to lowercase ASCII without a terminal dot,
+/// borrowing directly from `host` when it is already normalized lowercase
+/// ASCII.
 ///
 /// # Errors
 ///
 /// Returns [`DnsNameError`] when the input is empty, invalid, or exceeds DNS
 /// wire-format limits.
-pub fn normalize_dns_name(host: &str) -> Result<String, DnsNameError> {
+pub fn normalize_dns_name_cow(host: &str) -> Result<Cow<'_, str>, DnsNameError> {
     let trimmed = host.trim();
 
     if trimmed.is_empty() {
         return Err(DnsNameError::Empty);
     }
 
-    let ascii = domain_to_ascii(trimmed).map_err(|_| DnsNameError::Invalid)?;
-    let canonical = ascii.trim_end_matches('.');
-
-    if canonical.is_empty() {
+    let stripped = trimmed.trim_end_matches('.');
+    if stripped.is_empty() {
         return Err(DnsNameError::Empty);
     }
 
-    if canonical.len() > 253 {
+    if stripped.len() <= 253
+        && stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        let mut valid_fast = true;
+        let mut has_upper = false;
+        for label in stripped.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || label.as_bytes().get(2..4) == Some(b"--")
+            {
+                valid_fast = false;
+                break;
+            }
+            if label.bytes().any(|b| b.is_ascii_uppercase()) {
+                has_upper = true;
+            }
+        }
+        if valid_fast {
+            return if has_upper {
+                Ok(Cow::Owned(stripped.to_ascii_lowercase()))
+            } else {
+                Ok(Cow::Borrowed(stripped))
+            };
+        }
+    }
+
+    let mut ascii = domain_to_ascii(trimmed).map_err(|_| DnsNameError::Invalid)?;
+    let canonical_len = ascii.trim_end_matches('.').len();
+
+    if canonical_len == 0 {
+        return Err(DnsNameError::Empty);
+    }
+
+    if canonical_len > 253 {
         return Err(DnsNameError::TooLong);
     }
 
-    for label in canonical.split('.') {
+    for label in ascii[..canonical_len].split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(if label.is_empty() {
                 DnsNameError::Invalid
@@ -209,11 +256,29 @@ pub fn normalize_dns_name(host: &str) -> Result<String, DnsNameError> {
         }
     }
 
-    let name = Name::from_ascii(format!("{canonical}.")).map_err(|_| DnsNameError::Invalid)?;
-    let mut ascii = name.to_ascii();
-    ascii.truncate(ascii.trim_end_matches('.').len());
-    ascii.make_ascii_lowercase();
-    Ok(ascii)
+    ascii.truncate(canonical_len);
+    ascii.push('.');
+    let name = Name::from_ascii(&ascii).map_err(|_| DnsNameError::Invalid)?;
+    if ascii.contains('\\') {
+        let mut normalized = name.to_ascii();
+        normalized.truncate(normalized.trim_end_matches('.').len());
+        normalized.make_ascii_lowercase();
+        Ok(Cow::Owned(normalized))
+    } else {
+        ascii.pop();
+        ascii.make_ascii_lowercase();
+        Ok(Cow::Owned(ascii))
+    }
+}
+
+/// Canonicalize a DNS name to lowercase ASCII without a terminal dot.
+///
+/// # Errors
+///
+/// Returns [`DnsNameError`] when the input is empty, invalid, or exceeds DNS
+/// wire-format limits.
+pub fn normalize_dns_name(host: &str) -> Result<String, DnsNameError> {
+    normalize_dns_name_cow(host).map(Cow::into_owned)
 }
 
 /// Orderable key identifying a network rule by normalized host and port.
@@ -267,23 +332,30 @@ impl NetworkSortKey {
             };
         }
 
-        let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
-
-        if labels.len() < 2 {
+        let mut rev = host.rsplit('.').filter(|label| !label.is_empty());
+        let Some(tld) = rev.next() else {
             return Self {
                 domain: host,
                 subdomains: Vec::new(),
                 port,
             };
-        }
+        };
+        let Some(sld) = rev.next() else {
+            return Self {
+                domain: host,
+                subdomains: Vec::new(),
+                port,
+            };
+        };
+
+        let mut domain = String::with_capacity(sld.len() + 1 + tld.len());
+        domain.push_str(sld);
+        domain.push('.');
+        domain.push_str(tld);
 
         Self {
-            domain: format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]),
-            subdomains: labels[..labels.len() - 2]
-                .iter()
-                .rev()
-                .map(|label| (*label).to_string())
-                .collect(),
+            domain,
+            subdomains: rev.map(str::to_owned).collect(),
             port,
         }
     }
@@ -320,18 +392,18 @@ impl HostResolution {
 pub fn policy_host_for_connect(connect_host: &str, cache_path: Option<&Path>) -> HostResolution {
     let connect_host = connect_host.trim();
 
-    if !is_ip_literal(connect_host) {
-        let name = normalize_host(connect_host);
-        return HostResolution::new(name, connect_host);
+    if let Ok(ip) = strip_ip_brackets(connect_host).parse::<IpAddr>() {
+        let canon = canonicalize_ip(ip);
+
+        if let Some(cached) = crate::dns_cache::lookup_dns_name_ip(canon, cache_path) {
+            return HostResolution::new(cached.host, connect_host);
+        }
+
+        return HostResolution::new(canon.to_string(), connect_host);
     }
 
-    let policy_host = normalize_host(connect_host);
-
-    if let Some(cached) = lookup_dns_name(&policy_host, cache_path) {
-        return HostResolution::new(cached.host, connect_host);
-    }
-
-    HostResolution::new(policy_host, connect_host)
+    let name = normalize_host(connect_host);
+    HostResolution::new(name, connect_host)
 }
 
 fn strip_ip_brackets(value: &str) -> &str {
@@ -343,16 +415,49 @@ fn strip_ip_brackets(value: &str) -> &str {
     value
 }
 
-/// Canonical matching form of a host or pattern: brackets stripped around an
-/// IP literal, IP literals canonicalized, other text lowercased with its
-/// trailing dots dropped. Borrows when the input is already canonical.
-fn canonical_match_text(value: &str) -> Cow<'_, str> {
-    let value = strip_ip_brackets(value.trim());
+/// Whether `ip` matches a policy `pattern` without allocating a `String`.
+#[must_use]
+pub fn host_pattern_matches_ip(pattern: &str, ip: IpAddr) -> bool {
+    let ip = canonicalize_ip(ip);
+    let pat_trimmed = strip_ip_brackets(pattern.trim());
 
-    if let Ok(ip) = value.parse::<IpAddr>() {
-        return Cow::Owned(canonicalize_ip(ip).to_string());
+    if let Ok(ip_pat) = pat_trimmed.trim_end_matches('.').parse::<IpAddr>() {
+        return canonicalize_ip(ip_pat) == ip;
     }
 
+    let pat_canon = canonical_match_text_non_ip(pat_trimmed);
+    let Some(host_buf) = agent_sandbox_sysutil::StackBuf::<45>::try_fmt(format_args!("{ip}"))
+    else {
+        return false;
+    };
+    let Ok(host_str) = host_buf.as_str() else {
+        return false;
+    };
+
+    if let Some(bare) = pat_canon.strip_prefix("*.")
+        && !host_pattern_has_glob(bare)
+    {
+        let suffix = &pat_canon[1..];
+        return host_str == bare || host_str.ends_with(suffix);
+    }
+
+    if glob_matches(&pat_canon, host_str) {
+        return true;
+    }
+
+    if let Some(matches) = ipv4_prefix_matches_ip(&pat_canon, ip) {
+        return matches;
+    }
+
+    if let Some(matches) = ipv6_prefix_matches_ip(&pat_canon, ip) {
+        return matches;
+    }
+
+    false
+}
+
+/// Normalize a non-IP hostname string: lowercase, trailing dots dropped.
+fn canonical_match_text_non_ip(value: &str) -> Cow<'_, str> {
     let value = value.trim_end_matches('.');
 
     if value.is_ascii() && !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -366,8 +471,23 @@ fn canonical_match_text(value: &str) -> Cow<'_, str> {
 /// normalized IP-prefix aliases.
 #[must_use]
 pub fn host_pattern_matches(pattern: &str, host: &str) -> bool {
-    let pattern = canonical_match_text(pattern);
-    let host = canonical_match_text(host);
+    let host_trimmed = strip_ip_brackets(host.trim());
+    if let Ok(ip_host) = host_trimmed.parse::<IpAddr>() {
+        return host_pattern_matches_ip(pattern, ip_host);
+    }
+
+    let pat_trimmed = strip_ip_brackets(pattern.trim());
+    let host = canonical_match_text_non_ip(host_trimmed);
+    if let Ok(ip_pat) = pat_trimmed.parse::<IpAddr>() {
+        let mut buf = crate::StackBuf::<45>::new();
+        if std::fmt::Write::write_fmt(&mut buf, format_args!("{}", canonicalize_ip(ip_pat))).is_ok()
+            && let Ok(ip_str) = buf.as_str()
+        {
+            return host == ip_str;
+        }
+        return host == canonicalize_ip(ip_pat).to_string();
+    }
+    let pattern = canonical_match_text_non_ip(pat_trimmed);
 
     if let Some(bare) = pattern.strip_prefix("*.")
         && !host_pattern_has_glob(bare)
@@ -376,23 +496,7 @@ pub fn host_pattern_matches(pattern: &str, host: &str) -> bool {
         return host == bare || host.ends_with(suffix);
     }
 
-    if glob_matches(&pattern, &host) {
-        return true;
-    }
-
-    if let Some(matches) = ipv4_prefix_matches(&pattern, &host) {
-        return matches;
-    }
-
-    if let Some(matches) = ipv6_prefix_matches(&pattern, &host) {
-        return matches;
-    }
-
-    if let (Ok(ip_pat), Ok(ip_host)) = (pattern.parse::<IpAddr>(), host.parse::<IpAddr>()) {
-        return canonicalize_ip(ip_pat) == canonicalize_ip(ip_host);
-    }
-
-    false
+    glob_matches(&pattern, &host)
 }
 
 /// Whether `pattern` contains any glob metacharacters (`*`, `?`, `[`, `{`,
@@ -421,30 +525,68 @@ fn parse_ipv4_prefix(prefix: &str) -> Option<Ipv4Prefix> {
         .then_some(Ipv4Prefix { octets, count })
 }
 
-fn ipv4_prefix_matches(pattern: &str, host: &str) -> Option<bool> {
+fn ipv4_prefix_matches_ip(pattern: &str, ip: IpAddr) -> Option<bool> {
     let Ipv4Prefix { octets, count } = parse_ipv4_prefix(pattern.strip_suffix(".*")?)?;
-    match host.parse::<IpAddr>().ok().map(canonicalize_ip)? {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => Some(v4.octets()[..count] == octets[..count]),
         IpAddr::V6(_) => None,
     }
 }
 
-fn parse_ipv6_hextets(prefix: &str) -> Option<Vec<u16>> {
-    let hextets: Vec<&str> = prefix.split(':').collect();
-    if !(1..=7).contains(&hextets.len()) {
-        return None;
-    }
-    hextets
-        .into_iter()
-        .map(|h| {
-            ((1..=4).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| u16::from_str_radix(h, 16).ok())
-                .flatten()
-        })
-        .collect()
+/// Parsed IPv6 prefix hextets and count for wildcard matching.
+struct Ipv6Prefix {
+    hextets: [u16; 7],
+    count: usize,
 }
 
-fn ipv6_prefix_matches(pattern: &str, host: &str) -> Option<bool> {
-    let prefix = parse_ipv6_hextets(pattern.strip_suffix(":*")?)?;
-    Some(host.parse::<std::net::Ipv6Addr>().ok()?.segments()[..prefix.len()] == prefix[..])
+fn parse_ipv6_hextets(prefix: &str) -> Option<Ipv6Prefix> {
+    let mut hextets = [0_u16; 7];
+    let mut count = 0;
+    for h in prefix.split(':') {
+        if count >= hextets.len()
+            || !(1..=4).contains(&h.len())
+            || !h.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        hextets[count] = u16::from_str_radix(h, 16).ok()?;
+        count += 1;
+    }
+    (1..=7)
+        .contains(&count)
+        .then_some(Ipv6Prefix { hextets, count })
+}
+
+fn ipv6_prefix_matches_ip(pattern: &str, ip: IpAddr) -> Option<bool> {
+    let Ipv6Prefix { hextets, count } = parse_ipv6_hextets(pattern.strip_suffix(":*")?)?;
+    match canonicalize_ip(ip) {
+        IpAddr::V6(v6) => Some(v6.segments()[..count] == hextets[..count]),
+        IpAddr::V4(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_pattern_matches_ip_and_hostname_edge_cases() {
+        let v4: IpAddr = "192.0.2.10".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+
+        assert!(host_pattern_matches_ip("192.0.2.10", v4));
+        assert!(host_pattern_matches_ip("[::ffff:192.0.2.10]", v4));
+        assert!(host_pattern_matches_ip("192.0.2.10.", mapped));
+        assert!(host_pattern_matches_ip("192.0.2.*", mapped));
+        assert!(!host_pattern_matches_ip("198.51.100.*", v4));
+        assert!(host_pattern_matches_ip("[2001:0db8::1]", v6));
+        assert!(host_pattern_matches_ip("2001:db8:*", v6));
+        assert!(!host_pattern_matches_ip("2001:db9:*", v6));
+
+        assert!(host_pattern_matches("*.example.com.", "sub.EXAMPLE.com."));
+        assert!(host_pattern_matches("*.example.com", "example.com"));
+        assert!(!host_pattern_matches("*.example.com", "evil-example.com"));
+        assert!(host_pattern_matches("192.0.2.*", "192.0.2.42"));
+    }
 }

@@ -63,7 +63,7 @@ pub async fn handle(
             Ok(RpcReply::RemotePolicy {
                 remote_hosts: store.session_remote_hosts(&merged, &ctx).await,
                 decision_generation: store.decision_generation_for(None).await?,
-                sandbox_session_id: ctx.sandbox_session_id,
+                sandbox_session_id: ctx.sandbox_session_id.map(|id| id.as_ref().to_owned()),
                 nix_store_read_allowed: crate::store::remote::nix_store_read_globally_allowed(
                     &merged,
                 ),
@@ -94,7 +94,7 @@ pub async fn handle(
             let outcome = store
                 .check_remote(
                     ctx,
-                    destinations.into_owned(),
+                    destinations.into_owned_vec(),
                     operation,
                     access,
                     &deny_paths,
@@ -173,12 +173,7 @@ pub async fn handle(
             request,
         } => Ok(RpcReply::HttpCheck(
             store
-                .check_http(
-                    proxy_session,
-                    request_id,
-                    attribution_token,
-                    request.into_owned(),
-                )
+                .check_http(proxy_session, request_id, attribution_token, &request)
                 .await?,
         )),
         RpcRequest::CheckNetworkFlow {
@@ -188,12 +183,7 @@ pub async fn handle(
             aliases,
         } => Ok(RpcReply::Check(
             store
-                .check_network_flow(
-                    proxy_session,
-                    request_id,
-                    attribution_token,
-                    aliases.into_owned(),
-                )
+                .check_network_flow(proxy_session, request_id, attribution_token, aliases)
                 .await?,
         )),
         RpcRequest::CancelCheck {
@@ -303,9 +293,7 @@ pub async fn handle(
         }
 
         RpcRequest::CheckFilesystem { path, access, ctx } => Ok(RpcReply::FilesystemCheck(
-            store
-                .check_filesystem(path.into_owned(), access, resolve(&ctx)?)
-                .await,
+            store.check_filesystem(path, access, resolve(&ctx)?).await,
         )),
 
         RpcRequest::CheckResource {
@@ -315,7 +303,7 @@ pub async fn handle(
             ctx,
         } => Ok(RpcReply::ResourceCheck(
             store
-                .check_resource(kind, path.into_owned(), access, resolve(&ctx)?)
+                .check_resource(kind, path, access, resolve(&ctx)?)
                 .await,
         )),
 
@@ -469,10 +457,12 @@ fn fuse_context(
     let mut resolved = resolve_request_context(store, peer, role, ctx)?;
 
     if resolved.sandbox_session_id.is_none() {
-        resolved.sandbox_session_id = store.sandbox_session_of_process(TrustedPeer {
-            pid: peer.pid,
-            uid: peer.uid,
-        });
+        resolved.sandbox_session_id = store
+            .sandbox_session_of_process(TrustedPeer {
+                pid: peer.pid,
+                uid: peer.uid,
+            })
+            .map(Arc::from);
     }
 
     Ok(resolved)
@@ -533,7 +523,7 @@ async fn handle_register_ui(
     if peer.uid > 0 {
         let sessions = store.sandbox_sessions.snapshot();
 
-        if let Some(reg) = sessions.get(&sandbox_session_id)
+        if let Some(reg) = sessions.get(sandbox_session_id.as_ref())
             && reg.owner_uid != peer.uid
         {
             return Err(PolicydError::UnauthorizedUiRegistration);
@@ -548,7 +538,7 @@ async fn handle_register_ui(
                 cwd: paths.cwd_path(),
                 home: paths.home_path(),
                 project_root: paths.project_root_path(),
-                sandbox_session_id: Some(sandbox_session_id),
+                sandbox_session_id: Some(sandbox_session_id.as_ref().to_owned()),
                 owner_uid: (peer.uid > 0).then_some(peer.uid),
                 client_id: client.id,
             },

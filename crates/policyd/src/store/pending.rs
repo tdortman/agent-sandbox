@@ -199,6 +199,10 @@ fn same_prompt(
     same_request && DecisionContext::from(&**asked_in) == *context
 }
 
+#[allow(
+    clippy::mutable_key_type,
+    reason = "VerdictKey ordering and hashing ignore the cached GlobMatcher interior state"
+)]
 fn aliased_fs_verdict<'k>(
     cache: &HashMap<VerdictKey<'k>, VerdictEntry>,
     context: &DecisionContext<'k>,
@@ -237,6 +241,10 @@ fn decision_source(scope: ApprovalScope, action: DecisionAction) -> VerdictSourc
 }
 
 /// The verdict recorded for `key` within the last `ttl`.
+#[allow(
+    clippy::mutable_key_type,
+    reason = "VerdictKey ordering and hashing ignore the cached GlobMatcher interior state"
+)]
 pub(super) fn cached_verdict<'k>(
     cache: &HashMap<VerdictKey<'k>, VerdictEntry>,
     key: &VerdictKey<'k>,
@@ -251,6 +259,10 @@ pub(super) fn cached_verdict<'k>(
         })
 }
 
+#[allow(
+    clippy::mutable_key_type,
+    reason = "VerdictKey ordering and hashing ignore the cached GlobMatcher interior state"
+)]
 pub(super) fn record_verdict(
     cache: &mut HashMap<VerdictKey<'static>, VerdictEntry>,
     key: VerdictKey<'static>,
@@ -287,7 +299,7 @@ impl PendingBoard {
         if self.pending.len() >= MAX_PENDING_APPROVALS {
             return None;
         }
-        let id = format!("{id_prefix}:{}", Uuid::now_v7().simple());
+        let id: Arc<str> = Arc::from(format!("{id_prefix}:{}", Uuid::now_v7().simple()));
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
@@ -304,7 +316,7 @@ impl PendingBoard {
     pub(super) fn enqueue(&mut self, pending: Arc<Pending>, slot: &PromptSlot) {
         self.queue
             .enqueue(&pending.id, slot, pending.created_at, &self.pending);
-        self.pending.insert(pending.id.clone(), pending);
+        self.pending.insert(Arc::clone(&pending.id), pending);
         self.changed.send_replace(());
     }
 
@@ -325,7 +337,7 @@ impl PendingBoard {
             let pending = self
                 .create(slot, id_prefix, || make(asked))
                 .ok_or(CapHit::Pendings)?;
-            self.waiters.insert(pending.id.clone(), vec![waiter]);
+            self.waiters.insert(Arc::clone(&pending.id), vec![waiter]);
             return Ok(Joined {
                 pending,
                 queued: true,
@@ -337,7 +349,7 @@ impl PendingBoard {
             }
             Some(waiters) => waiters.push(waiter),
             None => {
-                self.waiters.insert(pending.id.clone(), vec![waiter]);
+                self.waiters.insert(Arc::clone(&pending.id), vec![waiter]);
             }
         }
         Ok(Joined {
@@ -385,7 +397,7 @@ impl PendingBoard {
     }
 
     fn put_back(&mut self, pending: Arc<Pending>) {
-        self.pending.insert(pending.id.clone(), pending);
+        self.pending.insert(Arc::clone(&pending.id), pending);
         self.changed.send_replace(());
     }
 }
@@ -777,10 +789,7 @@ impl PolicyStore {
         if ctx.paths.project_root().is_some() {
             self.ask_project_files(&ctx, Asks::Any).await;
             if let Some(verdict) = self.capability_verdict(&kind, &ctx).await {
-                return PromptOutcome::Verdict(SettledVerdict {
-                    verdict,
-                    target_path: None,
-                });
+                return PromptOutcome::Verdict(SettledVerdict { verdict });
             }
         }
         let guard = match self.acquire_prompt_guard(&ctx, msg.name).await {
@@ -847,7 +856,6 @@ impl PolicyStore {
             Ok(settled) => PromptOutcome::Verdict(settled),
             Err(VerdictExit::ChannelClosed) => PromptOutcome::Verdict(SettledVerdict {
                 verdict: Verdict::denied(VerdictSource::Blocked),
-                target_path: None,
             }),
             Err(exit @ (VerdictExit::NoUi | VerdictExit::Timeout)) => {
                 self.inner.lock().await.pending.leave_closed(&pending.id);
@@ -900,10 +908,7 @@ impl PolicyStore {
             PendingWaiter::Verdict(tx) => Some(tx),
             _ => None,
         });
-        send_each(senders, SettledVerdict {
-            verdict,
-            target_path,
-        });
+        send_each(senders, SettledVerdict { verdict });
     }
 
     /// Finish every pending approval that the current declarative and session
@@ -1020,7 +1025,7 @@ impl PolicyStore {
             return PolicydError::from(error).into();
         }
 
-        let id = pending.id.as_str();
+        let id = pending.id.as_ref();
         let decided = match &pending.request {
             PendingRequest::Http(http) => self.decide_http(&pending, http, decision, named).await,
             PendingRequest::Elevation { ctx, argv } => {

@@ -394,7 +394,7 @@ impl Flow {
             connection_id: ProxyConnectionId::new(),
             flow: flow_key(protocol, synthetic_source, self.destination)?,
             policy_host: NormalizedPolicyHost::parse(&self.destination.ip().to_string())
-                .map_err(PolicyError::Rpc)?,
+                .map_err(|msg| PolicyError::Rpc(std::borrow::Cow::Owned(msg)))?,
             owner_cgroup: Some(Arc::clone(&self.freeze_key)),
         })
     }

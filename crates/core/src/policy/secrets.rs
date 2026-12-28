@@ -1,9 +1,13 @@
 //! Policy types, access lattice, matching, and validation for the `secrets`
 //! capability (`org.freedesktop.secrets`).
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap, fmt, sync::Arc};
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{MapAccess, Visitor},
+    ser::SerializeMap,
+};
 
 use crate::{hosts::glob_matches, policy::contains_glob_syntax};
 
@@ -164,6 +168,263 @@ pub struct SecretBatchInfo {
     pub total: u32,
 }
 
+/// One borrowed key/value attribute in a [`WireSecretRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireSecretAttribute<'a> {
+    /// Attribute key.
+    pub key: Cow<'a, str>,
+    /// Attribute value.
+    pub value: Cow<'a, str>,
+}
+
+const INLINE_SECRET_ATTRS: usize = 8;
+
+/// Inline-first attribute list for [`WireSecretRequest`], covariant in `'a`.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline attributes avoid heap allocation on normal Secret Service lookups"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireSecretAttributes<'a> {
+    /// Attributes stored inline without heap allocation.
+    Inline {
+        /// Number of populated entries in `items`.
+        len: u8,
+        /// Inline storage slots.
+        items: [Option<WireSecretAttribute<'a>>; INLINE_SECRET_ATTRS],
+    },
+    /// Attributes overflowing inline capacity.
+    Heap(Vec<WireSecretAttribute<'a>>),
+}
+
+impl Default for WireSecretAttributes<'_> {
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [const { None }; INLINE_SECRET_ATTRS],
+        }
+    }
+}
+
+impl<'a> WireSecretAttributes<'a> {
+    /// Return an empty inline attribute list.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [const { None }; INLINE_SECRET_ATTRS],
+        }
+    }
+
+    /// Construct from an owned [`BTreeMap`] by borrowing keys and values.
+    #[must_use]
+    pub fn from_map(map: &'a BTreeMap<String, String>) -> Self {
+        let mut attrs = Self::empty();
+        for (k, v) in map {
+            attrs.insert(Cow::Borrowed(k.as_str()), Cow::Borrowed(v.as_str()));
+        }
+        attrs
+    }
+
+    /// Insert a key/value attribute, replacing any existing entry with the same
+    /// key.
+    pub fn insert(&mut self, key: Cow<'a, str>, value: Cow<'a, str>) {
+        match self {
+            Self::Inline { len, items } => {
+                let count = usize::from(*len);
+                for slot in &mut items[..count] {
+                    if let Some(existing) = slot
+                        && existing.key == key
+                    {
+                        existing.value = value;
+                        return;
+                    }
+                }
+                if count < INLINE_SECRET_ATTRS {
+                    items[count] = Some(WireSecretAttribute { key, value });
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_SECRET_ATTRS * 2);
+                    for slot in &mut items[..count] {
+                        if let Some(existing) = slot.take() {
+                            vec.push(existing);
+                        }
+                    }
+                    vec.push(WireSecretAttribute { key, value });
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => {
+                if let Some(existing) = vec.iter_mut().find(|entry| entry.key == key) {
+                    existing.value = value;
+                } else {
+                    vec.push(WireSecretAttribute { key, value });
+                }
+            }
+        }
+    }
+
+    /// Look up an attribute value by key.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.iter()
+            .find(|attr| attr.key == key)
+            .map(|attr| attr.value.as_ref())
+    }
+
+    /// Whether there are no attributes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Heap(vec) => vec.is_empty(),
+        }
+    }
+
+    /// Number of stored attributes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    /// Iterate over all stored attributes.
+    pub fn iter(&self) -> impl Iterator<Item = &WireSecretAttribute<'a>> {
+        let slice = match self {
+            Self::Inline { len, items } => &items[..usize::from(*len)],
+            Self::Heap(_) => &[],
+        };
+        let heap = match self {
+            Self::Inline { .. } => &[][..],
+            Self::Heap(vec) => vec.as_slice(),
+        };
+        slice.iter().filter_map(Option::as_ref).chain(heap.iter())
+    }
+
+    /// Convert into an owned [`BTreeMap`].
+    #[must_use]
+    pub fn into_map(self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        match self {
+            Self::Inline { len, items } => {
+                for attr in items.into_iter().take(usize::from(len)).flatten() {
+                    map.insert(attr.key.into_owned(), attr.value.into_owned());
+                }
+            }
+            Self::Heap(vec) => {
+                for attr in vec {
+                    map.insert(attr.key.into_owned(), attr.value.into_owned());
+                }
+            }
+        }
+        map
+    }
+}
+
+impl Serialize for WireSecretAttributes<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for attr in self.iter() {
+            map.serialize_entry(attr.key.as_ref(), attr.value.as_ref())?;
+        }
+        map.end()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for WireSecretAttributes<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AttrsVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        #[derive(Deserialize)]
+        struct BorrowedStr<'a>(#[serde(borrow)] Cow<'a, str>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for AttrsVisitor<'a> {
+            type Value = WireSecretAttributes<'a>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of secret attribute strings")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut attrs = WireSecretAttributes::empty();
+                while let Some(key) = access.next_key::<BorrowedStr<'a>>()? {
+                    let value = access.next_value::<BorrowedStr<'a>>()?;
+                    attrs.insert(key.0, value.0);
+                }
+                Ok(attrs)
+            }
+        }
+
+        deserializer.deserialize_map(AttrsVisitor(std::marker::PhantomData))
+    }
+}
+
+/// Borrowed wire representation of [`SecretRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSecretRequest<'a> {
+    /// Partition the target secret belongs to.
+    pub partition: SecretPartition,
+
+    /// Resolved concrete collection segment (e.g. `kdewallet`, `login`).
+    #[serde(borrow)]
+    pub collection: Cow<'a, str>,
+
+    /// Whether `collection` is currently the target of
+    /// `/org/freedesktop/secrets/aliases/default`.
+    pub is_default_collection: bool,
+
+    /// Normalized client attributes.
+    #[serde(borrow, default)]
+    pub attributes: WireSecretAttributes<'a>,
+
+    /// Human-readable item label.
+    #[serde(borrow)]
+    pub label: Cow<'a, str>,
+
+    /// Required access level (`Read`, `Write`, or `Delete`).
+    pub access: SecretAccess,
+
+    /// Intercepted Secret Service operation.
+    pub operation: SecretOperation,
+
+    /// Set on `CreateItem` calls to surface replace context in prompts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
+
+    /// Present only for multi-item `Service.GetSecrets` batches (`total > 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<SecretBatchInfo>,
+}
+
+impl WireSecretRequest<'_> {
+    /// Convert into an owned [`SecretRequest`].
+    #[must_use]
+    pub fn into_owned(self) -> SecretRequest {
+        SecretRequest {
+            partition: self.partition,
+            collection: self.collection.into_owned(),
+            is_default_collection: self.is_default_collection,
+            attributes: self.attributes.into_map(),
+            label: self.label.into_owned(),
+            access: self.access,
+            operation: self.operation,
+            replace: self.replace,
+            batch: self.batch,
+        }
+    }
+}
+
 /// Runtime secret operation intercepted by `dbus-proxy` and evaluated by
 /// `policyd`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -309,6 +570,45 @@ impl SecretTarget {
     /// declared package; `own_package` rules never match unattributed callers.
     #[must_use]
     pub fn matches(&self, req: &SecretRequest, attributed_package: bool) -> bool {
+        self.matches_fields(
+            req.partition,
+            req.access,
+            &req.collection,
+            req.is_default_collection,
+            &req.label,
+            |key| req.attributes.get(key).map(String::as_str),
+            attributed_package,
+        )
+    }
+
+    /// Whether this durable target matches borrowed wire secret request `req`.
+    #[must_use]
+    pub fn matches_wire(&self, req: &WireSecretRequest<'_>, attributed_package: bool) -> bool {
+        self.matches_fields(
+            req.partition,
+            req.access,
+            &req.collection,
+            req.is_default_collection,
+            &req.label,
+            |key| req.attributes.get(key),
+            attributed_package,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared matcher avoids allocating a SecretRequest from WireSecretRequest"
+    )]
+    fn matches_fields<'a>(
+        &self,
+        partition: SecretPartition,
+        access: SecretAccess,
+        collection: &str,
+        is_default_collection: bool,
+        label: &str,
+        get_attr: impl Fn(&str) -> Option<&'a str>,
+        attributed_package: bool,
+    ) -> bool {
         if self.validate().is_err() {
             return false;
         }
@@ -317,30 +617,28 @@ impl SecretTarget {
             return false;
         }
 
-        if self.partition != req.partition || !self.access.covers(req.access) {
+        if self.partition != partition || !self.access.covers(access) {
             return false;
         }
 
         let collection_matches = self.collection == "*"
-            || (self.collection == "default" && req.is_default_collection)
-            || self.collection == req.collection
-            || glob_matches(&self.collection, &req.collection);
+            || (self.collection == "default" && is_default_collection)
+            || self.collection == collection
+            || glob_matches(&self.collection, collection);
         if !collection_matches {
             return false;
         }
 
         let attributes_match = self.attributes.iter().all(|(key, pattern)| {
-            req.attributes
-                .get(key)
-                .is_some_and(|value| value == pattern || glob_matches(pattern, value))
+            get_attr(key).is_some_and(|value| value == pattern || glob_matches(pattern, value))
         });
         if !attributes_match {
             return false;
         }
 
         if let Some(pattern) = &self.label
-            && req.label != *pattern
-            && !glob_matches(pattern, &req.label)
+            && label != pattern
+            && !glob_matches(pattern, label)
         {
             return false;
         }
@@ -401,13 +699,13 @@ pub struct SecretRule {
 
     /// Optional human-readable annotation attached to the rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
+    pub comment: Option<Arc<str>>,
 }
 
 impl SecretRule {
     /// Construct a new rule from a target and comment.
     #[must_use]
-    pub fn new(target: SecretTarget, comment: impl Into<String>) -> Self {
+    pub fn new(target: SecretTarget, comment: impl Into<Arc<str>>) -> Self {
         Self {
             target,
             comment: Some(comment.into()),
@@ -418,6 +716,12 @@ impl SecretRule {
     #[must_use]
     pub fn matches(&self, req: &SecretRequest, attributed_package: bool) -> bool {
         self.target.matches(req, attributed_package)
+    }
+
+    /// Whether this rule matches borrowed wire secret request `req`.
+    #[must_use]
+    pub fn matches_wire(&self, req: &WireSecretRequest<'_>, attributed_package: bool) -> bool {
+        self.target.matches_wire(req, attributed_package)
     }
 }
 

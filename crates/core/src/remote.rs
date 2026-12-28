@@ -127,12 +127,24 @@ impl RemoteHost {
     /// Whether any remote direct-network deny rule covers `ip`/`port`/`names`.
     #[must_use]
     pub fn denies_direct(&self, ip: std::net::IpAddr, port: u16, names: &[String]) -> bool {
+        self.denies_direct_iter(ip, port, &names.iter().map(String::as_str))
+    }
+
+    /// Whether any remote direct-network deny rule covers `ip`/`port` or any
+    /// DNS name yielded by `names`.
+    #[must_use]
+    pub fn denies_direct_iter<'a>(
+        &self,
+        ip: std::net::IpAddr,
+        port: u16,
+        names: &(impl Iterator<Item = &'a str> + Clone),
+    ) -> bool {
         let ip = crate::hosts::canonicalize_ip(ip);
         self.network
             .direct
             .deny
             .iter()
-            .any(|rule| rule.port == port && endpoint_matches(&rule.host, ip, names, true))
+            .any(|rule| rule.port == port && endpoint_matches_deny(&rule.host, ip, names.clone()))
     }
 
     /// Whether any remote direct-network or HTTP deny rule covers `request`.
@@ -143,7 +155,19 @@ impl RemoteHost {
         ip: std::net::IpAddr,
         names: &[String],
     ) -> bool {
-        self.denies_direct(ip, request.url.authority.port().get(), names)
+        self.denies_http_iter(request, ip, &names.iter().map(String::as_str))
+    }
+
+    /// Whether any remote direct-network or HTTP deny rule covers `request`,
+    /// given an iterator of DNS names.
+    #[must_use]
+    pub fn denies_http_iter<'a>(
+        &self,
+        request: &HttpRequest,
+        ip: std::net::IpAddr,
+        names: &(impl Iterator<Item = &'a str> + Clone),
+    ) -> bool {
+        self.denies_direct_iter(ip, request.url.authority.port().get(), names)
             || self
                 .network
                 .http
@@ -339,19 +363,33 @@ pub enum EgressRule {
     Http(Box<crate::HttpRuleTarget>),
 }
 
-/// A direct rule may cover the address, or a uniquely attributed DNS name.
-/// A deny must also cover aliases of a shared address.
-#[must_use]
-pub fn endpoint_matches(pattern: &str, ip: std::net::IpAddr, names: &[String], deny: bool) -> bool {
-    let ip = crate::hosts::canonicalize_ip(ip);
+fn normalize_endpoint_pattern(pattern: &str) -> &str {
     let trimmed = pattern.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .filter(|inner| inner.parse::<std::net::IpAddr>().is_ok())
         .unwrap_or(trimmed);
-    let pattern = unbracketed.strip_suffix('.').unwrap_or(unbracketed);
-    crate::host_pattern_matches(pattern, &ip.to_string())
+    unbracketed.strip_suffix('.').unwrap_or(unbracketed)
+}
+
+fn endpoint_matches_deny<'a>(
+    pattern: &str,
+    ip: std::net::IpAddr,
+    mut names: impl Iterator<Item = &'a str>,
+) -> bool {
+    let pattern = normalize_endpoint_pattern(pattern);
+    crate::hosts::host_pattern_matches_ip(pattern, ip)
+        || names.any(|name| crate::host_pattern_matches(pattern, name))
+}
+
+/// A direct rule may cover the address, or a uniquely attributed DNS name.
+/// A deny must also cover aliases of a shared address.
+#[must_use]
+pub fn endpoint_matches(pattern: &str, ip: std::net::IpAddr, names: &[String], deny: bool) -> bool {
+    let ip = crate::hosts::canonicalize_ip(ip);
+    let pattern = normalize_endpoint_pattern(pattern);
+    crate::hosts::host_pattern_matches_ip(pattern, ip)
         || ((deny || names.len() == 1)
             && names
                 .iter()

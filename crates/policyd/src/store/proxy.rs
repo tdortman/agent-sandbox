@@ -12,8 +12,10 @@ use agent_sandbox_core::{
     AttributionToken, CheckReply, FlowClaimReply, FlowProtocol, FlowRegistration, HttpCheckReply,
     HttpRequest, NetworkFlowKey, NetworkFlowSelector, ProcessIds, ProxyConnectionId,
     ProxyRequestId, ProxySessionReply, ProxySessionToken, ResolvedRequestContext, SocketIdentity,
-    VerdictSource, scheme_for,
-    socket_owner::{validate_socket_identity, validate_socket_identity_with_hint},
+    VerdictSource, WireHttpRequest, WireStringList, scheme_for,
+    socket_owner::{
+        FastSocketValidation, validate_socket_identity_discover, validate_socket_identity_fast_hint,
+    },
 };
 use tokio::sync::oneshot;
 
@@ -32,15 +34,40 @@ const UNCLAIMED_TTL: Duration = Duration::from_secs(30);
 const FLOW_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PROXY_CANCEL_TOMBSTONES: usize = 4096;
 
-fn proxy_error(message: impl Into<String>) -> PolicydError {
+fn proxy_error(message: impl Into<Cow<'static, str>>) -> PolicydError {
     PolicydError::Proxy(message.into())
 }
 
 /// A claimed flow as one network fallback check judges it.
-struct NetworkCheck {
-    host: String,
+pub struct NetworkCheck {
+    registration: Arc<FlowRegistration>,
     flow: NetworkFlowKey,
     ctx: Arc<ResolvedRequestContext>,
+}
+
+/// Result of attempting an inline non-prompting HTTP check.
+pub enum FastHttpCheck {
+    /// Decided without allocating a prompt or spawning a task.
+    Resolved(HttpCheckReply),
+    /// Undecided and interactive; caller must spawn
+    /// [`PolicyStore::finish_prompt_http_check`].
+    NeedsPrompt {
+        ctx: Arc<ResolvedRequestContext>,
+        cancel_rx: oneshot::Receiver<()>,
+        request: HttpRequest,
+    },
+}
+
+/// Result of attempting an inline non-prompting network-flow check.
+pub enum FastNetworkCheck {
+    /// Decided without allocating a prompt or spawning a task.
+    Resolved(CheckReply),
+    /// Undecided and interactive; caller must spawn
+    /// [`PolicyStore::finish_prompt_network_check`].
+    NeedsPrompt {
+        flow: NetworkCheck,
+        cancel_rx: oneshot::Receiver<()>,
+    },
 }
 
 /// What owner revalidation needs of a claimed flow, copied out of the lock.
@@ -58,29 +85,34 @@ struct RebindSnapshot {
 
 enum CheckAdmission {
     Canceled,
-    Ready(oneshot::Receiver<()>),
+    Ready,
 }
 
 async fn revalidate_owner(
     owner: SocketIdentity,
     fd_hint: Option<u32>,
     approval_timeout: Duration,
-    verb: &str,
-) -> Result<(), PolicydError> {
-    let valid = tokio::time::timeout(
+    verb: &'static str,
+) -> Result<Option<u32>, PolicydError> {
+    if let Some(hint) = fd_hint {
+        match validate_socket_identity_fast_hint(owner, hint) {
+            FastSocketValidation::Valid => return Ok(Some(hint)),
+            FastSocketValidation::Invalid => return Err(proxy_error("socket owner changed")),
+            FastSocketValidation::NeedsScan => {}
+        }
+    }
+
+    let validation = tokio::time::timeout(
         approval_timeout,
-        tokio::task::spawn_blocking(move || match fd_hint {
-            Some(hint) => validate_socket_identity_with_hint(owner, Some(hint)),
-            None => validate_socket_identity(owner),
-        }),
+        tokio::task::spawn_blocking(move || validate_socket_identity_discover(owner, fd_hint)),
     )
     .await
     .map_err(|_| proxy_error(format!("socket owner {verb} timed out")))?
     .map_err(|_| proxy_error(format!("socket owner {verb} failed")))?;
-    if !valid {
+    if !validation.valid {
         return Err(proxy_error("socket owner changed"));
     }
-    Ok(())
+    Ok(validation.leader_fd)
 }
 
 fn same_socket_owner(a: SocketIdentity, b: SocketIdentity) -> bool {
@@ -128,7 +160,7 @@ fn commit_flow_claim(
 fn register_check_cancellation(
     inner: &mut PolicyDecisionState,
     key: &ProxyCheckId,
-    duplicate_msg: &str,
+    duplicate_msg: &'static str,
 ) -> Result<CheckAdmission, PolicydError> {
     validate_session(inner, &key.session)?;
     match inner.proxy_cancellations.get(key) {
@@ -136,17 +168,44 @@ fn register_check_cancellation(
             inner.proxy_cancellations.remove(key);
             Ok(CheckAdmission::Canceled)
         }
-        Some(ProxyCancellation::Active(_)) => Err(proxy_error(duplicate_msg)),
+        Some(ProxyCancellation::Inline | ProxyCancellation::Active(_)) => {
+            Err(proxy_error(duplicate_msg))
+        }
         None => {
             if inner.proxy_cancellations.len() >= MAX_PROXY_CANCEL_TOMBSTONES {
                 return Err(proxy_error("too many in-flight proxy checks"));
             }
-            let (tx, rx) = oneshot::channel();
             inner
                 .proxy_cancellations
-                .insert(*key, ProxyCancellation::Active(tx));
-            Ok(CheckAdmission::Ready(rx))
+                .insert(*key, ProxyCancellation::Inline);
+            Ok(CheckAdmission::Ready)
         }
+    }
+}
+
+fn finish_inline_proxy_check(inner: &mut PolicyDecisionState, key: &ProxyCheckId) -> bool {
+    matches!(
+        inner.proxy_cancellations.remove(key),
+        Some(ProxyCancellation::Inline)
+    )
+}
+
+fn upgrade_proxy_check_to_prompt(
+    inner: &mut PolicyDecisionState,
+    key: &ProxyCheckId,
+) -> Option<oneshot::Receiver<()>> {
+    if matches!(
+        inner.proxy_cancellations.get(key),
+        Some(ProxyCancellation::Inline)
+    ) {
+        let (tx, rx) = oneshot::channel();
+        inner
+            .proxy_cancellations
+            .insert(*key, ProxyCancellation::Active(tx));
+        Some(rx)
+    } else {
+        inner.proxy_cancellations.remove(key);
+        None
     }
 }
 
@@ -257,11 +316,19 @@ impl PolicyStore {
         let context = self.flow_context(&registration);
         if super::remote::enabled() {
             let port = registration.flow().destination_port().get();
-            if self.policy_denied(
-                &registration.flow().destination_ip().to_string(),
-                port,
-                &context,
-            ) || self.policy_denied(&registration.policy_host().to_string(), port, &context)
+            let mut host_buf = agent_sandbox_core::StackBuf::<45>::new();
+            let ip_buf = agent_sandbox_core::StackBuf::<45>::try_fmt(format_args!(
+                "{}",
+                registration.flow().destination_ip()
+            ));
+            let ip_str = ip_buf.as_ref().and_then(|b| b.as_str().ok()).unwrap_or("");
+            let merged = self.merged_for_worker(&context);
+            if Self::policy_denied_in(&merged, ip_str, port)
+                || Self::policy_denied_in(
+                    &merged,
+                    registration.policy_host().as_str_into(&mut host_buf),
+                    port,
+                )
             {
                 return Err(proxy_error("destination is denied by policy"));
             }
@@ -287,9 +354,12 @@ impl PolicyStore {
                 ));
             }
             if existing.claim.is_none() {
-                existing.registration = Arc::new(registration);
-                existing.owner_fd_hint = owner_fd_hint;
-                existing.context = Arc::new(context);
+                if existing.owner_fd_hint != owner_fd_hint {
+                    existing.owner_fd_hint = owner_fd_hint;
+                }
+                if *existing.context != context {
+                    existing.context = Arc::new(context);
+                }
             }
             existing.last_check = now;
             return Ok(());
@@ -401,25 +471,155 @@ impl PolicyStore {
         &self,
         key: &ProxyCheckId,
         attribution_token: &AttributionToken,
-        duplicate_msg: &str,
+        duplicate_msg: &'static str,
         read: impl FnOnce(&ProxyFlowState) -> T,
-    ) -> Result<Option<AdmittedCheck<T>>, PolicydError> {
+    ) -> Result<Option<T>, PolicydError> {
         let admission =
             register_check_cancellation(&mut *self.inner.lock().await, key, duplicate_msg)?;
-        let cancel_rx = match admission {
-            CheckAdmission::Canceled => return Ok(None),
-            CheckAdmission::Ready(rx) => rx,
-        };
+        if matches!(admission, CheckAdmission::Canceled) {
+            return Ok(None);
+        }
         match self
             .flow_for_check(&key.session, attribution_token, read)
             .await
         {
-            Ok(flow) => Ok(Some(AdmittedCheck { flow, cancel_rx })),
+            Ok(flow) => Ok(Some(flow)),
             Err(err) => {
                 self.inner.lock().await.proxy_cancellations.remove(key);
                 Err(err)
             }
         }
+    }
+
+    /// Attempt to answer a network fallback check inline without spawning a
+    /// task or cloning `aliases`. Only returns
+    /// [`FastNetworkCheck::NeedsPrompt`] when an interactive approval prompt is
+    /// actually required.
+    ///
+    /// # Errors
+    /// Returns [`PolicydError`] when the session, claim, or request ID is
+    /// invalid.
+    pub(crate) async fn try_fast_check_network_flow(
+        &self,
+        proxy_session: ProxySessionToken,
+        request_id: ProxyRequestId,
+        attribution_token: AttributionToken,
+        aliases: &WireStringList<'_>,
+    ) -> Result<FastNetworkCheck, PolicydError> {
+        let key = ProxyCheckId {
+            session: proxy_session,
+            request: request_id,
+        };
+        let Some(flow) = self
+            .begin_proxy_check(
+                &key,
+                &attribution_token,
+                "duplicate in-flight network request ID",
+                |state| NetworkCheck {
+                    registration: Arc::clone(&state.registration),
+                    flow: *state.registration.flow(),
+                    ctx: Arc::clone(&state.context),
+                },
+            )
+            .await?
+        else {
+            return Ok(FastNetworkCheck::Resolved(CheckReply::blocked(
+                "agent-sandbox: network check cancelled",
+            )));
+        };
+        let port = flow.flow.destination_port().get();
+        let mut host_buf = agent_sandbox_core::StackBuf::<45>::new();
+        let host = flow.registration.policy_host().as_str_into(&mut host_buf);
+        if super::remote::enabled() {
+            let ip_buf = agent_sandbox_core::StackBuf::<45>::try_fmt(format_args!(
+                "{}",
+                flow.flow.destination_ip()
+            ));
+            let ip_str = ip_buf.as_ref().and_then(|b| b.as_str().ok()).unwrap_or("");
+            let merged = self.merged_for_worker(&flow.ctx);
+            if Self::policy_denied_in(&merged, ip_str, port)
+                || Self::policy_denied_in(&merged, host, port)
+                || aliases
+                    .iter()
+                    .any(|alias| Self::policy_denied_in(&merged, alias, port))
+            {
+                let reply = if finish_inline_proxy_check(&mut *self.inner.lock().await, &key) {
+                    CheckReply::denied(VerdictSource::policy())
+                } else {
+                    CheckReply::blocked("agent-sandbox: network check cancelled")
+                };
+                return Ok(FastNetworkCheck::Resolved(reply));
+            }
+        }
+        if let Some(verdict) = self
+            .network_verdict_normalized(host, port, &flow.ctx, true)
+            .await
+        {
+            let reply = if finish_inline_proxy_check(&mut *self.inner.lock().await, &key) {
+                CheckReply::from_verdict(verdict)
+            } else {
+                CheckReply::blocked("agent-sandbox: network check cancelled")
+            };
+            return Ok(FastNetworkCheck::Resolved(reply));
+        }
+        if !self.args.interactive_approval {
+            let reply = if finish_inline_proxy_check(&mut *self.inner.lock().await, &key) {
+                CheckReply::denied(VerdictSource::Blocked)
+            } else {
+                CheckReply::blocked("agent-sandbox: network check cancelled")
+            };
+            return Ok(FastNetworkCheck::Resolved(reply));
+        }
+        let Some(cancel_rx) = upgrade_proxy_check_to_prompt(&mut *self.inner.lock().await, &key)
+        else {
+            return Ok(FastNetworkCheck::Resolved(CheckReply::blocked(
+                "agent-sandbox: network check cancelled",
+            )));
+        };
+        Ok(FastNetworkCheck::NeedsPrompt { flow, cancel_rx })
+    }
+
+    /// Finish an interactive network fallback check started by
+    /// [`Self::try_fast_check_network_flow`].
+    ///
+    /// # Errors
+    /// Returns [`PolicydError`] only if prompt handling fails.
+    pub(crate) async fn finish_prompt_network_check(
+        &self,
+        proxy_session: ProxySessionToken,
+        request_id: ProxyRequestId,
+        flow: NetworkCheck,
+        cancel_rx: oneshot::Receiver<()>,
+        aliases: Vec<String>,
+    ) -> Result<CheckReply, PolicydError> {
+        let key = ProxyCheckId {
+            session: proxy_session,
+            request: request_id,
+        };
+        let NetworkCheck {
+            registration,
+            flow,
+            ctx,
+        } = flow;
+        let port = flow.destination_port().get();
+        let mut host_buf = agent_sandbox_core::StackBuf::<45>::new();
+        let host = registration.policy_host().as_str_into(&mut host_buf);
+        let reply = self
+            .request_network_approval_with_aliases_cancellable(
+                NetworkAsk {
+                    host,
+                    port,
+                    scheme: scheme_for(flow.protocol(), port),
+                    url: Cow::Borrowed(""),
+                    aliases: WireStringList::from_strings(&aliases),
+                },
+                &ctx,
+                Some(key),
+                Some(cancel_rx),
+            )
+            .await;
+        self.inner.lock().await.proxy_cancellations.remove(&key);
+        Ok(reply)
     }
 
     /// Evaluate a transport fallback for an attributed flow.
@@ -432,77 +632,48 @@ impl PolicyStore {
         proxy_session: ProxySessionToken,
         request_id: ProxyRequestId,
         attribution_token: AttributionToken,
-        aliases: Vec<String>,
+        aliases: WireStringList<'_>,
     ) -> Result<CheckReply, PolicydError> {
-        let key = ProxyCheckId {
-            session: proxy_session,
-            request: request_id,
-        };
-        let Some(AdmittedCheck { flow, cancel_rx }) = self
-            .begin_proxy_check(
-                &key,
-                &attribution_token,
-                "duplicate in-flight network request ID",
-                |state| NetworkCheck {
-                    host: state.registration.policy_host().to_string(),
-                    flow: *state.registration.flow(),
-                    ctx: Arc::clone(&state.context),
-                },
-            )
+        match self
+            .try_fast_check_network_flow(proxy_session, request_id, attribution_token, &aliases)
             .await?
-        else {
-            return Ok(CheckReply::blocked(
-                "agent-sandbox: network check cancelled",
-            ));
-        };
-        let NetworkCheck { host, flow, ctx } = flow;
-        let port = flow.destination_port().get();
-        if super::remote::enabled()
-            && (self.policy_denied(&flow.destination_ip().to_string(), port, &ctx)
-                || self.policy_denied(&host, port, &ctx)
-                || aliases.iter().any(|a| self.policy_denied(a, port, &ctx)))
         {
-            self.inner.lock().await.proxy_cancellations.remove(&key);
-            return Ok(CheckReply::denied(VerdictSource::policy()));
+            FastNetworkCheck::Resolved(reply) => Ok(reply),
+            FastNetworkCheck::NeedsPrompt { flow, cancel_rx } => {
+                self.finish_prompt_network_check(
+                    proxy_session,
+                    request_id,
+                    flow,
+                    cancel_rx,
+                    aliases.into_owned_vec(),
+                )
+                .await
+            }
         }
-        let reply = self
-            .request_network_approval_with_aliases_cancellable(
-                NetworkAsk {
-                    host: &host,
-                    port,
-                    scheme: scheme_for(flow.protocol(), port),
-                    url: Cow::Borrowed(""),
-                    aliases,
-                },
-                &ctx,
-                Some(key),
-                Some(cancel_rx),
-            )
-            .await;
-        self.inner.lock().await.proxy_cancellations.remove(&key);
-        Ok(reply)
     }
 
-    /// Evaluate one decoded HTTP request for an attributed flow.
+    /// Attempt to answer an HTTP check inline without spawning a task. Only
+    /// returns [`FastHttpCheck::NeedsPrompt`] when an interactive approval
+    /// prompt is actually required.
     ///
     /// # Errors
-    /// Returns [`PolicydError`] when the session, claim, or request ID is
-    /// invalid.
-    pub async fn check_http(
+    /// Returns [`PolicydError`] when the session, claim, request, or request ID
+    /// is invalid.
+    pub(crate) async fn try_fast_check_http(
         &self,
         proxy_session: ProxySessionToken,
         request_id: ProxyRequestId,
         attribution_token: AttributionToken,
-        request: HttpRequest,
-    ) -> Result<HttpCheckReply, PolicydError> {
+        request: &WireHttpRequest<'_>,
+    ) -> Result<FastHttpCheck, PolicydError> {
+        let parsed = request
+            .parse_ref()
+            .map_err(|_| proxy_error("invalid HTTP request"))?;
         let key = ProxyCheckId {
             session: proxy_session,
             request: request_id,
         };
-        let Some(AdmittedCheck {
-            flow: ctx,
-            cancel_rx,
-        }) = self
+        let Some(ctx) = self
             .begin_proxy_check(
                 &key,
                 &attribution_token,
@@ -511,12 +682,70 @@ impl PolicyStore {
             )
             .await?
         else {
-            return Ok(HttpCheckReply::blocked(
+            return Ok(FastHttpCheck::Resolved(HttpCheckReply::blocked(
                 "agent-sandbox: HTTP check cancelled",
-            ));
+            )));
+        };
+        if let Some(verdict) = self.evaluate_http_ref(&parsed, &ctx).await {
+            let reply = if finish_inline_proxy_check(&mut *self.inner.lock().await, &key) {
+                HttpCheckReply::from_verdict(verdict)
+            } else {
+                HttpCheckReply::blocked("agent-sandbox: HTTP check cancelled")
+            };
+            return Ok(FastHttpCheck::Resolved(reply));
+        }
+        if !self.args.interactive_approval {
+            let reply = if finish_inline_proxy_check(&mut *self.inner.lock().await, &key) {
+                HttpCheckReply::blocked("agent-sandbox: HTTP approval is disabled")
+            } else {
+                HttpCheckReply::blocked("agent-sandbox: HTTP check cancelled")
+            };
+            return Ok(FastHttpCheck::Resolved(reply));
+        }
+        if ctx.ids.pid().is_none() {
+            let reply = if finish_inline_proxy_check(&mut *self.inner.lock().await, &key) {
+                HttpCheckReply::blocked(
+                    "agent-sandbox: cannot identify sandbox process for HTTP approval",
+                )
+            } else {
+                HttpCheckReply::blocked("agent-sandbox: HTTP check cancelled")
+            };
+            return Ok(FastHttpCheck::Resolved(reply));
+        }
+        let Some(cancel_rx) = upgrade_proxy_check_to_prompt(&mut *self.inner.lock().await, &key)
+        else {
+            return Ok(FastHttpCheck::Resolved(HttpCheckReply::blocked(
+                "agent-sandbox: HTTP check cancelled",
+            )));
+        };
+        Ok(FastHttpCheck::NeedsPrompt {
+            ctx,
+            cancel_rx,
+            request: parsed.into_owned(),
+        })
+    }
+
+    /// Finish an interactive HTTP check started by
+    /// [`Self::try_fast_check_http`].
+    ///
+    /// # Errors
+    /// Returns [`PolicydError`] when the request cannot be registered or the
+    /// proxy session is invalid.
+    pub(crate) async fn finish_prompt_http_check(
+        &self,
+        proxy_session: ProxySessionToken,
+        request_id: ProxyRequestId,
+        attribution_token: AttributionToken,
+        request: HttpRequest,
+        ctx: Arc<ResolvedRequestContext>,
+        cancel_rx: oneshot::Receiver<()>,
+    ) -> Result<HttpCheckReply, PolicydError> {
+        let key = ProxyCheckId {
+            session: proxy_session,
+            request: request_id,
         };
         let result = {
-            let approval = self.request_http_approval(
+            let approval = self.request_http_approval_after_eval(
                 key.session,
                 request_id,
                 attribution_token,
@@ -537,6 +766,41 @@ impl PolicyStore {
         result
     }
 
+    /// Evaluate one decoded HTTP request for an attributed flow.
+    ///
+    /// # Errors
+    /// Returns [`PolicydError`] when the session, claim, or request ID is
+    /// invalid.
+    pub async fn check_http(
+        &self,
+        proxy_session: ProxySessionToken,
+        request_id: ProxyRequestId,
+        attribution_token: AttributionToken,
+        request: &WireHttpRequest<'_>,
+    ) -> Result<HttpCheckReply, PolicydError> {
+        match self
+            .try_fast_check_http(proxy_session, request_id, attribution_token, request)
+            .await?
+        {
+            FastHttpCheck::Resolved(reply) => Ok(reply),
+            FastHttpCheck::NeedsPrompt {
+                ctx,
+                cancel_rx,
+                request,
+            } => {
+                self.finish_prompt_http_check(
+                    proxy_session,
+                    request_id,
+                    attribution_token,
+                    request,
+                    ctx,
+                    cancel_rx,
+                )
+                .await
+            }
+        }
+    }
+
     /// Cancel a pending proxy check.
     ///
     /// # Errors
@@ -553,9 +817,20 @@ impl PolicyStore {
         let cancel = {
             let mut inner = self.inner.lock().await;
             validate_session(&inner, &key.session)?;
-            match inner.proxy_cancellations.remove(&key) {
-                Some(ProxyCancellation::Active(sender)) => Some(sender),
+            match inner.proxy_cancellations.get(&key) {
+                Some(ProxyCancellation::Inline) => {
+                    inner
+                        .proxy_cancellations
+                        .insert(key, ProxyCancellation::Canceled);
+                    None
+                }
                 Some(ProxyCancellation::Canceled) => None,
+                Some(ProxyCancellation::Active(_)) => {
+                    match inner.proxy_cancellations.remove(&key) {
+                        Some(ProxyCancellation::Active(sender)) => Some(sender),
+                        _ => None,
+                    }
+                }
                 None => {
                     if inner.proxy_cancellations.len() >= MAX_PROXY_CANCEL_TOMBSTONES {
                         return Err(proxy_error("too many in-flight proxy checks"));
@@ -757,7 +1032,7 @@ impl PolicyStore {
             drop(inner);
             probe
         };
-        revalidate_owner(
+        let discovered_fd = revalidate_owner(
             probe.owner,
             probe.fd_hint,
             self.args.approval_timeout,
@@ -775,16 +1050,14 @@ impl PolicyStore {
         if state.registration.owner() != probe.owner || !claimed_by(state, attribution_token) {
             return Err(proxy_error("flow claim changed during revalidation"));
         }
+        if discovered_fd.is_some() {
+            state.owner_fd_hint = discovered_fd;
+        }
         state.last_check = Instant::now();
         let check = read(state);
         drop(inner);
         Ok(check)
     }
-}
-
-struct AdmittedCheck<T> {
-    flow: T,
-    cancel_rx: oneshot::Receiver<()>,
 }
 
 fn clear_proxy_session(inner: &mut PolicyDecisionState) -> Vec<oneshot::Sender<HttpCheckReply>> {

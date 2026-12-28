@@ -155,19 +155,20 @@ fn call(endpoint: &Endpoint, request: &RpcRequest) -> Result<Vec<OwnedFd>, ShimE
         }
 
         while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let text: Vec<u8> = pending.drain(..=end).collect();
-            let text = String::from_utf8_lossy(&text);
+            let parsed = {
+                let slice = pending[..end].trim_ascii();
+                if slice.is_empty() {
+                    pending.drain(..=end);
+                    continue;
+                }
+                serde_json::from_slice::<RpcMessage>(slice).map_err(|_| ShimError::Protocol)
+            };
+            pending.drain(..=end);
 
-            if text.trim().is_empty() {
-                continue;
-            }
-
-            if let RpcMessage::Reply(reply) =
-                serde_json::from_str(text.trim()).map_err(io::Error::from)?
-            {
+            if let RpcMessage::Reply(reply) = parsed? {
                 return match reply {
                     RpcReply::Simple(simple) if simple.ok => Ok(fds),
-                    RpcReply::Error(error) => Err(ShimError::Refused(error.error)),
+                    RpcReply::Error(error) => Err(ShimError::Refused(error.error.into_owned())),
                     _ => Err(ShimError::Protocol),
                 };
             }

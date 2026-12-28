@@ -3,7 +3,7 @@
 use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 
 use agent_sandbox_core::{
-    CheckReply, ResolvedRequestContext, Verdict, VerdictSource, normalize_host,
+    CheckReply, ResolvedRequestContext, Verdict, VerdictSource, WireStringList, normalize_host_cow,
 };
 use tokio::sync::oneshot;
 
@@ -60,7 +60,7 @@ pub struct NetworkAsk<'a> {
     pub port: u16,
     pub scheme: &'a str,
     pub url: Cow<'a, str>,
-    pub aliases: Vec<String>,
+    pub aliases: WireStringList<'a>,
 }
 
 impl PolicyStore {
@@ -107,11 +107,7 @@ impl PolicyStore {
             url,
             aliases,
         } = ask;
-        let policy_host = normalize_host(host);
-        if self.policy_denied_normalized(&policy_host, port, ctx) {
-            tracing::info!(%policy_host, port, "check deny (project policy)");
-            return CheckReply::denied(VerdictSource::policy());
-        }
+        let policy_host = normalize_host_cow(host);
         if let Some(verdict) = self
             .network_verdict_normalized(&policy_host, port, ctx, true)
             .await
@@ -133,9 +129,6 @@ impl PolicyStore {
                     }
                 },
                 None => asked.await,
-            }
-            if self.policy_denied_normalized(&policy_host, port, ctx) {
-                return CheckReply::denied(VerdictSource::policy());
             }
             if let Some(verdict) = self
                 .network_verdict_normalized(&policy_host, port, ctx, true)
@@ -195,11 +188,13 @@ impl PolicyStore {
                 |url| PendingRequest::Rule {
                     ctx: Arc::new(ctx.clone()),
                     ask: RuleAsk::Network(NetworkPending {
-                        host: policy_host.clone(),
+                        host: policy_host.clone().into_owned(),
                         port,
                         scheme: scheme.to_owned(),
                         url: url.into_owned(),
-                        aliases: agent_sandbox_core::hosts::sanitize_aliases(aliases),
+                        aliases: agent_sandbox_core::hosts::sanitize_aliases(
+                            aliases.into_owned_vec(),
+                        ),
                     }),
                 },
             )
@@ -222,7 +217,7 @@ impl PolicyStore {
                 NetworkWaitTarget {
                     ctx,
                     pending_id: &pending.id,
-                    policy_host,
+                    policy_host: policy_host.into_owned(),
                     port,
                     scheme,
                 },
@@ -270,16 +265,18 @@ impl PolicyStore {
         target: &NetworkWaitTarget<'_>,
         proxy: Option<&ProxyCheckId>,
         cache_blocked: bool,
-        message: &str,
+        message: &'static str,
     ) -> bool {
         let (canceled, last) = {
             let mut inner = self.inner.lock().await;
             let canceled = Self::remove_network_waiter_locked(&mut inner, target.pending_id, proxy);
             let last = !inner.pending.waiters.contains_key(target.pending_id);
             if cache_blocked && last {
+                let key =
+                    VerdictKey::network(target.ctx, &target.policy_host, target.port).into_owned();
                 record_verdict(
                     &mut inner.verdict_cache,
-                    VerdictKey::network(target.ctx, &target.policy_host, target.port).into_owned(),
+                    key,
                     Verdict::denied(VerdictSource::Blocked),
                 );
             }

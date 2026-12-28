@@ -12,31 +12,40 @@
 //!   a request about. Paths and session are left for policyd to attribute from
 //!   the process itself; nothing is read from its environment.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Serialize;
 
 use crate::{merge_policy::ProjectPolicyContext, rpc::RequestContext};
 
-fn non_empty_path(path: &Path) -> Option<&Path> {
-    if path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(path)
-    }
+fn non_empty_shared_path(path: Option<&Arc<Path>>) -> Option<&Path> {
+    path.map(Arc::as_ref)
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
-/// `path` by value, or `None` when it is empty.
-pub(crate) fn owned_non_empty(path: PathBuf) -> Option<PathBuf> {
-    (!path.as_os_str().is_empty()).then_some(path)
+fn shared_path_from_buf(path: PathBuf) -> Option<Arc<Path>> {
+    (!path.as_os_str().is_empty()).then(|| Arc::from(path.into_boxed_path()))
+}
+
+fn shared_non_empty(path: Option<Arc<Path>>) -> Option<Arc<Path>> {
+    path.filter(|path| !path.as_os_str().is_empty())
+}
+
+/// `path` as an owned [`PathBuf`], or `None` when it is absent or empty.
+pub(crate) fn owned_non_empty(path: Option<Arc<Path>>) -> Option<PathBuf> {
+    path.filter(|path| !path.as_os_str().is_empty())
+        .map(|path| path.to_path_buf())
 }
 
 /// Cwd / home / `project_root` after merging peer and env sources.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxPaths {
-    pub(crate) cwd: PathBuf,
-    pub(crate) home: PathBuf,
-    pub(crate) project_root: PathBuf,
+    pub(crate) cwd: Option<Arc<Path>>,
+    pub(crate) home: Option<Arc<Path>>,
+    pub(crate) project_root: Option<Arc<Path>>,
 }
 
 macro_rules! path_getters {
@@ -45,7 +54,7 @@ macro_rules! path_getters {
             $(#[$ref_meta])*
             #[must_use]
             pub fn $field(&self) -> Option<&Path> {
-                non_empty_path(&self.$field)
+                non_empty_shared_path(self.$field.as_ref())
             }
 
             $(#[$owned_meta])*
@@ -81,9 +90,9 @@ impl SandboxPaths {
         project_root: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            cwd: cwd.into(),
-            home: home.into(),
-            project_root: project_root.into(),
+            cwd: shared_path_from_buf(cwd.into()),
+            home: shared_path_from_buf(home.into()),
+            project_root: shared_path_from_buf(project_root.into()),
         }
     }
 
@@ -96,9 +105,24 @@ impl SandboxPaths {
         project_root: Option<PathBuf>,
     ) -> Self {
         Self {
-            cwd: cwd.unwrap_or_default(),
-            home: home.unwrap_or_default(),
-            project_root: project_root.unwrap_or_default(),
+            cwd: cwd.and_then(shared_path_from_buf),
+            home: home.and_then(shared_path_from_buf),
+            project_root: project_root.and_then(shared_path_from_buf),
+        }
+    }
+
+    /// Construct [`SandboxPaths`] directly from shared [`Arc<Path>`] values
+    /// without copying path bytes.
+    #[must_use]
+    pub fn from_shared(
+        cwd: Option<Arc<Path>>,
+        home: Option<Arc<Path>>,
+        project_root: Option<Arc<Path>>,
+    ) -> Self {
+        Self {
+            cwd: shared_non_empty(cwd),
+            home: shared_non_empty(home),
+            project_root: shared_non_empty(project_root),
         }
     }
 
@@ -112,9 +136,11 @@ impl SandboxPaths {
         project_root: Option<PathBuf>,
     ) -> Self {
         Self {
-            cwd: cwd.unwrap_or(self.cwd),
-            home: home.unwrap_or(self.home),
-            project_root: project_root.unwrap_or(self.project_root),
+            cwd: cwd.and_then(shared_path_from_buf).or(self.cwd),
+            home: home.and_then(shared_path_from_buf).or(self.home),
+            project_root: project_root
+                .and_then(shared_path_from_buf)
+                .or(self.project_root),
         }
     }
 }
@@ -179,10 +205,10 @@ pub struct ResolvedRequestContext {
     pub ids: ProcessIds,
 
     /// Sandbox session this request belongs to, if any.
-    pub sandbox_session_id: Option<String>,
+    pub sandbox_session_id: Option<Arc<str>>,
 
     /// Server-derived package attribution, if validated against the session.
-    pub package: Option<String>,
+    pub package: Option<Arc<str>>,
 }
 
 impl ResolvedRequestContext {
@@ -191,7 +217,7 @@ impl ResolvedRequestContext {
     pub const fn new(
         paths: SandboxPaths,
         ids: ProcessIds,
-        sandbox_session_id: Option<String>,
+        sandbox_session_id: Option<Arc<str>>,
     ) -> Self {
         Self {
             paths,
@@ -228,9 +254,13 @@ fn read_proc_environ_where(
     pid: u32,
     include: impl Fn(&[u8]) -> bool,
 ) -> std::collections::HashMap<String, String> {
-    let path = format!("/proc/{pid}/environ");
+    let Some(path) =
+        agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/environ"))
+    else {
+        return std::collections::HashMap::new();
+    };
 
-    let Ok(raw) = std::fs::read(&path) else {
+    let Ok(raw) = std::fs::read(path.as_path()) else {
         return std::collections::HashMap::new();
     };
 
@@ -274,7 +304,16 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
         return None;
     }
 
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    let path = agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/cwd"))?;
+    let mut buf = [0_u8; 4096];
+    match agent_sandbox_sysutil::readlink_into(path.as_path(), &mut buf) {
+        Ok(Some(len)) => {
+            use std::os::unix::ffi::OsStrExt;
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+        }
+        Ok(None) => std::fs::read_link(path.as_path()).ok(),
+        Err(_) => None,
+    }
 }
 
 /// Read the UID of a process from `/proc/<pid>/status`.
@@ -282,12 +321,10 @@ fn proc_uid(pid: u32) -> Option<u32> {
     if pid == 0 {
         return None;
     }
-    let path = format!("/proc/{pid}");
-    crate::internal::read_proc_status_field(Path::new(&path), "Uid:")?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+    let path = agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}"))?;
+    crate::internal::with_proc_status_field(path.as_path(), "Uid:", |values| {
+        values.split_whitespace().next()?.parse().ok()
+    })?
 }
 
 /// Look up the home directory for a user id from the system passwd database.
@@ -416,9 +453,11 @@ pub fn discover_git_project_root(path: &Path) -> Option<PathBuf> {
     let mut current = path.to_path_buf();
 
     loop {
-        let git_meta = current.join(".git");
+        current.push(".git");
+        let found = current.is_dir() || current.is_file();
+        current.pop();
 
-        if git_meta.is_dir() || git_meta.is_file() {
+        if found {
             return Some(current);
         }
 
@@ -447,12 +486,59 @@ pub fn sandbox_session_id_from_pid(pid: u32) -> Option<String> {
         return None;
     }
 
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let path = agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/environ"))?;
+    let mut stack = [0_u8; 4096];
+    let heap;
+    let raw: &[u8] = if let Some(len) =
+        agent_sandbox_sysutil::read_small_file_into(path.as_path(), &mut stack).ok()?
+    {
+        &stack[..len]
+    } else {
+        heap = std::fs::read(path.as_path()).ok()?;
+        &heap
+    };
 
     raw.rsplit(|&byte| byte == 0)
         .find_map(|entry| entry.strip_prefix(b"AGENT_SANDBOX_SESSION_ID="))
         .filter(|value| !value.is_empty())
         .map(|value| String::from_utf8_lossy(value).into_owned())
+}
+
+/// Call `f` with the cgroup v2 path `pid` belongs to, from
+/// `/proc/<pid>/cgroup`, avoiding heap allocation when the path fits on the
+/// stack.
+#[must_use]
+pub fn with_process_cgroup_path<R>(pid: u32, f: impl FnOnce(&Path) -> R) -> Option<R> {
+    if pid == 0 {
+        return None;
+    }
+
+    let proc_path =
+        agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/cgroup"))?;
+    let mut raw = [0_u8; 512];
+    let owned;
+    let contents = if let Some(len) =
+        agent_sandbox_sysutil::read_small_file_into(proc_path.as_path(), &mut raw).ok()?
+    {
+        std::str::from_utf8(&raw[..len]).ok()?
+    } else {
+        owned = std::fs::read_to_string(proc_path.as_path()).ok()?;
+        owned.as_str()
+    };
+
+    let relative = contents.lines().find_map(|line| {
+        let (hierarchy, path) = line.split_once("::")?;
+        (hierarchy == "0").then_some(path.trim_start_matches('/'))
+    })?;
+
+    if let Some(cgroup_buf) =
+        agent_sandbox_sysutil::StackBuf::<512>::try_fmt(format_args!("/sys/fs/cgroup/{relative}"))
+    {
+        Some(f(cgroup_buf.as_path()))
+    } else {
+        let owned_path = Path::new("/sys/fs/cgroup").join(relative);
+        Some(f(&owned_path))
+    }
 }
 
 /// The cgroup v2 path `pid` belongs to, from `/proc/<pid>/cgroup`.
@@ -462,18 +548,7 @@ pub fn sandbox_session_id_from_pid(pid: u32) -> Option<String> {
 /// a different sandbox's cgroup.
 #[must_use]
 pub fn process_cgroup_path(pid: u32) -> Option<PathBuf> {
-    if pid == 0 {
-        return None;
-    }
-
-    let contents = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-
-    let relative = contents.lines().find_map(|line| {
-        let (hierarchy, path) = line.split_once("::")?;
-        (hierarchy == "0").then_some(path)
-    })?;
-
-    Some(Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+    with_process_cgroup_path(pid, Path::to_path_buf)
 }
 
 /// Return process credentials for the peer of a connected Unix domain socket.
@@ -508,10 +583,8 @@ fn read_proc_ppid(pid: u32) -> Option<u32> {
     if pid == 0 {
         return None;
     }
-    let path = format!("/proc/{pid}");
-    crate::internal::read_proc_status_field(Path::new(&path), "PPid:")?
-        .parse()
-        .ok()
+    let path = agent_sandbox_sysutil::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}"))?;
+    crate::internal::with_proc_status_field(path.as_path(), "PPid:", |value| value.parse().ok())?
 }
 
 /// Whether `pid` is `ancestor` or one of its descendants in the host pid

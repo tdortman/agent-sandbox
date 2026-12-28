@@ -347,9 +347,10 @@ pub fn compile_file_network_grants(
         .iter()
         .copied()
         .filter(|endpoint| {
-            let host = endpoint.ip().to_string();
+            let ip = std::net::IpAddr::from(*endpoint.ip());
+            let port = endpoint.port();
             let matches = |rule: &crate::NetworkRule| {
-                rule.port == endpoint.port() && crate::host_pattern_matches(&rule.host, &host)
+                rule.port == port && crate::hosts::host_pattern_matches_ip(&rule.host, ip)
             };
             !policy.network.direct.deny.iter().any(matches)
                 && policy.network.direct.allow.iter().any(matches)
@@ -492,11 +493,28 @@ pub fn file_passwd_home<'a>(nsswitch: &str, passwd: &'a str, uid: u32) -> io::Re
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
-        let fields: Vec<_> = line.split(':').collect();
-        if fields.len() != 7
-            || fields[0].is_empty()
-            || fields[0].starts_with(['+', '-'])
-            || fields[0].bytes().any(|c| c.is_ascii_whitespace())
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            return Err(unsupported());
+        };
+        let _passwd = fields.next();
+        let Some(uid_field) = fields.next() else {
+            return Err(unsupported());
+        };
+        let Some(gid_field) = fields.next() else {
+            return Err(unsupported());
+        };
+        let _gecos = fields.next();
+        let Some(home_field) = fields.next() else {
+            return Err(unsupported());
+        };
+        let Some(_shell) = fields.next() else {
+            return Err(unsupported());
+        };
+        if fields.next().is_some()
+            || name.is_empty()
+            || name.starts_with(['+', '-'])
+            || name.bytes().any(|c| c.is_ascii_whitespace())
         {
             return Err(unsupported());
         }
@@ -506,12 +524,12 @@ pub fn file_passwd_home<'a>(nsswitch: &str, passwd: &'a str, uid: u32) -> io::Re
             }
             field.parse().map_err(|_| unsupported())
         };
-        let entry_uid = decimal(fields[2])?;
-        decimal(fields[3])?;
+        let entry_uid = decimal(uid_field)?;
+        decimal(gid_field)?;
         if entry_uid != uid {
             continue;
         }
-        let path = Path::new(fields[5]);
+        let path = Path::new(home_field);
         if home.is_some() || !path.is_absolute() {
             return Err(unsupported());
         }

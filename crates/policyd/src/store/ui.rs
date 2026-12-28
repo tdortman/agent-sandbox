@@ -2,14 +2,14 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::Path,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use agent_sandbox_core::{RequestContext, ResolvedRequestContext, UiPush};
-use tokio::{io::AsyncWriteExt, net::unix::OwnedWriteHalf, sync::Mutex};
+use tokio::{io::AsyncWriteExt, sync::Mutex};
 use uuid::Uuid;
 
 use super::{
@@ -64,7 +64,7 @@ impl UiRoute<'_> {
 
 struct UiNotificationTarget {
     id: u64,
-    writer: Arc<Mutex<OwnedWriteHalf>>,
+    writer: Arc<Mutex<super::types::BufferedWriter>>,
     withdrawals: bool,
 }
 
@@ -81,19 +81,31 @@ pub async fn run_withdrawal_pump(store: Arc<PolicyStore>) {
             if targets.is_empty() {
                 continue;
             }
-            let withdrawn = UiPush::PendingWithdrawn {
-                id: Cow::Borrowed(pending.id()),
-            };
-            let Some(line) = encode_push(&withdrawn) else {
-                continue;
-            };
-            let line: Arc<str> = line.into();
-            for target in targets {
+            if targets.len() == 1 {
                 let store = Arc::clone(&store);
-                let line = Arc::clone(&line);
+                let target = targets.remove(0);
+                let id = pending.id().to_owned();
                 tokio::spawn(async move {
-                    store.send_line(&line, &[target]).await;
+                    let withdrawn = UiPush::PendingWithdrawn {
+                        id: Cow::Borrowed(&id),
+                    };
+                    store.send_push(&withdrawn, &[target]).await;
                 });
+            } else {
+                let withdrawn = UiPush::PendingWithdrawn {
+                    id: Cow::Borrowed(pending.id()),
+                };
+                let Some(line) = encode_push(&withdrawn) else {
+                    continue;
+                };
+                let line: Arc<str> = line.into();
+                for target in targets {
+                    let store = Arc::clone(&store);
+                    let line = Arc::clone(&line);
+                    tokio::spawn(async move {
+                        store.send_line(&line, &[target]).await;
+                    });
+                }
             }
         }
     }
@@ -124,20 +136,19 @@ impl PolicyStore {
     /// from the connected clients.
     pub(super) fn deciding_ui_session_ids<'a>(
         ui_clients: &'a HashMap<u64, UiClient>,
-        ui_contexts: &HashMap<String, UiSessionContext>,
-        ctx: &ResolvedRequestContext,
-    ) -> HashSet<&'a str> {
+        ui_contexts: &'a HashMap<String, UiSessionContext>,
+        ctx: &'a ResolvedRequestContext,
+    ) -> impl Iterator<Item = &'a str> + Clone {
         let route = UiRoute::from(ctx);
+        let require_unscoped = ctx.sandbox_session_id.is_none();
         ui_clients
             .values()
-            .filter(|client| {
+            .filter(move |client| {
                 ui_contexts.get(&client.session_id).is_some_and(|ui| {
-                    route.matches(ui)
-                        && (ctx.sandbox_session_id.is_some() || ui.sandbox_session_id.is_none())
+                    route.matches(ui) && (!require_unscoped || ui.sandbox_session_id.is_none())
                 })
             })
             .map(|client| client.session_id.as_str())
-            .collect()
     }
 
     pub(crate) async fn has_ui_for_context(&self, ctx: &ResolvedRequestContext) -> bool {
@@ -332,7 +343,7 @@ impl PolicyStore {
 
     /// The UI push that prompts for a pending, borrowed from it.
     pub(super) fn ui_push(pending: &Pending) -> UiPush<'_> {
-        let id = || Cow::Borrowed(pending.id.as_str());
+        let id = || Cow::Borrowed(pending.id.as_ref());
         let cwd = || pending.cwd().map(Cow::Borrowed);
         let home = || pending.home().map(Cow::Borrowed);
         let project_root = || pending.project_root().map(Cow::Borrowed);
@@ -441,7 +452,9 @@ impl PolicyStore {
 
     /// Create a new UI client handle backed by `writer`, assigning it a fresh
     /// client id.
-    pub fn new_client_handle(writer: Arc<Mutex<OwnedWriteHalf>>) -> UiClientHandle {
+    pub(crate) fn new_client_handle(
+        writer: Arc<Mutex<super::types::BufferedWriter>>,
+    ) -> UiClientHandle {
         UiClientHandle {
             id: CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             writer,
@@ -457,10 +470,30 @@ impl PolicyStore {
             );
             return false;
         }
-        let Some(line) = encode_push(&payload) else {
-            return false;
-        };
-        self.send_line(&line, &targets).await
+        self.send_push(&payload, &targets).await
+    }
+
+    async fn send_push(&self, payload: &UiPush<'_>, targets: &[UiNotificationTarget]) -> bool {
+        for target in targets {
+            let mut w = target.writer.lock().await;
+            let buf_writer = &mut *w;
+            buf_writer.buf.clear();
+            if let Err(error) = serde_json::to_writer(&mut buf_writer.buf, payload) {
+                tracing::error!(%error, "failed to serialize policyd UI push");
+                return false;
+            }
+            buf_writer.buf.push(b'\n');
+            let sent = buf_writer.half.write_all(&buf_writer.buf).await;
+            if buf_writer.buf.capacity() > 64 * 1024 {
+                buf_writer.buf.shrink_to(64 * 1024);
+            }
+            if sent.is_ok() {
+                return true;
+            }
+            drop(w);
+            Self::remove_ui_client_locked(&mut *self.inner.lock().await, target.id);
+        }
+        false
     }
 
     pub(crate) async fn notify_general_ui(
@@ -476,7 +509,7 @@ impl PolicyStore {
     async fn send_line(&self, line: &str, targets: &[UiNotificationTarget]) -> bool {
         for target in targets {
             let mut w = target.writer.lock().await;
-            if w.write_all(line.as_bytes()).await.is_ok() {
+            if w.half.write_all(line.as_bytes()).await.is_ok() {
                 return true;
             }
             drop(w);

@@ -11,7 +11,7 @@ use std::{
 };
 
 use agent_sandbox_core::{
-    DnsMapping, RpcReply, RpcRequest,
+    DnsMapping, RpcReply, RpcRequest, WireStringList,
     remote::{Access, NetworkReview, Operation, RemoteHosts},
     rpc_client::{RpcClientError, RpcConnection},
 };
@@ -152,7 +152,7 @@ fn check_request<'a>(
         pid: caller.pid,
         pid_start_time: caller.pid_start_time,
         sandbox_session_id: caller.pinned_session().map(Cow::Borrowed),
-        destinations: Cow::Borrowed(subject.destinations),
+        destinations: WireStringList::from_strings(subject.destinations),
         operation: subject.operation,
         access: subject.access,
         deny_paths: subject.deny_paths,

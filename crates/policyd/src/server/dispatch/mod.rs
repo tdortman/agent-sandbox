@@ -6,7 +6,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use agent_sandbox_core::{
     CheckReply, RequestContext, ResolvedRequestContext, RpcReply, RpcRequest, Verdict,
-    VerdictSource, is_ip_literal, normalize_host, policy_host_for_connect,
+    VerdictSource, is_ip_literal, normalize_host_cow, policy_host_for_connect,
 };
 
 use crate::{
@@ -182,7 +182,7 @@ struct CheckArgs<'a> {
     port: Option<u16>,
     scheme: Cow<'a, str>,
     url: Option<Cow<'a, str>>,
-    aliases: Cow<'a, [String]>,
+    aliases: agent_sandbox_core::WireStringList<'a>,
     ctx: ResolvedRequestContext,
     /// Whether an approval prompt may be raised when no rule decides.
     may_prompt: bool,
@@ -238,16 +238,19 @@ async fn handle_check(
     } = args;
 
     let port = port.unwrap_or(0);
-    let mut policy_host = normalize_host(host.as_deref().unwrap_or(""));
-    let connect_host = connect_host.or(host).unwrap_or_default();
-    if crate::store::remote::enabled()
-        && (store.policy_denied(&connect_host, port, &ctx)
-            || (!policy_host.is_empty() && store.policy_denied(&policy_host, port, &ctx))
+    let connect_host = connect_host.as_deref().or(host.as_deref()).unwrap_or("");
+    let mut policy_host = normalize_host_cow(host.as_deref().unwrap_or(""));
+    if crate::store::remote::enabled() {
+        let merged = store.merged_for_worker(&ctx);
+        if PolicyStore::policy_denied_in(&merged, connect_host, port)
+            || (!policy_host.is_empty()
+                && PolicyStore::policy_denied_in(&merged, &policy_host, port))
             || aliases
                 .iter()
-                .any(|alias| store.policy_denied(alias, port, &ctx)))
-    {
-        return Ok(RpcReply::Check(CheckReply::denied(VerdictSource::policy())));
+                .any(|alias| PolicyStore::policy_denied_in(&merged, alias, port))
+        {
+            return Ok(RpcReply::Check(CheckReply::denied(VerdictSource::policy())));
+        }
     }
 
     // Port 0 is 'unspecified' in TCP/UDP sockaddr. The broker already
@@ -261,8 +264,8 @@ async fn handle_check(
     }
 
     let prompt_host = if policy_host.is_empty() || is_ip_literal(&policy_host) {
-        let resolution = policy_host_for_connect(&connect_host, None);
-        policy_host = resolution.policy_host;
+        let resolution = policy_host_for_connect(connect_host, None);
+        policy_host = std::borrow::Cow::Owned(resolution.policy_host);
         PromptHost::ResolvedFromIp
     } else {
         PromptHost::AsProvided
@@ -271,7 +274,7 @@ async fn handle_check(
     if let Some(verdict) = store.allow_verdict(&policy_host, port, &ctx).await {
         if verdict.is_once() {
             let verdict = store
-                .network_verdict(&policy_host, port, &ctx, true)
+                .network_verdict_normalized(&policy_host, port, &ctx, true)
                 .await
                 .unwrap_or_else(Verdict::blocked);
 
@@ -308,7 +311,7 @@ async fn handle_check(
                     port,
                     scheme: &scheme,
                     url,
-                    aliases: aliases.into_owned(),
+                    aliases,
                 },
                 &ctx,
             )

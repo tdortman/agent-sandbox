@@ -135,9 +135,9 @@ impl PromptQueue {
         id: &str,
         slot: &PromptSlot,
         created_at: f64,
-        board: &HashMap<String, Arc<Pending>>,
+        board: &HashMap<Arc<str>, Arc<Pending>>,
     ) {
-        self.start.retain(|id, _| board.contains_key(id));
+        self.start.retain(|id, _| board.contains_key(id.as_str()));
         self.tails.retain(|_, tail| *tail > created_at);
 
         let quantum = slot.quantum.as_secs_f64();
@@ -184,7 +184,7 @@ pub(super) fn scope_of(ctx: &ResolvedRequestContext) -> ScopeKey {
     }
 
     if let (Some(session), Some(_package)) = (&ctx.sandbox_session_id, &ctx.package) {
-        return ScopeKey::Session(session.clone());
+        return ScopeKey::Session(session.as_ref().to_owned());
     }
 
     ctx.ids.uid().map_or(ScopeKey::Shared, ScopeKey::User)

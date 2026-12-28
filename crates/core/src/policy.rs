@@ -400,9 +400,10 @@ fn entry_path<'a>(path: &'a Path, project_root: Option<&Path>) -> Cow<'a, Path> 
 /// Rule aliases are those of [`compiled_rule_path`]; the request is resolved
 /// live as `alias` says, and only when both rule forms missed it as written. A
 /// malformed glob saved as a rule (user-typed, free-form) cannot match.
-fn rule_path_matches(
+fn rule_path_matches_normalized(
     rule_path: &Path,
     requested: &Path,
+    normalized: &Path,
     project_root: Option<&Path>,
     alias: RequestAlias,
 ) -> bool {
@@ -413,9 +414,8 @@ fn rule_path_matches(
     };
 
     let rule = compiled_rule_path(rule_path, project_root);
-    let normalized = normalize_rule_path(requested);
 
-    if hits(&rule.raw, &normalized) || hits(&rule.alias, &normalized) {
+    if hits(&rule.raw, normalized) || hits(&rule.alias, normalized) {
         return true;
     }
 
@@ -432,6 +432,16 @@ fn rule_path_matches(
 
     let resolved = normalize_rule_path(&resolved);
     hits(&rule.raw, &resolved) || hits(&rule.alias, &resolved)
+}
+
+fn rule_path_matches(
+    rule_path: &Path,
+    requested: &Path,
+    project_root: Option<&Path>,
+    alias: RequestAlias,
+) -> bool {
+    let normalized = normalize_rule_path(requested);
+    rule_path_matches_normalized(rule_path, requested, &normalized, project_root, alias)
 }
 
 /// One allow or deny rule for a filesystem path.
@@ -452,13 +462,13 @@ pub struct FilesystemRule {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional human-readable annotation attached to the rule.
-    pub comment: Option<String>,
+    pub comment: Option<Arc<str>>,
 }
 
 impl FilesystemRule {
     /// Construct a new rule from a path, access level, and comment.
     #[must_use]
-    pub fn new(path: impl Into<PathBuf>, access: FileAccess, comment: impl Into<String>) -> Self {
+    pub fn new(path: impl Into<PathBuf>, access: FileAccess, comment: impl Into<Arc<str>>) -> Self {
         Self {
             path: path.into(),
             access,
@@ -469,7 +479,7 @@ impl FilesystemRule {
     /// A rule for exactly the entry `path`, nothing below it. `path` is
     /// matched literally.
     #[must_use]
-    pub fn exact_entry(path: &str, access: FileAccess, comment: impl Into<String>) -> Self {
+    pub fn exact_entry(path: &str, access: FileAccess, comment: impl Into<Arc<str>>) -> Self {
         // The empty alternation makes the path a glob, which matches whole
         // paths only; the backslash is the one metacharacter `escape` keeps.
         let literal = globset::escape(&path.replace('\\', r"\\"));
@@ -648,7 +658,8 @@ pub fn expand_policy_path(
 
 /// [`expand_policy_path`], borrowing `path` when the result is spelled the
 /// same.
-pub(crate) fn expanded_policy_path<'a>(
+#[must_use]
+pub fn expanded_policy_path<'a>(
     path: &'a Path,
     home: Option<&Path>,
     project_root: Option<&Path>,
@@ -682,9 +693,16 @@ pub(crate) fn expanded_policy_path<'a>(
         .map_or(Cow::Borrowed(path), Cow::Owned)
 }
 
+struct CanonicalMemo {
+    active: bool,
+    entries: HashMap<PathBuf, Option<PathBuf>>,
+}
+
 thread_local! {
-    static CANONICAL_MEMO: RefCell<Option<HashMap<PathBuf, Option<PathBuf>>>> =
-        const { RefCell::new(None) };
+    static CANONICAL_MEMO: RefCell<CanonicalMemo> = RefCell::new(CanonicalMemo {
+        active: false,
+        entries: HashMap::new(),
+    });
 }
 
 /// Run `f` with symlink resolution in policy path expansion and matching
@@ -706,7 +724,14 @@ pub fn with_canonical_memo<T>(f: impl FnOnce() -> T) -> T {
     impl Drop for Scope {
         fn drop(&mut self) {
             if matches!(self, Self::Owner) {
-                CANONICAL_MEMO.with(|memo| memo.borrow_mut().take());
+                CANONICAL_MEMO.with(|memo| {
+                    let mut memo = memo.borrow_mut();
+                    memo.active = false;
+                    memo.entries.clear();
+                    if memo.entries.capacity() > 256 {
+                        memo.entries.shrink_to(256);
+                    }
+                });
             }
         }
     }
@@ -714,11 +739,12 @@ pub fn with_canonical_memo<T>(f: impl FnOnce() -> T) -> T {
     let _scope = CANONICAL_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
 
-        if memo.is_some() {
+        if memo.active {
             return Scope::Nested;
         }
 
-        *memo = Some(HashMap::new());
+        memo.active = true;
+        memo.entries.clear();
         Scope::Owner
     });
 
@@ -733,15 +759,21 @@ fn canonicalize_live(path: &Path) -> Option<PathBuf> {
 /// Hand `read` the result of [`canonicalize_live`] without copying it out of
 /// the memo. `read` must not resolve another path.
 fn with_canonical<R>(path: &Path, read: impl FnOnce(Option<Cow<'_, Path>>) -> R) -> R {
-    CANONICAL_MEMO.with(|memo| match memo.borrow_mut().as_mut() {
-        Some(memo) => read(memoized_canonicalize(memo, path).map(Cow::Borrowed)),
-        None => read(match agent_sandbox_sysutil::is_canonical_path(path) {
-            Ok(true) => Some(Cow::Borrowed(path)),
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
-                None
-            }
-            Ok(false) | Err(_) => std::fs::canonicalize(path).ok().map(Cow::Owned),
-        }),
+    CANONICAL_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.active {
+            read(memoized_canonicalize(&mut memo.entries, path).map(Cow::Borrowed))
+        } else {
+            read(match agent_sandbox_sysutil::is_canonical_path(path) {
+                Ok(true) => Some(Cow::Borrowed(path)),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) =>
+                {
+                    None
+                }
+                Ok(false) | Err(_) => std::fs::canonicalize(path).ok().map(Cow::Owned),
+            })
+        }
     })
 }
 
@@ -1149,7 +1181,7 @@ pub struct ResourceRule {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional human-readable annotation attached to the rule.
-    pub comment: Option<String>,
+    pub comment: Option<Arc<str>>,
 }
 
 impl ResourceRule {
@@ -1159,7 +1191,7 @@ impl ResourceRule {
         kind: ResourceKind,
         path: impl Into<PathBuf>,
         access: ResourceAccess,
-        comment: impl Into<String>,
+        comment: impl Into<Arc<str>>,
     ) -> Self {
         Self {
             kind,
@@ -1328,19 +1360,69 @@ impl DbusTarget {
             return false;
         }
 
-        glob_matches(&self.destination, &request.destination)
-            && glob_matches(&self.object_path, &request.object_path)
-            && glob_matches(&self.interface, &request.interface)
-            && glob_matches(&self.member, &request.member)
+        self.matches_strings(
+            &request.destination,
+            &request.object_path,
+            &request.interface,
+            &request.member,
+            &request.signature,
+            request.arguments.len(),
+            request.arguments.iter().map(String::as_str),
+        )
+    }
+
+    /// Whether this target, read as a rule pattern, matches the borrowed wire
+    /// message target `request` without allocating.
+    #[must_use]
+    pub fn matches_wire(&self, request: &crate::rpc::WireDbusTarget<'_>) -> bool {
+        let fd_ok = self.any_fd_metadata
+            || (self.fd_metadata.len() == request.fd_metadata.len()
+                && self
+                    .fd_metadata
+                    .iter()
+                    .zip(&request.fd_metadata)
+                    .all(|(a, b)| a.kind == b.kind.as_ref() && a.read_only == b.read_only));
+        if self.bus != request.bus || self.message_kind != request.message_kind || !fd_ok {
+            return false;
+        }
+
+        self.matches_strings(
+            request.destination.as_ref(),
+            request.object_path.as_ref(),
+            request.interface.as_ref(),
+            request.member.as_ref(),
+            request.signature.as_ref(),
+            request.arguments.len(),
+            request.arguments.iter(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared matcher avoids converting WireDbusTarget into DbusTarget"
+    )]
+    fn matches_strings<'a>(
+        &self,
+        destination: &str,
+        object_path: &str,
+        interface: &str,
+        member: &str,
+        signature: &str,
+        arg_len: usize,
+        arguments: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        glob_matches(&self.destination, destination)
+            && glob_matches(&self.object_path, object_path)
+            && glob_matches(&self.interface, interface)
+            && glob_matches(&self.member, member)
             // D-Bus signatures use braces that globset treats as alternation syntax.
-            && (self.signature == request.signature
-                || glob_matches(&self.signature, &request.signature))
+            && (self.signature == signature || glob_matches(&self.signature, signature))
             && (self.arguments.is_empty()
-                || (self.arguments.len() == request.arguments.len()
+                || (self.arguments.len() == arg_len
                     && self
                         .arguments
                         .iter()
-                        .zip(&request.arguments)
+                        .zip(arguments)
                         .all(|(pattern, argument)| glob_matches(pattern, argument))))
     }
 }
@@ -1353,13 +1435,13 @@ pub struct DbusRule {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional human-readable annotation attached to the rule.
-    pub comment: Option<String>,
+    pub comment: Option<Arc<str>>,
 }
 
 impl DbusRule {
     /// Construct a new rule from a target and comment.
     #[must_use]
-    pub fn new(target: DbusTarget, comment: impl Into<String>) -> Self {
+    pub fn new(target: DbusTarget, comment: impl Into<Arc<str>>) -> Self {
         Self {
             target,
             comment: Some(comment.into()),
@@ -1371,6 +1453,13 @@ impl DbusRule {
     #[must_use]
     pub fn matches(&self, target: &DbusTarget) -> bool {
         self.target.matches_request(target)
+    }
+
+    /// Whether this rule matches the given borrowed wire target; see
+    /// [`DbusTarget::matches_wire`].
+    #[must_use]
+    pub fn matches_wire(&self, target: &crate::rpc::WireDbusTarget<'_>) -> bool {
+        self.target.matches_wire(target)
     }
 }
 
@@ -1456,7 +1545,7 @@ pub struct NetworkRule {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional human-readable annotation attached to the rule.
-    pub comment: Option<String>,
+    pub comment: Option<Arc<str>>,
 }
 
 /// One allow or deny rule for a `sudo` command.
@@ -1472,12 +1561,12 @@ pub struct SudoRule {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional human-readable annotation attached to the rule.
-    pub comment: Option<String>,
+    pub comment: Option<Arc<str>>,
 }
 
 impl NetworkRule {
     /// Construct a new rule from a host, port, and comment.
-    pub fn new(host: impl Into<String>, port: u16, comment: impl Into<String>) -> Self {
+    pub fn new(host: impl Into<String>, port: u16, comment: impl Into<Arc<str>>) -> Self {
         Self {
             host: host.into(),
             port,
@@ -1546,7 +1635,14 @@ impl SudoRule {
     #[must_use]
     pub fn literal_argv(argv: &[String]) -> Vec<String> {
         argv.iter()
-            .map(|arg| globset::escape(&arg.replace('\\', r"\\")))
+            .map(|arg| {
+                let doubled = if arg.contains('\\') {
+                    Cow::Owned(arg.replace('\\', r"\\"))
+                } else {
+                    Cow::Borrowed(arg.as_str())
+                };
+                globset::escape(&doubled)
+            })
             .collect()
     }
 
@@ -1597,17 +1693,23 @@ pub struct InodeIdentity {
 }
 
 impl InodeIdentity {
+    /// Build an inode identity from already-fetched metadata.
+    #[must_use]
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            inode: metadata.ino(),
+            device: metadata.dev(),
+        }
+    }
+
     /// Stat a path and return its inode identity.
     #[must_use]
     pub fn from_path(path: &Path) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-
         std::fs::metadata(path)
-            .map(|m| Self {
-                inode: m.ino(),
-                device: m.dev(),
-            })
             .ok()
+            .map(|m| Self::from_metadata(&m))
     }
 
     /// The identity of the directory entry `path` itself: a final symlink is
@@ -1768,7 +1870,13 @@ impl StaticPolicyAllow {
         self.rules.iter().any(|static_rule| {
             static_rule.rule.access.covers(access)
                 && static_rule.hits_either(&requested, &canonical)
-                && static_rule.rule.matches(path, access, project_root)
+                && rule_path_matches_normalized(
+                    &static_rule.rule.path,
+                    path,
+                    &requested,
+                    project_root,
+                    RequestAlias::Entry,
+                )
         })
     }
 
@@ -1830,4 +1938,5 @@ mod secrets;
 pub use secrets::{
     RESERVED_SECRET_ATTRIBUTE_PREFIX, SecretAccess, SecretBatchInfo, SecretOperation,
     SecretPartition, SecretRequest, SecretRule, SecretRuleKey, SecretSection, SecretTarget,
+    WireSecretAttribute, WireSecretAttributes, WireSecretRequest,
 };

@@ -442,7 +442,7 @@ async fn rpc(socket: &Path, req: RpcRequest<'_>) -> Result<RpcReply, ApproveCliE
 
 fn approve_error(resp: RpcReply) -> ApproveCliError {
     match resp {
-        RpcReply::Error(e) => ApproveCliError::Policyd(e.error),
+        RpcReply::Error(e) => ApproveCliError::Policyd(e.error.into_owned()),
         _ => ApproveCliError::Policyd("request failed".into()),
     }
 }

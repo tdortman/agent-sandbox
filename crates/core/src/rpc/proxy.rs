@@ -10,11 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    SandboxPaths,
-    hosts::{normalize_dns_name, normalize_host},
-    transport::FlowProtocol,
-};
+use crate::{SandboxPaths, hosts::normalize_dns_name, transport::FlowProtocol};
 
 macro_rules! non_zero_u64_id {
     ($(#[$meta:meta])* $name:ident, $err:literal) => {
@@ -532,7 +528,7 @@ impl NormalizedPolicyHost {
             return Err("policy host has malformed brackets".to_owned());
         }
 
-        let normalized = normalize_host(trimmed);
+        let normalized = crate::hosts::normalize_host_cow(trimmed);
 
         if normalized.is_empty()
             || normalized.contains(['/', '?', '#', '@'])
@@ -579,6 +575,21 @@ impl NormalizedPolicyHost {
         match &self.0 {
             NormalizedPolicyHostValue::Ip(ip) => Some(*ip),
             NormalizedPolicyHostValue::Dns(_) => None,
+        }
+    }
+
+    /// Borrow the canonical host text, formatting IP literals into `buf`.
+    #[must_use]
+    pub fn as_str_into<'a>(&'a self, buf: &'a mut agent_sandbox_sysutil::StackBuf<45>) -> &'a str {
+        use std::fmt::Write as _;
+
+        match &self.0 {
+            NormalizedPolicyHostValue::Dns(name) => name,
+            NormalizedPolicyHostValue::Ip(ip) => {
+                buf.clear();
+                let _ = write!(buf, "{ip}");
+                buf.as_str().unwrap_or("")
+            }
         }
     }
 }

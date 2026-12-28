@@ -300,16 +300,16 @@ impl PolicyStore {
         inner
             .pending
             .waiters
-            .insert(pending.id.clone(), vec![PendingWaiter::Elevation(tx)]);
+            .insert(Arc::clone(&pending.id), vec![PendingWaiter::Elevation(tx)]);
         if let Some(hold) = guard.freeze {
             inner
                 .pending
                 .elevation_freezes
-                .insert(pending.id.clone(), hold);
+                .insert(Arc::clone(&pending.id), hold);
         }
         drop(inner);
 
-        let pending_id = pending.id.as_str();
+        let pending_id = pending.id.as_ref();
         Self::audit(
             "pending",
             None,

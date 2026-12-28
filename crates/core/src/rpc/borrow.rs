@@ -20,7 +20,7 @@ fn into_path(text: Text<'_>) -> Cow<'_, Path> {
     }
 }
 
-pub(super) fn optional_text<'de: 'a, 'a, D: Deserializer<'de>>(
+pub fn optional_text<'de: 'a, 'a, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Cow<'a, str>>, D::Error> {
     Ok(Option::<Text<'a>>::deserialize(deserializer)?.map(|text| text.0))

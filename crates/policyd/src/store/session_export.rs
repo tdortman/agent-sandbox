@@ -15,13 +15,15 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 
 use agent_sandbox_core::{
     FileAccess, ProcessIds, REFRESH_INTERVAL, ResolvedRequestContext, Verdict, VerdictSource,
-    is_descendant_of, session_export_path, session_export_root,
+    is_descendant_of, session_export_path,
 };
 
 use super::{
@@ -60,8 +62,8 @@ impl PolicyStore {
 
     /// Directory holding every session's export, or `None` when the sandbox
     /// socket has no directory to share it from.
-    pub(crate) fn session_export_dir(&self) -> Option<PathBuf> {
-        self.shared_dir().map(session_export_root)
+    pub(crate) fn session_export_dir(&self) -> Option<&Path> {
+        self.session_export_dir.as_deref()
     }
 
     /// Bring every monitored session's export up to date and remove the
@@ -79,7 +81,7 @@ impl PolicyStore {
             }
         }
 
-        let Ok(entries) = std::fs::read_dir(&root) else {
+        let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
 
@@ -121,9 +123,10 @@ impl PolicyStore {
             self.append_session_filesystem(&mut filesystem, &inner, &ctx);
         }
 
-        let result = serde_json::to_vec_pretty(&*filesystem)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| write_if_changed(&path, &bytes));
+        let result = EXPORT_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_if_changed(&path, &filesystem);
 
         if let Err(error) = result {
             tracing::warn!(session_id, %error, "cannot write session filesystem export");
@@ -132,15 +135,22 @@ impl PolicyStore {
 
     /// Remove `session_id`'s export. Call when its registration goes away.
     pub(crate) fn remove_session_filesystem_export(&self, session_id: &str) {
-        let Some(dir) = self
+        let Some(path) = self
             .shared_dir()
             .and_then(|dir| session_export_path(dir, session_id))
-            .and_then(|mut path| path.pop().then_some(path))
         else {
             return;
         };
+        EXPORT_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .written
+            .remove(&path);
+        let Some(dir) = path.parent() else {
+            return;
+        };
 
-        if let Err(error) = std::fs::remove_dir_all(&dir)
+        if let Err(error) = std::fs::remove_dir_all(dir)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(session_id, %error, "cannot remove session filesystem export");
@@ -252,14 +262,80 @@ impl PolicyStore {
     }
 }
 
-/// Atomically replace `path` with `bytes` unless it already holds them.
-fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::read(path).is_ok_and(|current| current == bytes) {
-        return Ok(());
+struct WrittenExport {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct ExportCache {
+    scratch: Vec<u8>,
+    written: HashMap<PathBuf, WrittenExport>,
+}
+
+static EXPORT_CACHE: LazyLock<Mutex<ExportCache>> = LazyLock::new(Mutex::default);
+
+impl ExportCache {
+    /// Atomically replace `path` with serialized `filesystem` unless the file
+    /// matches what was last written or read from disk.
+    fn write_if_changed(
+        &mut self,
+        path: &Path,
+        filesystem: &agent_sandbox_core::FilesystemSection,
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        self.scratch.clear();
+        serde_json::to_writer_pretty(&mut self.scratch, filesystem)
+            .map_err(std::io::Error::other)?;
+
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Some(prev) = self.written.get(path)
+            && prev.dev == meta.dev()
+            && prev.ino == meta.ino()
+            && prev.len == meta.len()
+            && prev.modified == meta.modified().ok()
+            && prev.bytes == self.scratch
+        {
+            return Ok(());
+        }
+
+        if std::fs::read(path).is_ok_and(|current| current == self.scratch) {
+            if let Ok(meta) = std::fs::metadata(path) {
+                self.written.insert(path.to_path_buf(), WrittenExport {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    bytes: self.scratch.clone(),
+                });
+            }
+            return Ok(());
+        }
+
+        let dir = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("export path has no directory"))?;
+        create_dir_all_mode(dir, DIRECTORY_MODE)?;
+        write_atomic_file(
+            path,
+            &self.scratch,
+            FILE_MODE,
+            &path.with_extension("tmp"),
+            true,
+        )?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            self.written.insert(path.to_path_buf(), WrittenExport {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                bytes: self.scratch.clone(),
+            });
+        }
+        Ok(())
     }
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("export path has no directory"))?;
-    create_dir_all_mode(dir, DIRECTORY_MODE)?;
-    write_atomic_file(path, bytes, FILE_MODE, &path.with_extension("tmp"), true)
 }

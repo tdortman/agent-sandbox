@@ -5,12 +5,13 @@
 //! double quotes with the escapes `\\`, `\"`, `\n`, `\r`, `\t` and `\u{hex}`.
 //! Outside quotes a backslash or quote is an ordinary character.
 
-use std::{fmt::Write as _, iter::Peekable, str::Chars};
+use std::{fmt::Write as _, str::Chars};
 
 /// `argv` as one line; [`parse_argv`] gives `argv` back.
 #[must_use]
 pub fn render_argv(argv: &[String]) -> String {
-    let mut line = String::new();
+    let cap = argv.iter().map(String::len).sum::<usize>() + argv.len().saturating_sub(1);
+    let mut line = String::with_capacity(cap);
     for (index, argument) in argv.iter().enumerate() {
         if index > 0 {
             line.push(' ');
@@ -50,30 +51,32 @@ fn push_argument(line: &mut String, argument: &str) {
 /// unknown escape, or text joined to a closing quote.
 #[must_use]
 pub fn parse_argv(line: &str) -> Option<Vec<String>> {
-    let mut chars = line.chars().peekable();
+    let mut rest = line;
     let mut argv = Vec::new();
     loop {
-        while chars.next_if(|c| c.is_whitespace()).is_some() {}
-        let Some(first) = chars.next() else {
+        rest = rest.trim_start();
+        if rest.is_empty() {
             return Some(argv);
-        };
-        let mut argument = String::new();
-        if first == '"' {
-            parse_quoted(&mut chars, &mut argument)?;
-            if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+        }
+        if let Some(after_quote) = rest.strip_prefix('"') {
+            let mut remaining = after_quote.chars();
+            let mut argument = String::new();
+            parse_quoted(&mut remaining, &mut argument)?;
+            let after = remaining.as_str();
+            if after.chars().next().is_some_and(|c| !c.is_whitespace()) {
                 return None;
             }
+            rest = after;
+            argv.push(argument);
         } else {
-            argument.push(first);
-            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
-                argument.push(c);
-            }
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            argv.push(rest[..end].to_owned());
+            rest = &rest[end..];
         }
-        argv.push(argument);
     }
 }
 
-fn parse_quoted(chars: &mut Peekable<Chars<'_>>, argument: &mut String) -> Option<()> {
+fn parse_quoted(chars: &mut Chars<'_>, argument: &mut String) -> Option<()> {
     loop {
         let c = match chars.next()? {
             '"' => return Some(()),
@@ -92,8 +95,11 @@ fn parse_quoted(chars: &mut Peekable<Chars<'_>>, argument: &mut String) -> Optio
 }
 
 /// The `{hex}` of a `\u` escape.
-fn parse_code_point(chars: &mut Peekable<Chars<'_>>) -> Option<char> {
-    chars.next_if_eq(&'{')?;
+fn parse_code_point(chars: &mut Chars<'_>) -> Option<char> {
+    if !chars.as_str().starts_with('{') {
+        return None;
+    }
+    chars.next();
     let mut code = 0_u32;
     loop {
         match chars.next()? {

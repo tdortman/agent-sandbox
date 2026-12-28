@@ -477,7 +477,7 @@ impl PolicyStore {
                 .await
                 .map_err(|err| match err {
                     ScopeApplyError::Resolve(reply) => {
-                        PolicydError::Proxy(format!("invalid HTTP scope: {reply:?}"))
+                        PolicydError::Proxy(format!("invalid HTTP scope: {reply:?}").into())
                     }
                     ScopeApplyError::Memory(err) | ScopeApplyError::Persist(err) => err,
                 })?;

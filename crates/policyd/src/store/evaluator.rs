@@ -6,13 +6,12 @@
 //! Network and filesystem requests have steps of their own between the
 //! rungs, so they share the session step and spell out the rest.
 
-use std::{cell::LazyCell, collections::HashSet, path::Path};
+use std::{cell::LazyCell, path::Path};
 
 use agent_sandbox_core::{
     ApprovalScope, DbusTarget, FileAccess, InodeIdentity, NetworkRuleKey, ResolvedRequestContext,
     ResourceAccess, ResourceKind, ResourceRuleKey, SecretRequest, SecretTarget, SudoRule, Verdict,
-    VerdictSource, host_pattern_matches, normalize_directory_traverse_access, normalize_host,
-    with_canonical_memo,
+    VerdictSource, host_pattern_matches, normalize_host_cow, with_canonical_memo,
 };
 
 use super::{
@@ -22,7 +21,7 @@ use super::{
     },
     decisions::DecisionAction,
     state::{SessionBuckets, SessionState},
-    types::DenyFingerprint,
+    types::{DenyFingerprint, DenyInodeCache},
 };
 
 /// A capability kind's share of the session step: which buckets hold its
@@ -41,10 +40,10 @@ const fn session_verdict(action: DecisionAction) -> Verdict {
     }
 }
 
-pub(super) fn policy_allow_verdict(comment: Option<&str>) -> Verdict {
+pub(super) fn policy_allow_verdict(comment: Option<&std::sync::Arc<str>>) -> Verdict {
     comment.filter(|c| !c.is_empty()).map_or_else(
         || Verdict::allowed(VerdictSource::policy()),
-        |c| Verdict::allowed(VerdictSource::policy_with_comment(c)),
+        |c| Verdict::allowed(VerdictSource::policy_with_comment(std::sync::Arc::clone(c))),
     )
 }
 
@@ -55,13 +54,33 @@ impl PolicyStore {
         &self,
         ctx: &ResolvedRequestContext,
         bucket: fn(&mut SessionState) -> SessionBuckets<'_, K>,
-        read: impl FnOnce(&SessionBuckets<'_, K>, &HashSet<&str>) -> T + Send,
+        read: impl FnOnce(&SessionBuckets<'_, K>, &[&str]) -> T + Send,
     ) -> T {
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
         let session_ids =
             Self::deciding_ui_session_ids(&inner.ui_clients, &inner.ui_context_by_session, ctx);
-        let value = read(&bucket(&mut inner.session), &session_ids);
+        let mut inline: [&str; 8] = [""; 8];
+        let mut count = 0;
+        let mut heap: Vec<&str> = Vec::new();
+        for id in session_ids {
+            if !heap.is_empty() {
+                heap.push(id);
+            } else if count < inline.len() {
+                inline[count] = id;
+                count += 1;
+            } else {
+                heap = Vec::with_capacity(inline.len() + 4);
+                heap.extend_from_slice(&inline);
+                heap.push(id);
+            }
+        }
+        let ids = if heap.is_empty() {
+            &inline[..count]
+        } else {
+            heap.as_slice()
+        };
+        let value = read(&bucket(&mut inner.session), ids);
         drop(guard);
         value
     }
@@ -73,7 +92,7 @@ impl PolicyStore {
         rules: SessionRules<K, impl Fn(&K) -> bool + Send, impl Fn(&K) -> bool + Send>,
     ) -> Option<DecisionAction> {
         self.read_session(ctx, rules.bucket, move |buckets, session_ids| {
-            buckets.decision(session_ids, rules.denies, rules.allows)
+            buckets.decision(&session_ids.iter().copied(), rules.denies, rules.allows)
         })
         .await
     }
@@ -103,11 +122,11 @@ impl PolicyStore {
         ctx: &ResolvedRequestContext,
         consume_once: bool,
     ) -> Option<Verdict> {
-        self.network_verdict_normalized(&normalize_host(host), port, ctx, consume_once)
+        self.network_verdict_normalized(&normalize_host_cow(host), port, ctx, consume_once)
             .await
     }
 
-    /// [`Self::network_verdict`] for a `host` that [`normalize_host`] already
+    /// [`Self::network_verdict`] for a `host` that `normalize_host_cow` already
     /// returned.
     pub(crate) async fn network_verdict_normalized(
         &self,
@@ -159,17 +178,16 @@ impl PolicyStore {
             .allow
             .iter()
             .find(|rule| host_pattern_matches(&rule.host, host) && rule.port == port)
-            .map(|rule| policy_allow_verdict(rule.comment.as_deref()))
+            .map(|rule| policy_allow_verdict(rule.comment.as_ref()))
     }
 
+    /// Evaluate static allow/deny sources for an already-normalized `access`.
     pub(crate) async fn filesystem_allow_source(
         &self,
         path: &Path,
         access: FileAccess,
         ctx: &ResolvedRequestContext,
     ) -> Option<Verdict> {
-        let access = normalize_directory_traverse_access(path, access);
-
         if let Some(verdict) = self.session_export_verdict(path, access, ctx) {
             return Some(verdict);
         }
@@ -181,22 +199,26 @@ impl PolicyStore {
         let project_root = ctx.paths.project_root();
         let home = ctx.paths.home();
 
-        /// What the path rules of the merged policy layers decide.
-        enum RuleMatch {
-            Denied,
-            NotDenied {
-                fingerprint: Vec<DenyFingerprint>,
-                grant: RuleGrant,
-            },
-        }
-
         enum RuleGrant {
             Allowed,
             Unmatched,
         }
 
-        // One memo spans the load and every match, so rule paths resolved while
-        // expanding the layers are not resolved again while matching them.
+        /// What the path rules and cached deny-inode check decide.
+        enum RuleMatch {
+            Denied,
+            NotDenied {
+                grant: RuleGrant,
+                cached: Option<std::sync::Arc<DenyInodeCache>>,
+                fingerprint: Option<Vec<DenyFingerprint>>,
+            },
+        }
+
+        let caches = self.snapshot_deny_inode_caches().await;
+
+        // One memo spans the load, every match, and the in-place deny-inode
+        // fingerprint check, so rule paths resolved while expanding the layers
+        // are not resolved again.
         let rules = Self::blocking(|| {
             with_canonical_memo(|| {
                 let merged = self.merged_for(ctx);
@@ -222,21 +244,44 @@ impl PolicyStore {
                     RuleGrant::Unmatched
                 };
 
+                let cached = caches.iter().find_map(|cache| {
+                    let cache = cache.as_ref()?;
+                    Self::fingerprint_matches(cache, &merged, home, project_root)
+                        .then(|| std::sync::Arc::clone(cache))
+                });
+                let fingerprint = if cached.is_none() {
+                    Some(Self::deny_fingerprint(&merged, home, project_root))
+                } else {
+                    None
+                };
+
                 RuleMatch::NotDenied {
-                    fingerprint: Self::deny_fingerprint(&merged, home, project_root),
                     grant,
+                    cached,
+                    fingerprint,
                 }
             })
         });
 
-        let RuleMatch::NotDenied { fingerprint, grant } = rules else {
+        let RuleMatch::NotDenied {
+            grant,
+            cached,
+            fingerprint,
+        } = rules
+        else {
             return Some(Verdict::denied(VerdictSource::policy()));
         };
 
-        if self
-            .deny_inode_denied(InodeIdentity::of_entry(path), access, fingerprint)
+        let identity = InodeIdentity::of_entry(path);
+        let inode_denied = if let Some(cache) = cached {
+            identity.is_some_and(|id| Self::is_denied_by_inode(id, access, &cache))
+        } else {
+            self.with_deny_inode_cache(fingerprint.unwrap_or_default(), |cache| {
+                identity.is_some_and(|id| Self::is_denied_by_inode(id, access, cache))
+            })
             .await
-        {
+        };
+        if inode_denied {
             return Some(Verdict::denied(VerdictSource::policy()));
         }
 
@@ -248,7 +293,7 @@ impl PolicyStore {
                     let roots = LazyCell::new(|| project_roots_for_allow(project_root, path));
 
                     let by_path = buckets.decision(
-                        session_ids,
+                        &session_ids.iter().copied(),
                         |entry| entry.matches(path, access, project_root),
                         |entry| {
                             if roots.is_empty() {
@@ -256,7 +301,7 @@ impl PolicyStore {
                             } else {
                                 roots
                                     .iter()
-                                    .any(|root| entry.matches(path, access, Some(&**root)))
+                                    .any(|root| entry.matches(path, access, Some(root)))
                             }
                         },
                     );
@@ -268,7 +313,7 @@ impl PolicyStore {
                         let identity = InodeIdentity::of_entry(path)?;
 
                         buckets.decision(
-                            session_ids,
+                            &session_ids.iter().copied(),
                             |_| false,
                             |entry| {
                                 entry.access.covers(access)
@@ -345,7 +390,50 @@ impl PolicyStore {
             .allow
             .iter()
             .find(|rule| rule.matches(target))
-            .map(|rule| policy_allow_verdict(rule.comment.as_deref()))
+            .map(|rule| policy_allow_verdict(rule.comment.as_ref()))
+    }
+
+    pub(crate) fn dbus_verdict_wire(
+        &self,
+        target: &agent_sandbox_core::WireDbusTarget<'_>,
+        ctx: &ResolvedRequestContext,
+    ) -> Option<Verdict> {
+        let merged = self.merged_for_worker(ctx);
+
+        if merged.custody_failed
+            || merged
+                .dbus
+                .deny
+                .iter()
+                .any(|rule| rule.matches_wire(target))
+        {
+            return Some(Verdict::denied(VerdictSource::policy()));
+        }
+
+        merged
+            .dbus
+            .allow
+            .iter()
+            .find(|rule| rule.matches_wire(target))
+            .map(|rule| policy_allow_verdict(rule.comment.as_ref()))
+    }
+
+    /// Verdict the declarative and session rules give a borrowed wire D-Bus
+    /// target, or `None` when the target needs a prompt. Denies win over
+    /// allows.
+    pub(crate) async fn dbus_decided_verdict_wire(
+        &self,
+        target: &agent_sandbox_core::WireDbusTarget<'_>,
+        ctx: &ResolvedRequestContext,
+    ) -> Option<Verdict> {
+        let covers = |entry: &DbusTarget| entry.matches_wire(target);
+
+        self.decided_verdict(ctx, self.dbus_verdict_wire(target, ctx), SessionRules {
+            bucket: SessionState::dbus_buckets,
+            denies: covers,
+            allows: covers,
+        })
+        .await
     }
 
     /// Verdict the declarative and session rules give a D-Bus target, or
@@ -361,6 +449,25 @@ impl PolicyStore {
             bucket: SessionState::dbus_buckets,
             denies: covers,
             allows: covers,
+        })
+        .await
+    }
+
+    pub(crate) async fn secret_decided_verdict_wire(
+        &self,
+        request: &agent_sandbox_core::WireSecretRequest<'_>,
+        ctx: &ResolvedRequestContext,
+    ) -> Option<Verdict> {
+        let attributed_package = ctx.package.is_some();
+        let policy = Self::blocking(|| self.secret_verdict_wire(request, ctx));
+        self.decided_verdict(ctx, policy, SessionRules {
+            bucket: SessionState::secret_buckets,
+            denies: |rule: &SecretTarget| {
+                rule.validate().is_ok() && rule.matches_wire(request, attributed_package)
+            },
+            allows: |rule: &SecretTarget| {
+                rule.validate_for_allow().is_ok() && rule.matches_wire(request, attributed_package)
+            },
         })
         .await
     }

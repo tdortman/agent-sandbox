@@ -199,11 +199,11 @@ pub(super) fn attribute_peer(
     };
     let claimed = request
         .wire_session_id
-        .map(str::to_owned)
-        .or_else(|| sandbox_session_id_from_pid(pid));
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| sandbox_session_id_from_pid(pid).map(std::borrow::Cow::Owned));
 
     let standing = claimed.and_then(|id| {
-        let reg = sessions.get(&id)?;
+        let reg = sessions.get(&*id)?;
         (reg.owner_uid == peer.uid)
             .then(|| peer_standing(procs, reg, peer.pid, pid))
             .flatten()
@@ -215,7 +215,7 @@ pub(super) fn attribute_peer(
     };
     let bound = reg.launcher_pid().is_some();
     result.attribution = Attribution {
-        session_id: Some(id),
+        session_id: Some(id.into_owned()),
         package: bound.then(|| reg.package.clone()).flatten(),
         evidence: Some(evidence),
     };
@@ -390,32 +390,90 @@ fn peer_paths(pid: u32, registration: Option<&SandboxSessionRegistration>) -> Pe
     }
 }
 
+const INLINE_LINEAGES: usize = 4;
+const INLINE_PARENTS: usize = 16;
+
 /// Cached `/proc` parent-chain reader scoped to one attribution resolution.
 #[derive(Default)]
 pub(super) struct HostProcfs {
-    lineages: RefCell<HashMap<u32, Lineage>>,
+    lineages: RefCell<[Option<CachedLineage>; INLINE_LINEAGES]>,
+    overflow: RefCell<Option<HashMap<u32, Lineage>>>,
 }
 
-#[derive(Default)]
+struct CachedLineage {
+    pid: u32,
+    lineage: Lineage,
+}
+
 struct Lineage {
-    parents: Vec<u32>,
+    inline_len: u8,
+    inline: [u32; INLINE_PARENTS],
+    extra: Vec<u32>,
     complete: bool,
 }
 
+impl Default for Lineage {
+    fn default() -> Self {
+        Self {
+            inline_len: 0,
+            inline: [0; INLINE_PARENTS],
+            extra: Vec::new(),
+            complete: false,
+        }
+    }
+}
+
 impl Lineage {
+    fn len(&self) -> usize {
+        usize::from(self.inline_len) + self.extra.len()
+    }
+
+    fn last(&self) -> Option<u32> {
+        self.extra.last().copied().or_else(|| {
+            (self.inline_len > 0).then(|| self.inline[usize::from(self.inline_len) - 1])
+        })
+    }
+
+    fn contains(&self, ancestor: u32) -> bool {
+        self.inline[..usize::from(self.inline_len)].contains(&ancestor)
+            || self.extra.contains(&ancestor)
+    }
+
+    fn push(&mut self, parent: u32) {
+        let len = usize::from(self.inline_len);
+        if len < INLINE_PARENTS {
+            self.inline[len] = parent;
+            self.inline_len += 1;
+        } else {
+            self.extra.push(parent);
+        }
+    }
+
     fn step(&mut self, pid: u32) -> Option<u32> {
-        let current = self.parents.last().copied().unwrap_or(pid);
-        let parent = (self.parents.len() < MAX_ANCESTRY_DEPTH)
+        let current = self.last().unwrap_or(pid);
+        let parent = (self.len() < MAX_ANCESTRY_DEPTH)
             .then(|| read_proc_ppid(current))
             .flatten();
         match parent {
             Some(p) => {
                 self.complete = p <= 1;
-                self.parents.push(p);
+                self.push(p);
             }
             None => self.complete = true,
         }
         parent
+    }
+
+    fn matches(&mut self, pid: u32, ancestor: u32) -> bool {
+        if self.contains(ancestor) {
+            return true;
+        }
+        while !self.complete {
+            if self.step(pid) == Some(ancestor) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -427,16 +485,27 @@ impl HostProcfs {
         if ancestor == pid {
             return true;
         }
-        let mut lineages = self.lineages.borrow_mut();
-        let lineage = lineages.entry(pid).or_default();
-        if lineage.parents.contains(&ancestor) {
-            return true;
-        }
-        while !lineage.complete {
-            if lineage.step(pid) == Some(ancestor) {
-                return true;
+        {
+            let mut slots = self.lineages.borrow_mut();
+            for slot in slots.iter_mut().flatten() {
+                if slot.pid == pid {
+                    return slot.lineage.matches(pid, ancestor);
+                }
+            }
+            for slot in slots.iter_mut() {
+                if slot.is_none() {
+                    let mut lineage = Lineage::default();
+                    let found = lineage.matches(pid, ancestor);
+                    *slot = Some(CachedLineage { pid, lineage });
+                    return found;
+                }
             }
         }
-        false
+        let mut overflow = self.overflow.borrow_mut();
+        overflow
+            .get_or_insert_with(HashMap::new)
+            .entry(pid)
+            .or_default()
+            .matches(pid, ancestor)
     }
 }

@@ -8,11 +8,14 @@
 use std::{
     fmt::Write as _,
     fs,
+    io::{BufRead, BufReader},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+use agent_sandbox_sysutil::{StackBuf, read_small_file_into};
 
 use crate::{ProcessIdentity, ProcessStartTimeTicks, SocketIdentity, SocketInode};
 
@@ -233,27 +236,117 @@ pub fn validate_socket_identity(identity: SocketIdentity) -> bool {
     validate_socket_identity_with_hint(identity, None)
 }
 
-/// Revalidate identity with an optional descriptor hint, falling back to
-/// discovery. UID, process generation, descriptor target and inode are always
-/// checked fresh.
+/// Result of an O(1) hint-only socket identity check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastSocketValidation {
+    /// The hinted descriptor still matches the captured owner identity.
+    Valid,
+    /// The process disappeared, restarted, or changed UID.
+    Invalid,
+    /// The hinted descriptor no longer points at the socket inode; a full scan
+    /// is required to decide whether another descriptor holds it.
+    NeedsScan,
+}
+
+/// Outcome of a full socket identity validation, carrying the leader
+/// descriptor when discovered so callers can cache it as a future hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketValidation {
+    /// Whether the captured identity still holds the socket.
+    pub valid: bool,
+    /// Matching leader `/proc/<pid>/fd/<n>` descriptor, if found on the leader.
+    pub leader_fd: Option<u32>,
+}
+
+/// Validate `identity` using only `fd_hint` without scanning `/proc/<pid>/fd`
+/// or `/proc/<pid>/task`.
 #[must_use]
-pub fn validate_socket_identity_with_hint(identity: SocketIdentity, fd_hint: Option<u32>) -> bool {
+pub fn validate_socket_identity_fast_hint(
+    identity: SocketIdentity,
+    fd_hint: u32,
+) -> FastSocketValidation {
     let pid = identity.pid().get();
     let expected_uid = identity.uid();
     let expected_start_time = identity.process_start_time_ticks().get();
     let expected_inode = identity.socket_inode().get();
 
     if process_start_time_ticks(pid) != Some(expected_start_time) {
-        return false;
+        return FastSocketValidation::Invalid;
     }
 
-    let Some(TaskSocketDescriptor { task, .. }) =
+    let Some(process_buf) = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}")) else {
+        return FastSocketValidation::NeedsScan;
+    };
+    let Some(needle) = StackBuf::<32>::try_fmt(format_args!("socket:[{expected_inode}]")) else {
+        return FastSocketValidation::NeedsScan;
+    };
+    let Some(fd_buf) = StackBuf::<64>::try_fmt(format_args!("/proc/{pid}/fd/{fd_hint}")) else {
+        return FastSocketValidation::NeedsScan;
+    };
+    let mut link_buf = [0_u8; 64];
+    let is_match = match agent_sandbox_sysutil::readlink_into(fd_buf.as_path(), &mut link_buf) {
+        Ok(Some(len)) => &link_buf[..len] == needle.as_bytes(),
+        _ => false,
+    };
+    if !is_match
+        || !fs::metadata(fd_buf.as_path()).is_ok_and(|metadata| metadata.ino() == expected_inode)
+    {
+        return FastSocketValidation::NeedsScan;
+    }
+
+    if task_has_uid(process_buf.as_path(), expected_uid)
+        && process_start_time_ticks(pid) == Some(expected_start_time)
+    {
+        FastSocketValidation::Valid
+    } else {
+        FastSocketValidation::Invalid
+    }
+}
+
+/// Revalidate identity with an optional descriptor hint, falling back to
+/// discovery and reporting a discovered leader descriptor for caching.
+#[must_use]
+pub fn validate_socket_identity_discover(
+    identity: SocketIdentity,
+    fd_hint: Option<u32>,
+) -> SocketValidation {
+    let pid = identity.pid().get();
+    let expected_uid = identity.uid();
+    let expected_start_time = identity.process_start_time_ticks().get();
+    let expected_inode = identity.socket_inode().get();
+
+    if process_start_time_ticks(pid) != Some(expected_start_time) {
+        return SocketValidation {
+            valid: false,
+            leader_fd: None,
+        };
+    }
+
+    let Some(TaskSocketDescriptor { task, fd }) =
         process_socket_descriptor(pid, expected_inode, fd_hint)
     else {
-        return false;
+        return SocketValidation {
+            valid: false,
+            leader_fd: None,
+        };
     };
 
-    task_has_uid(&task, expected_uid) && process_start_time_ticks(pid) == Some(expected_start_time)
+    let valid = task_has_uid(task.as_path(), expected_uid)
+        && process_start_time_ticks(pid) == Some(expected_start_time);
+    let leader_fd = if valid && matches!(task, TaskPath::Leader(_)) {
+        Some(fd)
+    } else {
+        None
+    };
+    SocketValidation { valid, leader_fd }
+}
+
+/// Revalidate identity with an optional descriptor hint, falling back to
+/// discovery. UID, process generation, descriptor target and inode are always
+/// checked fresh.
+#[must_use]
+pub fn validate_socket_identity_with_hint(identity: SocketIdentity, fd_hint: Option<u32>) -> bool {
+    validate_socket_identity_discover(identity, fd_hint).valid
 }
 
 /// Resolve a tuple and retain the checked descriptor as an owner snapshot.
@@ -263,11 +356,15 @@ pub fn resolve_owner_snapshot(
     tuple: SocketTuple,
 ) -> OwnerResolution<OwnerSnapshot> {
     let mut owner: Option<OwnerSnapshot> = None;
+    let mut ambiguous = false;
 
-    for entry in socket_table_entries(protocol, tuple) {
+    for_each_socket_table_entry(protocol, tuple, |entry| {
+        if ambiguous {
+            return;
+        }
         match process_candidates(entry.inode, entry.uid, tuple) {
             OwnerResolution::Missing => {}
-            OwnerResolution::Ambiguous => return OwnerResolution::Ambiguous,
+            OwnerResolution::Ambiguous => ambiguous = true,
 
             OwnerResolution::Unique(candidate) => match &owner {
                 None => owner = Some(candidate),
@@ -276,12 +373,16 @@ pub fn resolve_owner_snapshot(
                     if first.pid_value() == candidate.pid_value()
                         && first.socket_inode() == candidate.socket_inode() => {}
 
-                Some(_) => return OwnerResolution::Ambiguous,
+                Some(_) => ambiguous = true,
             },
         }
-    }
+    });
 
-    owner.map_or(OwnerResolution::Missing, OwnerResolution::Unique)
+    if ambiguous {
+        OwnerResolution::Ambiguous
+    } else {
+        owner.map_or(OwnerResolution::Missing, OwnerResolution::Unique)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,15 +391,19 @@ struct SocketTableEntry {
     inode: SocketInode,
 }
 
-fn socket_table_entries(protocol: SocketProtocol, tuple: SocketTuple) -> Vec<SocketTableEntry> {
+fn for_each_socket_table_entry(
+    protocol: SocketProtocol,
+    tuple: SocketTuple,
+    mut on_entry: impl FnMut(SocketTableEntry),
+) {
     #[cfg(target_os = "linux")]
-    if protocol == SocketProtocol::Tcp
-        && let Ok(entries) = sock_diag::entries(tuple)
-    {
-        return entries;
+    if protocol == SocketProtocol::Tcp && sock_diag::for_each_entry(tuple, &mut on_entry).is_ok() {
+        return;
     }
 
-    socket_table_entries_from_proc(protocol, tuple)
+    for entry in socket_table_entries_from_proc(protocol, tuple) {
+        on_entry(entry);
+    }
 }
 
 fn socket_table_entries_from_proc(
@@ -312,9 +417,14 @@ fn socket_table_entries_from_proc(
         (SocketProtocol::Udp, true) => "/proc/net/udp6",
     };
 
-    let Ok(table) = fs::read_to_string(table_path) else {
+    let Ok(file) = fs::File::open(table_path) else {
         return Vec::new();
     };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
+        return Vec::new();
+    }
 
     let exact = proc_addr_field(tuple.local_ip, tuple.local_port);
 
@@ -324,24 +434,33 @@ fn socket_table_entries_from_proc(
     };
 
     let wildcard = proc_addr_field(wildcard_ip, tuple.local_port);
+    let exact_str = exact.as_str().unwrap_or("");
+    let wildcard_str = wildcard.as_str().unwrap_or("");
     let remote = tuple.remote_port != 0;
     let remote_field = remote.then(|| proc_addr_field(tuple.remote_ip, tuple.remote_port));
+    let remote_str = remote_field.as_ref().and_then(|buf| buf.as_str().ok());
     let mut entries = Vec::new();
 
-    for line in table.lines().skip(1) {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+
         let mut parts = line.split_whitespace();
 
         let Some(local) = parts.nth(1) else {
             continue;
         };
 
-        if local != exact && local != wildcard {
+        if local != exact_str && local != wildcard_str {
             continue;
         }
 
         let peer = parts.next();
 
-        if remote && remote_field.as_deref() != peer {
+        if remote && remote_str != peer {
             continue;
         }
 
@@ -368,8 +487,22 @@ fn socket_table_entries_from_proc(
     entries
 }
 
+enum TaskPath {
+    Leader(StackBuf<32>),
+    Thread(PathBuf),
+}
+
+impl TaskPath {
+    fn as_path(&self) -> &Path {
+        match self {
+            Self::Leader(buf) => buf.as_path(),
+            Self::Thread(path) => path.as_path(),
+        }
+    }
+}
+
 struct TaskSocketDescriptor {
-    task: PathBuf,
+    task: TaskPath,
     fd: u32,
 }
 
@@ -380,16 +513,21 @@ fn process_socket_descriptor(
     inode: u64,
     fd_hint: Option<u32>,
 ) -> Option<TaskSocketDescriptor> {
-    let process = PathBuf::from(format!("/proc/{pid}"));
+    let process_buf = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}"))?;
 
-    if let Some(fd) = task_socket_descriptor(&process, inode, fd_hint) {
-        return Some(TaskSocketDescriptor { task: process, fd });
+    if let Some(fd) = task_socket_descriptor(process_buf.as_path(), inode, fd_hint) {
+        return Some(TaskSocketDescriptor {
+            task: TaskPath::Leader(process_buf),
+            fd,
+        });
     }
+
+    let task_dir_buf = StackBuf::<40>::try_fmt(format_args!("/proc/{pid}/task"))?;
 
     // Threads almost always share the leader's descriptor table, so rescanning
     // them repeats the leader's miss; only tables kcmp cannot prove shared are
     // scanned. The BPF iterator avoids this procfs work when available.
-    fs::read_dir(process.join("task"))
+    fs::read_dir(task_dir_buf.as_path())
         .ok()?
         .flatten()
         .filter(|task| {
@@ -403,29 +541,55 @@ fn process_socket_descriptor(
         })
         .find_map(|task| {
             let path = task.path();
-            task_socket_descriptor(&path, inode, fd_hint)
-                .map(|fd| TaskSocketDescriptor { task: path, fd })
+            task_socket_descriptor(&path, inode, fd_hint).map(|fd| TaskSocketDescriptor {
+                task: TaskPath::Thread(path),
+                fd,
+            })
         })
 }
 
 fn task_socket_descriptor(task: &Path, inode: u64, fd_hint: Option<u32>) -> Option<u32> {
-    let needle = format!("socket:[{inode}]");
-    let fds = task.join("fd");
-
-    let matches_fd = |path: &Path| {
-        fs::read_link(path).is_ok_and(|link| link.as_os_str() == std::ffi::OsStr::new(&needle))
-            && fs::metadata(path).is_ok_and(|metadata| metadata.ino() == inode)
+    let needle = StackBuf::<32>::try_fmt(format_args!("socket:[{inode}]"))?;
+    let needle_os = std::ffi::OsStr::new(needle.as_str().ok()?);
+    let fds_buf = StackBuf::<64>::try_fmt(format_args!("{}/fd", task.display()));
+    let owned_fds;
+    let fds = if let Some(buf) = &fds_buf {
+        buf.as_path()
+    } else {
+        owned_fds = task.join("fd");
+        &owned_fds
     };
 
-    if let Some(fd) = fd_hint
-        && matches_fd(&fds.join(fd.to_string()))
-    {
-        return Some(fd);
+    let matches_fd = |path: &Path| {
+        let mut link_buf = [0_u8; 64];
+        let is_match = match agent_sandbox_sysutil::readlink_into(path, &mut link_buf) {
+            Ok(Some(len)) => &link_buf[..len] == needle.as_bytes(),
+            Ok(None) => fs::read_link(path).is_ok_and(|link| link.as_os_str() == needle_os),
+            Err(_) => false,
+        };
+        is_match && fs::metadata(path).is_ok_and(|metadata| metadata.ino() == inode)
+    };
+
+    if let Some(fd) = fd_hint {
+        if let Some(hint_buf) = StackBuf::<80>::try_fmt(format_args!("{}/{fd}", fds.display())) {
+            if matches_fd(hint_buf.as_path()) {
+                return Some(fd);
+            }
+        } else if matches_fd(&fds.join(fd.to_string())) {
+            return Some(fd);
+        }
     }
 
     fs::read_dir(fds).ok()?.flatten().find_map(|fd| {
-        let number = fd.file_name().to_str()?.parse().ok()?;
-        matches_fd(&fd.path()).then_some(number)
+        let number = fd.file_name().to_str()?.parse::<u32>().ok()?;
+        let is_match = if let Some(fd_buf) =
+            StackBuf::<80>::try_fmt(format_args!("{}/{number}", fds.display()))
+        {
+            matches_fd(fd_buf.as_path())
+        } else {
+            matches_fd(&fd.path())
+        };
+        is_match.then_some(number)
     })
 }
 
@@ -463,7 +627,7 @@ fn process_candidates(
 
         // A transferred socket remains a holder even if its recipient no longer
         // has the creator UID. Never turn that sharing into a unique owner.
-        if !task_has_uid(&task, expected_uid) || owner.is_some() {
+        if !task_has_uid(task.as_path(), expected_uid) || owner.is_some() {
             return OwnerResolution::Ambiguous;
         }
 
@@ -482,17 +646,26 @@ fn process_candidates(
 }
 
 fn task_has_uid(task: &Path, expected_uid: u32) -> bool {
-    crate::internal::read_proc_status_field(task, "Uid:").is_some_and(|values| {
+    crate::internal::with_proc_status_field(task, "Uid:", |values| {
         values
             .split_whitespace()
             .any(|value| value.parse::<u32>() == Ok(expected_uid))
     })
+    .unwrap_or(false)
 }
 
 /// Read the kernel start-time discriminator used to distinguish reused PIDs.
 #[must_use]
 pub fn process_start_time_ticks(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let path_buf = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/stat"))?;
+    let mut raw = [0_u8; 512];
+    let owned;
+    let stat = if let Some(len) = read_small_file_into(path_buf.as_path(), &mut raw).ok()? {
+        std::str::from_utf8(&raw[..len]).ok()?
+    } else {
+        owned = fs::read_to_string(path_buf.as_path()).ok()?;
+        owned.as_str()
+    };
     let end_comm = stat.rfind(')')?;
 
     stat.get(end_comm + 1..)?
@@ -503,7 +676,7 @@ pub fn process_start_time_ticks(pid: u32) -> Option<u64> {
 }
 
 /// Format an address and port as used by `/proc/net/{tcp,udp}`.
-fn proc_addr_field(ip: IpAddr, port: u16) -> String {
+fn proc_addr_field(ip: IpAddr, port: u16) -> StackBuf<40> {
     let (v4, v6);
     let octets: &[u8] = match ip {
         IpAddr::V4(ip) => {
@@ -515,11 +688,12 @@ fn proc_addr_field(ip: IpAddr, port: u16) -> String {
             &v6
         }
     };
-    let mut reversed = String::with_capacity(octets.len() * 2);
+    let mut out = StackBuf::<40>::new();
     for chunk in octets.chunks(4) {
         for byte in chunk.iter().rev() {
-            write!(&mut reversed, "{byte:02X}").expect("writing to String cannot fail");
+            let _ = write!(&mut out, "{byte:02X}");
         }
     }
-    format!("{reversed}:{port:04X}")
+    let _ = write!(&mut out, ":{port:04X}");
+    out
 }

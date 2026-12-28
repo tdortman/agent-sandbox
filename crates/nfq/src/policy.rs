@@ -11,7 +11,7 @@ use std::{
 
 use agent_sandbox_core::{
     FlowRegistration, OwnerSnapshot, PersistentRpcClient, RequestContext, RpcReply, RpcRequest,
-    daemon_context,
+    WireStringList, daemon_context,
     hosts::sanitize_aliases,
     log_pace::{LogPace, STATS_LOG_INTERVAL},
     verdict_map::VERDICT_DENY,
@@ -181,32 +181,63 @@ pub fn transport_check(
     }
 
     let destination = SocketAddr::new(dst_ip, meta.dst_port);
-    let dst_ip = dst_ip.to_string();
-    let hostname = state.resolve_host_for_session(&dst_ip, scope.as_deref());
+    let dst_ip_buf = agent_sandbox_core::StackBuf::<46>::try_fmt(format_args!("{dst_ip}"));
+    let owned_ip;
+    let dst_ip = if let Some(buf) = &dst_ip_buf
+        && let Ok(s) = buf.as_str()
+    {
+        s
+    } else {
+        owned_ip = dst_ip.to_string();
+        owned_ip.as_str()
+    };
+    let hostname = state.resolve_host_for_session(dst_ip, scope.as_deref());
     // Names this IP is also known by: the host chosen above is a best guess
     // on a shared IP, and the prompt says so.
-    let mut aliases = state.other_names_for_ip(&dst_ip, &hostname);
-    if let Ok(bindings) = state.approved_bindings.lock() {
-        for alias in bindings.aliases(&dst_ip) {
-            if alias != hostname && !aliases.iter().any(|known| known == alias) {
+    let mut aliases = state.other_names_for_ip(dst_ip, &hostname);
+    if aliases.len() < agent_sandbox_core::hosts::MAX_ALIASES
+        && let Ok(bindings) = state.approved_bindings.lock()
+    {
+        for alias in bindings.aliases(dst_ip) {
+            if aliases.len() >= agent_sandbox_core::hosts::MAX_ALIASES {
+                break;
+            }
+            if alias != hostname
+                && agent_sandbox_core::hosts::is_displayable_hostname(alias)
+                && !aliases.iter().any(|known| known == alias)
+            {
                 aliases.push(alias.to_owned());
             }
         }
     }
     // Only plain hostnames, at most a handful: the prompt shows these.
-    let aliases = sanitize_aliases(aliases);
+    let sanitized = if aliases.is_empty() {
+        Vec::new()
+    } else {
+        sanitize_aliases(aliases)
+    };
+    let aliases = WireStringList::from_strings(&sanitized);
 
     STATS.count(&STATS.policyd_checks);
     let scheme = meta.protocol.as_str();
+    let url_buf =
+        agent_sandbox_core::StackBuf::<64>::try_fmt(format_args!("{scheme}://{destination}"));
+    let url = if let Some(buf) = &url_buf
+        && let Ok(s) = buf.as_str()
+    {
+        Some(Cow::Borrowed(s))
+    } else {
+        Some(Cow::Owned(format!("{scheme}://{destination}")))
+    };
     // The prompt URL names the destination address; the policy host chosen
     // from DNS travels in `host`, so the prompt can show both.
     let req = RpcRequest::Check {
         host: Some(Cow::Borrowed(&hostname)),
-        connect_host: Some(Cow::Borrowed(&dst_ip)),
+        connect_host: Some(Cow::Borrowed(dst_ip)),
         port: Some(meta.dst_port),
         scheme: Cow::Borrowed(scheme),
-        url: Some(Cow::Owned(format!("{scheme}://{destination}"))),
-        aliases: Cow::Owned(aliases),
+        url,
+        aliases,
         ctx: RequestContext::from(daemon_context(src_pid)),
         // A flow whose socket owner could not be found has no process or
         // session behind it, so rules alone decide it.
@@ -224,7 +255,7 @@ pub fn transport_check(
         }
     };
     if let Some(key) = &key {
-        state.publish_transport_verdict(key, allowed, source.as_ref(), &hostname, &dst_ip, epoch);
+        state.publish_transport_verdict(key, allowed, source.as_ref(), &hostname, dst_ip, epoch);
     }
     if !allowed {
         info!(protocol = scheme, host = %hostname, dst = %dst_ip, port = meta.dst_port, "reject (policy)");
@@ -233,7 +264,7 @@ pub fn transport_check(
         return false;
     }
     if let Ok(mut bindings) = state.approved_bindings.lock() {
-        bindings.record(&hostname, &dst_ip);
+        bindings.record(&hostname, dst_ip);
     }
     state.notify_approved_bindings();
     debug!(protocol = scheme, host = %hostname, dst = %dst_ip, port = meta.dst_port, "accept");

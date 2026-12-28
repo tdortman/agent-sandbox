@@ -1,10 +1,11 @@
 //! Policy store: D-Bus, resource, and Secret Service checks and approvals.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::Path};
 
 use agent_sandbox_core::{
-    DbusCheckReply, DbusTarget, ResolvedRequestContext, ResourceAccess, ResourceCheckReply,
-    ResourceKind, SandboxPackageReply, SecretCheckReply, SecretRequest, Verdict, VerdictSource,
+    DbusCheckReply, ResolvedRequestContext, ResourceAccess, ResourceCheckReply, ResourceKind,
+    SandboxPackageReply, SecretCheckReply, Verdict, VerdictSource, WireDbusTarget,
+    WireSecretRequest,
 };
 
 use super::{
@@ -18,14 +19,14 @@ impl PolicyStore {
     /// instance context.
     #[must_use]
     pub fn resolve_sandbox_package(&self, ctx: ResolvedRequestContext) -> SandboxPackageReply {
-        SandboxPackageReply::ok(ctx.package)
+        SandboxPackageReply::ok(ctx.package.map(|pkg| pkg.as_ref().to_owned()))
     }
 
     /// Verdict the merged file policy layers give a runtime secret request, or
     /// `None` when undecided. Denies win over allows.
     pub(crate) fn secret_verdict(
         &self,
-        request: &SecretRequest,
+        request: &agent_sandbox_core::SecretRequest,
         ctx: &ResolvedRequestContext,
     ) -> Option<Verdict> {
         let merged = self.merged_for(ctx);
@@ -46,41 +47,66 @@ impl PolicyStore {
             .find(|r| {
                 r.target.validate_for_allow().is_ok() && r.matches(request, attributed_package)
             })
-            .map(|r| super::evaluator::policy_allow_verdict(r.comment.as_deref()))
+            .map(|r| super::evaluator::policy_allow_verdict(r.comment.as_ref()))
+    }
+
+    /// Verdict the merged file policy layers give a borrowed wire secret
+    /// request, or `None` when undecided. Denies win over allows.
+    pub(crate) fn secret_verdict_wire(
+        &self,
+        request: &WireSecretRequest<'_>,
+        ctx: &ResolvedRequestContext,
+    ) -> Option<Verdict> {
+        let merged = self.merged_for(ctx);
+        let attributed_package = ctx.package.is_some();
+        if merged.custody_failed
+            || merged
+                .secrets
+                .deny
+                .iter()
+                .any(|r| r.target.validate().is_ok() && r.matches_wire(request, attributed_package))
+        {
+            return Some(Verdict::denied(VerdictSource::policy()));
+        }
+        merged
+            .secrets
+            .allow
+            .iter()
+            .find(|r| {
+                r.target.validate_for_allow().is_ok() && r.matches_wire(request, attributed_package)
+            })
+            .map(|r| super::evaluator::policy_allow_verdict(r.comment.as_ref()))
     }
 
     /// Check a D-Bus target against declarative rules, then route unknown
     /// capabilities through the typed approval path.
     pub async fn check_dbus(
         &self,
-        target: DbusTarget,
+        target: WireDbusTarget<'_>,
         ctx: ResolvedRequestContext,
     ) -> DbusCheckReply {
-        if let Some(verdict) = self.dbus_decided_verdict(&target, &ctx).await {
-            return DbusCheckReply::from_verdict(verdict, target);
+        if let Some(verdict) = self.dbus_decided_verdict_wire(&target, &ctx).await {
+            return DbusCheckReply::from_verdict(verdict);
         }
         if ctx.ids.pid().is_none() {
             return DbusCheckReply::blocked(
                 "agent-sandbox: cannot identify sandbox process for D-Bus approval",
-                target,
             );
         }
         if !self.args.interactive_approval {
-            return DbusCheckReply::denied(VerdictSource::Blocked, target);
+            return DbusCheckReply::denied(VerdictSource::Blocked);
         }
+        let target = target.into_owned();
         let cached = self
             .cached_verdict_for(&VerdictKey::dbus(&ctx, &target))
             .await;
         if let Some(verdict) = cached {
-            return DbusCheckReply::from_verdict(verdict, target);
+            return DbusCheckReply::from_verdict(verdict);
         }
-        // The queued prompt and this reply each own the target.
-        let prompt = PendingKind::Dbus {
-            target: target.clone(),
-        };
+        let prompt = PendingKind::Dbus { target };
         match self.prompt_verdict(prompt, ctx).await {
-            PromptOutcome::Verdict(s) => DbusCheckReply::from_verdict(s.verdict, target),
-            PromptOutcome::Blocked(msg) => DbusCheckReply::blocked(msg, target),
+            PromptOutcome::Verdict(s) => DbusCheckReply::from_verdict(s.verdict),
+            PromptOutcome::Blocked(msg) => DbusCheckReply::blocked(msg),
         }
     }
 
@@ -90,39 +116,27 @@ impl PolicyStore {
     pub async fn check_resource(
         &self,
         kind: ResourceKind,
-        path: PathBuf,
+        path: Cow<'_, Path>,
         access: ResourceAccess,
         ctx: ResolvedRequestContext,
     ) -> ResourceCheckReply {
         if let Some(verdict) = self.resource_allow_source(kind, &path, access, &ctx).await {
-            return ResourceCheckReply::from_verdict(verdict, kind, path, access);
-        }
-        if self.resource_policy_denied(kind, &path, access, &ctx).await {
-            return ResourceCheckReply::denied(VerdictSource::policy(), kind, path, access);
+            return ResourceCheckReply::from_verdict(verdict);
         }
         if !self.args.interactive_approval {
-            return ResourceCheckReply::denied(VerdictSource::Blocked, kind, path, access);
+            return ResourceCheckReply::denied(VerdictSource::Blocked);
         }
+        let path = path.into_owned();
         let cached = self
             .cached_verdict_for(&VerdictKey::resource(&ctx, kind, &path, access))
             .await;
         if let Some(verdict) = cached {
-            return ResourceCheckReply::from_verdict(verdict, kind, path, access);
+            return ResourceCheckReply::from_verdict(verdict);
         }
-        // The queued prompt and this reply each own the path.
-        let prompt = PendingKind::Resource {
-            kind,
-            path: path.clone(),
-            access,
-        };
+        let prompt = PendingKind::Resource { kind, path, access };
         match self.prompt_verdict(prompt, ctx).await {
-            PromptOutcome::Verdict(s) => ResourceCheckReply::from_verdict(
-                s.verdict,
-                kind,
-                s.target_path.unwrap_or(path),
-                access,
-            ),
-            PromptOutcome::Blocked(msg) => ResourceCheckReply::blocked(msg, kind, path, access),
+            PromptOutcome::Verdict(s) => ResourceCheckReply::from_verdict(s.verdict),
+            PromptOutcome::Blocked(msg) => ResourceCheckReply::blocked(msg),
         }
     }
 
@@ -131,37 +145,31 @@ impl PolicyStore {
     /// approval.
     pub async fn check_secret(
         &self,
-        request: SecretRequest,
+        request: WireSecretRequest<'_>,
         ctx: ResolvedRequestContext,
     ) -> SecretCheckReply {
-        if let Some(verdict) = self.secret_decided_verdict(&request, &ctx).await {
-            return SecretCheckReply::from_verdict(verdict, request);
+        if let Some(verdict) = self.secret_decided_verdict_wire(&request, &ctx).await {
+            return SecretCheckReply::from_verdict(verdict);
         }
         if !self.args.interactive_approval {
-            return SecretCheckReply::blocked(
-                "agent-sandbox: secret access not allowed by policy",
-                request,
-            );
+            return SecretCheckReply::blocked("agent-sandbox: secret access not allowed by policy");
         }
         if ctx.ids.pid().is_none() {
             return SecretCheckReply::blocked(
                 "agent-sandbox: cannot identify sandbox process for secret approval",
-                request,
             );
         }
+        let request = request.into_owned();
         let cached = self
             .cached_verdict_for(&VerdictKey::secret(&ctx, &request))
             .await;
         if let Some(verdict) = cached {
-            return SecretCheckReply::from_verdict(verdict, request);
+            return SecretCheckReply::from_verdict(verdict);
         }
-        // The queued prompt and this reply each own the request.
-        let prompt = PendingKind::Secret {
-            request: request.clone(),
-        };
+        let prompt = PendingKind::Secret { request };
         match self.prompt_verdict(prompt, ctx).await {
-            PromptOutcome::Verdict(s) => SecretCheckReply::from_verdict(s.verdict, request),
-            PromptOutcome::Blocked(msg) => SecretCheckReply::blocked(msg, request),
+            PromptOutcome::Verdict(s) => SecretCheckReply::from_verdict(s.verdict),
+            PromptOutcome::Blocked(msg) => SecretCheckReply::blocked(msg),
         }
     }
 }

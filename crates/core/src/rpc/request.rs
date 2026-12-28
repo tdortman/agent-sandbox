@@ -2,12 +2,10 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 
 use super::{
     ApprovalScope, borrow,
@@ -19,12 +17,327 @@ use super::{
 use crate::{
     ProcessIds, ResolvedRequestContext, SandboxPaths,
     context::owned_non_empty,
-    http::{HttpRequest, HttpRuleTarget},
+    http::{HttpRuleTarget, WireHttpRequest},
     policy::{
-        DbusTarget, FileAccess, FilesystemRule, ResourceAccess, ResourceKind, SecretRequest,
-        SecretTarget,
+        DbusBus, DbusFdMetadata, DbusMessageKind, DbusTarget, FileAccess, FilesystemRule,
+        ResourceAccess, ResourceKind, SecretTarget, WireSecretRequest,
     },
 };
+
+const INLINE_STRING_LIMIT: usize = 8;
+
+/// Inline-first list of borrowed wire strings, covariant in `'a`.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline list avoids heap allocation for typical alias, destination, and D-Bus \
+              argument lists"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireStringList<'a> {
+    /// Items stored inline without heap allocation.
+    Inline {
+        /// Number of populated entries in `items`.
+        len: u8,
+        /// Inline storage slots.
+        items: [Option<Cow<'a, str>>; INLINE_STRING_LIMIT],
+    },
+    /// Overflow items stored on the heap.
+    Heap(Vec<Cow<'a, str>>),
+}
+
+impl Default for WireStringList<'_> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<'a> WireStringList<'a> {
+    /// Return an empty inline string list.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [const { None }; INLINE_STRING_LIMIT],
+        }
+    }
+
+    /// Borrow a slice of owned strings without allocating for up to 8 items.
+    #[must_use]
+    pub fn from_strings(slice: &'a [String]) -> Self {
+        let mut list = Self::empty();
+        for item in slice {
+            list.push(Cow::Borrowed(item.as_str()));
+        }
+        list
+    }
+
+    /// Borrow a slice of string references without allocating for up to 8
+    /// items.
+    #[must_use]
+    pub fn from_strs(slice: &[&'a str]) -> Self {
+        let mut list = Self::empty();
+        for item in slice {
+            list.push(Cow::Borrowed(*item));
+        }
+        list
+    }
+
+    /// Append one string, spilling to heap storage only past inline capacity.
+    pub fn push(&mut self, item: Cow<'a, str>) {
+        match self {
+            Self::Inline { len, items } => {
+                let count = usize::from(*len);
+                if count < INLINE_STRING_LIMIT {
+                    items[count] = Some(item);
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_STRING_LIMIT * 2);
+                    for slot in &mut items[..count] {
+                        if let Some(existing) = slot.take() {
+                            vec.push(existing);
+                        }
+                    }
+                    vec.push(item);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(item),
+        }
+    }
+
+    /// Whether the list contains no strings.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Heap(vec) => vec.is_empty(),
+        }
+    }
+
+    /// Number of strings in the list.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    /// Iterate over stored strings as `&str`.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        let inline = match self {
+            Self::Inline { len, items } => &items[..usize::from(*len)],
+            Self::Heap(_) => &[],
+        };
+        let heap = match self {
+            Self::Inline { .. } => &[][..],
+            Self::Heap(vec) => vec.as_slice(),
+        };
+        inline
+            .iter()
+            .filter_map(Option::as_deref)
+            .chain(heap.iter().map(Cow::as_ref))
+    }
+
+    /// Copy all elements into an owned [`Vec<String>`].
+    #[must_use]
+    pub fn into_owned_vec(self) -> Vec<String> {
+        match self {
+            Self::Inline { len, items } => items
+                .into_iter()
+                .take(usize::from(len))
+                .flatten()
+                .map(Cow::into_owned)
+                .collect(),
+            Self::Heap(vec) => vec.into_iter().map(Cow::into_owned).collect(),
+        }
+    }
+
+    /// Copy any borrowed elements into an owned `'static` list.
+    #[must_use]
+    pub fn into_static(self) -> WireStringList<'static> {
+        match self {
+            Self::Inline { len, items } => {
+                let mut out = [const { None }; INLINE_STRING_LIMIT];
+                for (dst, src) in out.iter_mut().zip(items.into_iter().take(usize::from(len))) {
+                    *dst = src.map(|s| Cow::Owned(s.into_owned()));
+                }
+                WireStringList::Inline { len, items: out }
+            }
+            Self::Heap(vec) => WireStringList::Heap(
+                vec.into_iter()
+                    .map(|s| Cow::Owned(s.into_owned()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl Serialize for WireStringList<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        for item in self.iter() {
+            seq.serialize_element(item)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for WireStringList<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ListVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for ListVisitor<'a> {
+            type Value = WireStringList<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of strings")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut list = WireStringList::empty();
+                while let Some(item) = seq.next_element::<borrow::Text<'a>>()? {
+                    list.push(item.0);
+                }
+                Ok(list)
+            }
+        }
+
+        deserializer.deserialize_seq(ListVisitor(std::marker::PhantomData))
+    }
+}
+
+/// Borrowed wire form of [`DbusFdMetadata`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireDbusFdMetadata<'a> {
+    /// Kind of file descriptor (e.g. an fd name) attached to the message.
+    #[serde(borrow, default)]
+    pub kind: Cow<'a, str>,
+
+    /// Whether the descriptor grants read-only access.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl WireDbusFdMetadata<'_> {
+    /// Convert into an owned [`DbusFdMetadata`].
+    #[must_use]
+    pub fn into_owned(self) -> DbusFdMetadata {
+        DbusFdMetadata {
+            kind: self.kind.into_owned(),
+            read_only: self.read_only,
+        }
+    }
+
+    /// Construct from an owned [`DbusFdMetadata`].
+    #[must_use]
+    pub fn from_owned(meta: DbusFdMetadata) -> Self {
+        Self {
+            kind: Cow::Owned(meta.kind),
+            read_only: meta.read_only,
+        }
+    }
+}
+
+/// Borrowed wire form of [`DbusTarget`] carrying the exact same JSON schema.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireDbusTarget<'a> {
+    /// Bus the message traverses.
+    pub bus: DbusBus,
+
+    /// Destination service name of the message.
+    #[serde(borrow)]
+    pub destination: Cow<'a, str>,
+
+    /// Object path addressed by the message.
+    #[serde(borrow)]
+    pub object_path: Cow<'a, str>,
+
+    /// Interface the message targets.
+    #[serde(borrow)]
+    pub interface: Cow<'a, str>,
+
+    /// Method or signal name of the message.
+    #[serde(borrow)]
+    pub member: Cow<'a, str>,
+
+    /// Kind of D-Bus message.
+    pub message_kind: DbusMessageKind,
+
+    /// D-Bus signature (type encoding) of the message body.
+    #[serde(borrow)]
+    pub signature: Cow<'a, str>,
+
+    /// Metadata for any file descriptors carried by the message.
+    #[serde(borrow, default)]
+    pub fd_metadata: Vec<WireDbusFdMetadata<'a>>,
+
+    /// As a rule pattern: match any fd metadata, ignoring `fd_metadata`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_fd_metadata: bool,
+
+    /// Arguments of the message that name what it acts on.
+    #[serde(borrow, default, skip_serializing_if = "WireStringList::is_empty")]
+    pub arguments: WireStringList<'a>,
+}
+
+impl WireDbusTarget<'_> {
+    /// Convert into an owned [`DbusTarget`].
+    #[must_use]
+    pub fn into_owned(self) -> DbusTarget {
+        DbusTarget {
+            bus: self.bus,
+            destination: self.destination.into_owned(),
+            object_path: self.object_path.into_owned(),
+            interface: self.interface.into_owned(),
+            member: self.member.into_owned(),
+            message_kind: self.message_kind,
+            signature: self.signature.into_owned(),
+            fd_metadata: self
+                .fd_metadata
+                .into_iter()
+                .map(WireDbusFdMetadata::into_owned)
+                .collect(),
+            any_fd_metadata: self.any_fd_metadata,
+            arguments: self.arguments.into_owned_vec(),
+        }
+    }
+
+    /// Construct from an owned [`DbusTarget`].
+    #[must_use]
+    pub fn from_owned(target: DbusTarget) -> Self {
+        let mut arguments = WireStringList::empty();
+        for arg in target.arguments {
+            arguments.push(Cow::Owned(arg));
+        }
+        Self {
+            bus: target.bus,
+            destination: Cow::Owned(target.destination),
+            object_path: Cow::Owned(target.object_path),
+            interface: Cow::Owned(target.interface),
+            member: Cow::Owned(target.member),
+            message_kind: target.message_kind,
+            signature: Cow::Owned(target.signature),
+            fd_metadata: target
+                .fd_metadata
+                .into_iter()
+                .map(WireDbusFdMetadata::from_owned)
+                .collect(),
+            any_fd_metadata: target.any_fd_metadata,
+            arguments,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 /// Contextual metadata that accompanies a request.
@@ -166,7 +479,11 @@ impl From<SandboxPaths> for RequestContext<'static> {
 
 impl From<ResolvedRequestContext> for RequestContext<'static> {
     fn from(ctx: ResolvedRequestContext) -> Self {
-        Self::from_owned_paths(ctx.paths, ctx.ids, ctx.sandbox_session_id)
+        Self::from_owned_paths(
+            ctx.paths,
+            ctx.ids,
+            ctx.sandbox_session_id.map(|id| id.as_ref().to_owned()),
+        )
     }
 }
 
@@ -311,7 +628,8 @@ pub enum RpcRequest<'a> {
         )]
         sandbox_session_id: Option<Cow<'a, str>>,
         /// Trusted aliases for a resolved SSH identity, empty for key use.
-        destinations: Cow<'a, [String]>,
+        #[serde(borrow, default)]
+        destinations: WireStringList<'a>,
         /// Operation to admit, absent for SSH key use.
         operation: Option<crate::remote::Operation>,
         /// Absent for operation admission.
@@ -483,7 +801,8 @@ pub enum RpcRequest<'a> {
         attribution_token: AttributionToken,
 
         /// The HTTP request being checked against policy.
-        request: Cow<'a, HttpRequest>,
+        #[serde(borrow)]
+        request: WireHttpRequest<'a>,
     },
 
     /// Check whether a network flow is allowed to proceed.
@@ -499,8 +818,8 @@ pub enum RpcRequest<'a> {
 
         /// Other names the flow's destination address is known by, shown in
         /// the prompt.
-        #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
-        aliases: Cow<'a, [String]>,
+        #[serde(borrow, default, skip_serializing_if = "WireStringList::is_empty")]
+        aliases: WireStringList<'a>,
     },
 
     /// Cancel a previously issued check so its result is ignored.
@@ -567,8 +886,8 @@ pub enum RpcRequest<'a> {
 
         /// Other names the destination address is known by, shown in the
         /// prompt.
-        #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
-        aliases: Cow<'a, [String]>,
+        #[serde(borrow, default, skip_serializing_if = "WireStringList::is_empty")]
+        aliases: WireStringList<'a>,
 
         /// Context of the checking process.
         #[serde(borrow, default)]
@@ -618,7 +937,8 @@ pub enum RpcRequest<'a> {
     /// Check whether a D-Bus connection or message is allowed.
     CheckDbus {
         /// The D-Bus target being checked.
-        target: DbusTarget,
+        #[serde(borrow)]
+        target: WireDbusTarget<'a>,
 
         /// Context of the checking process.
         #[serde(borrow, default)]
@@ -635,7 +955,8 @@ pub enum RpcRequest<'a> {
     /// Check whether a freedesktop Secret Service operation is allowed.
     CheckSecret {
         /// The normalized runtime secret request being checked.
-        request: SecretRequest,
+        #[serde(borrow)]
+        request: WireSecretRequest<'a>,
 
         /// Context of the checking process.
         #[serde(borrow, default)]
@@ -850,92 +1171,7 @@ pub struct RpcEnvelope<'a> {
 /// Returns a JSON error when the line is not a valid request or carries an
 /// unknown field on a proxy op.
 pub fn parse_rpc_envelope(line: &str) -> Result<RpcEnvelope<'_>, serde_json::Error> {
-    let fields: LineFields<'_> = serde_json::from_str(line)?;
-    validate_proxy_fields(&fields).map_err(<serde_json::Error as serde::de::Error>::custom)?;
-    let heartbeat = field(&fields, HEARTBEAT_FIELD).is_some_and(|value| value == "true");
-
-    Ok(RpcEnvelope {
-        request: serde_json::from_str(line)?,
-        heartbeat,
-    })
-}
-
-/// The top-level fields of a request line, as written.
-type LineFields<'a> = BTreeMap<borrow::Text<'a>, &'a RawValue>;
-
-fn field<'a>(fields: &LineFields<'a>, name: &'a str) -> Option<&'a str> {
-    fields
-        .get(&borrow::Text(Cow::Borrowed(name)))
-        .map(|value| value.get())
-}
-
-fn validate_proxy_fields(fields: &LineFields<'_>) -> Result<(), String> {
-    let Some(op) =
-        field(fields, "op").and_then(|op| serde_json::from_str::<borrow::Text<'_>>(op).ok())
-    else {
-        return Ok(());
-    };
-
-    let allowed: &[&str] = match &*op.0 {
-        "open_proxy_session" => &["op"],
-        "register_network_flow" => &["op", "registration", "owner_fd_hint"],
-        "claim_network_flow" => &["op", "proxy_session", "flow", "connection_id"],
-        "claim_network_flow_by_source" => &["op", "proxy_session", "selector", "connection_id"],
-        "rebind_network_flow" => &[
-            "op",
-            "proxy_session",
-            "attribution_token",
-            "connection_id",
-            "flow",
-        ],
-        "check_http" => &[
-            "op",
-            "proxy_session",
-            "request_id",
-            "attribution_token",
-            "request",
-        ],
-        "check_network_flow" => &[
-            "op",
-            "proxy_session",
-            "request_id",
-            "attribution_token",
-            "aliases",
-        ],
-        "cancel_check" => &["op", "proxy_session", "request_id"],
-        "release_network_flow" => &["op", "proxy_session", "attribution_token", "connection_id"],
-        "subscribe_frozen_cgroups" | "subscribe_decision_generation" => &["op", "proxy_session"],
-        "remote_policy" => &["op", "pid", "pid_start_time", "sandbox_session_id"],
-        "remote_dns" => &[
-            "op",
-            "pid",
-            "pid_start_time",
-            "sandbox_session_id",
-            "packet",
-        ],
-        "remote_check" => &[
-            "op",
-            "pid",
-            "pid_start_time",
-            "sandbox_session_id",
-            "destinations",
-            "operation",
-            "access",
-            "deny_paths",
-            "probe",
-        ],
-        _ => return Ok(()),
-    };
-
-    if let Some(field) = fields
-        .keys()
-        .map(|field| &*field.0)
-        .find(|field| *field != HEARTBEAT_FIELD && !allowed.contains(field))
-    {
-        return Err(format!("unknown field `{field}`"));
-    }
-
-    Ok(())
+    super::fast_de::parse_rpc_envelope(line)
 }
 
 impl<'a> RpcRequest<'a> {
@@ -1038,11 +1274,11 @@ impl<'a> RpcRequest<'a> {
     }
 }
 
-const fn default_https() -> Cow<'static, str> {
+pub(super) const fn default_https() -> Cow<'static, str> {
     Cow::Borrowed("https")
 }
 
-const fn default_true() -> bool {
+pub(super) const fn default_true() -> bool {
     true
 }
 

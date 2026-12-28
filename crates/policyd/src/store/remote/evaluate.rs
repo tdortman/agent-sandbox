@@ -412,8 +412,7 @@ impl PolicyStore {
             Self::deciding_ui_session_ids(&inner.ui_clients, &inner.ui_context_by_session, ctx);
         // Ordered, so that an unchanged session compares equal.
         let denied: BTreeSet<FilesystemRule> = ids
-            .iter()
-            .filter_map(|id| inner.session.session_remote_deny.get(*id))
+            .filter_map(|id| inner.session.session_remote_deny.get(id))
             .flatten()
             .filter_map(|rule| match &rule.request.access {
                 Access::File { path, access, .. } => Some(FilesystemRule::new(
@@ -451,6 +450,7 @@ impl PolicyStore {
             |r| session_rule_matches(r, request, true),
             |r| session_rule_matches(r, request, false),
         );
+        drop(ids);
         drop(guard);
         match decision {
             Some(DecisionAction::Deny) => Some(Verdict::denied(VerdictSource::policy())),

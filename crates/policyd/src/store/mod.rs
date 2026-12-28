@@ -39,15 +39,15 @@ use std::{
     sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError},
 };
 
-use agent_sandbox_core::{
-    PendingSummary, Policy, ResolvedRequestContext, SandboxPaths, StatusReply,
-};
+use agent_sandbox_core::{PendingSummary, ResolvedRequestContext, SandboxPaths, StatusReply};
 pub(crate) use decisions::DecisionAction;
 pub use lifecycle::cleanup_cgroup_freeze;
 pub(crate) use network::NetworkAsk;
 pub(crate) use project_question::Asks;
 pub use project_question::{ProjectFile, TrustAnswer};
+pub(crate) use proxy::{FastHttpCheck, FastNetworkCheck, NetworkCheck};
 pub(crate) use session_export::run_session_export_ticker;
+pub(crate) use types::{BufferedWriter, DecisionGeneration, SessionRegistrations, evict_oldest};
 pub use types::{
     ConnectionBucket, DenyFingerprint, DenyInodeCache, FlowClaim, HttpPending, HttpPendingKey,
     HttpScopeKey, MAX_CONNECTIONS_PER_UID, MAX_PROXY_FLOWS, MAX_RPC_LINE_BYTES, NetworkPending,
@@ -55,7 +55,6 @@ pub use types::{
     PolicydArgs, ProxyCheckId, ProxyFlowState, ProxySessionState, RuleAsk, TrustedPeer,
     UiClientHandle, UiSessionContext,
 };
-pub(crate) use types::{DecisionGeneration, SessionRegistrations, evict_oldest};
 pub(crate) use ui::run_withdrawal_pump;
 
 use crate::wire::ScopeWire;
@@ -69,9 +68,14 @@ impl PolicyStore {
             Arc::new(SessionRegistrations::new(Arc::clone(&decision_generation)));
 
         let project_trust = project_trust::ProjectTrust::beside(&args.export_json);
+        let session_export_dir = args
+            .sandbox_socket
+            .parent()
+            .map(agent_sandbox_core::session_export_root);
 
         Self {
             args: Arc::new(args),
+            session_export_dir,
             project_trust,
             decision_generation,
             policy_changes_seen: std::sync::atomic::AtomicU64::new(0),
@@ -165,17 +169,11 @@ impl PolicyStore {
         &self.args
     }
 
-    /// Produce a [`StatusReply`] summarizing pending approvals and the merged
-    /// policy.
+    /// Produce a [`StatusReply`] summarizing pending approvals.
     pub async fn status(self: &Arc<Self>, ctx: ResolvedRequestContext) -> StatusReply {
         let pending = self.pending_summaries_for_uid(ctx.ids.uid()).await;
-        let merged = self.merged_for_async(ctx).await;
 
-        StatusReply {
-            ok: true,
-            merged,
-            pending,
-        }
+        StatusReply { ok: true, pending }
     }
 
     pub(crate) async fn pending_summaries_for_uid(&self, uid: Option<u32>) -> Vec<PendingSummary> {
@@ -202,20 +200,6 @@ impl PolicyStore {
             })
             .map(|pending| PendingSummary::from(&**pending))
             .collect()
-    }
-
-    pub(crate) async fn merged_for_async(
-        self: &Arc<Self>,
-        ctx: ResolvedRequestContext,
-    ) -> Arc<Policy> {
-        let store = Arc::clone(self);
-
-        tokio::task::spawn_blocking(move || store.merged_for(&ctx))
-            .await
-            .unwrap_or_else(|err| {
-                tracing::error!(error = %err, "merged_for worker panicked");
-                Arc::default()
-            })
     }
 
     pub(crate) fn audit(action: &str, host: Option<&str>, port: Option<u16>, detail: &str) {
@@ -354,9 +338,8 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 
 /// Read the owning uid of `/proc/<pid>`, if readable.
 pub(crate) fn proc_uid(pid: u32) -> Option<u32> {
-    fs::metadata(format!("/proc/{pid}"))
-        .ok()
-        .map(|meta| meta.uid())
+    let path = agent_sandbox_core::StackBuf::<32>::try_fmt(format_args!("/proc/{pid}"))?;
+    fs::metadata(path.as_path()).ok().map(|meta| meta.uid())
 }
 
 /// Atomically write `content` to `path` via a sibling temp file, applying

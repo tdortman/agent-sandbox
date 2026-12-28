@@ -82,9 +82,9 @@ pub mod wire {
                 owner_uid: ctx.ids.uid(),
                 paths: ctx.paths,
                 session_id,
-                sandbox_session_id: ctx.sandbox_session_id,
+                sandbox_session_id: ctx.sandbox_session_id.map(|id| id.as_ref().to_owned()),
                 comment: None,
-                package: ctx.package,
+                package: ctx.package.map(|pkg| pkg.as_ref().to_owned()),
             }
         }
     }

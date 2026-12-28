@@ -3,14 +3,17 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    fmt::Write as _,
+    net::IpAddr,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use agent_sandbox_sysutil::StackBuf;
 use serde::{Deserialize, Serialize};
 
-use crate::hosts::{is_displayable_hostname, normalize_host};
+use crate::hosts::is_displayable_hostname;
 
 pub(crate) fn unix_now() -> f64 {
     SystemTime::now()
@@ -19,13 +22,18 @@ pub(crate) fn unix_now() -> f64 {
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write as _};
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let data = serde_json::to_vec(value)?;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
+    let file = std::fs::File::create(&tmp)?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, value)?;
+    writer.flush()?;
+    drop(writer);
     std::fs::rename(tmp, path)?;
     Ok(())
 }
@@ -57,6 +65,12 @@ const CACHE_VERSION: u32 = 2;
 
 /// Names remembered per IP; the least recently remembered is dropped first.
 const MAX_NAMES_PER_IP: usize = 16;
+
+/// Inserts between expired-entry sweeps while the cache is below capacity.
+const PRUNE_INTERVAL: u8 = 64;
+
+/// Maximum distinct IP keys kept in memory.
+const MAX_LIVE_IPS: usize = 4096;
 
 /// Names the persisted file keeps in total; the soonest-expiring go first.
 /// Bounds the file, which every `persist` rewrites, against a client
@@ -104,7 +118,7 @@ fn bound_snapshot(entries: &mut HashMap<Cow<'_, str>, Vec<CacheEntry<'_>>>) {
         .map(|entry| entry.expires)
         .collect();
 
-    expiries.sort_by(f64::total_cmp);
+    expiries.select_nth_unstable_by(excess - 1, f64::total_cmp);
     let cutoff = expiries[excess - 1];
 
     entries.retain(|_, names| {
@@ -114,7 +128,7 @@ fn bound_snapshot(entries: &mut HashMap<Cow<'_, str>, Vec<CacheEntry<'_>>>) {
 }
 
 struct LiveCacheEntry {
-    host: String,
+    host: Arc<str>,
     expires: Instant,
 }
 
@@ -166,8 +180,9 @@ impl LiveCacheEntry {
 pub struct DnsCache {
     path: Option<PathBuf>,
     max_ttl: u32,
+    inserts_since_prune: u8,
     /// Names per IP, least recently remembered first.
-    entries: HashMap<String, Vec<LiveCacheEntry>>,
+    entries: HashMap<IpAddr, Vec<LiveCacheEntry>>,
 }
 
 impl DnsCache {
@@ -179,12 +194,21 @@ impl DnsCache {
         Self {
             path: path.map(|p| p.as_ref().to_path_buf()),
             max_ttl: max_ttl.max(1),
+            inserts_since_prune: 0,
             entries: HashMap::new(),
         }
     }
 
     /// Remember a hostname mapping in memory only: never writes to disk.
     pub fn remember_ephemeral(&mut self, ip: &str, hostname: &str, ttl: u32) {
+        if let Ok(addr) = ip.parse::<IpAddr>() {
+            self.remember_ephemeral_ip(addr, hostname, ttl);
+        }
+    }
+
+    /// Remember a hostname mapping keyed by a parsed [`IpAddr`] in memory
+    /// only: never writes to disk.
+    pub fn remember_ephemeral_ip(&mut self, ip: IpAddr, hostname: &str, ttl: u32) {
         self.insert_entry(ip, hostname, ttl);
     }
 
@@ -192,41 +216,56 @@ impl DnsCache {
     ///
     /// Every name keeps its own expiry; remembering a name again refreshes it
     /// and makes it the most recent one for `ip`.
-    fn insert_entry(&mut self, ip: &str, hostname: &str, ttl: u32) {
-        let host = normalize_host(hostname);
+    fn insert_entry(&mut self, ip: IpAddr, hostname: &str, ttl: u32) {
+        let host = crate::hosts::normalize_host_cow(hostname);
 
         // The name came from a DNS question a sandbox chose: it must be a
         // plain hostname before it can reach a rule match or a prompt.
-        if host.is_empty() || host == ip || !is_displayable_hostname(&host) {
+        if host.is_empty() || !is_displayable_hostname(&host) {
+            return;
+        }
+        if host.parse::<IpAddr>().ok() == Some(ip) {
             return;
         }
 
         let ttl = ttl.clamp(1, self.max_ttl);
         let now = Instant::now();
-        self.prune_expired(now);
+        let expires = now + Duration::from_secs(u64::from(ttl));
 
-        let entry = LiveCacheEntry {
-            host,
-            expires: now + Duration::from_secs(u64::from(ttl)),
-        };
+        self.inserts_since_prune = self.inserts_since_prune.wrapping_add(1);
+        if self.inserts_since_prune >= PRUNE_INTERVAL || self.entries.len() >= MAX_LIVE_IPS {
+            self.inserts_since_prune = 0;
+            self.prune_expired(now);
+        }
 
-        match self.entries.get_mut(ip) {
+        match self.entries.get_mut(&ip) {
             Some(names) => {
-                names.retain(|known| known.host != entry.host);
-
-                if names.len() >= MAX_NAMES_PER_IP {
-                    names.remove(0);
+                if let Some(pos) = names.iter().position(|known| known.host.as_ref() == &*host) {
+                    names[pos].expires = expires;
+                    names[pos..].rotate_left(1);
+                } else if names.len() >= MAX_NAMES_PER_IP {
+                    names[0] = LiveCacheEntry {
+                        host: Arc::from(&*host),
+                        expires,
+                    };
+                    names.rotate_left(1);
+                } else {
+                    names.push(LiveCacheEntry {
+                        host: Arc::from(&*host),
+                        expires,
+                    });
                 }
-
-                names.push(entry);
             }
 
             None => {
-                self.entries.insert(ip.to_owned(), vec![entry]);
+                self.entries.insert(ip, vec![LiveCacheEntry {
+                    host: Arc::from(&*host),
+                    expires,
+                }]);
             }
         }
 
-        evict_oldest(&mut self.entries, 4096, |names| {
+        evict_oldest(&mut self.entries, MAX_LIVE_IPS, |names| {
             names.iter().map(|entry| entry.expires).max().unwrap_or(now)
         });
     }
@@ -256,9 +295,23 @@ impl DnsCache {
     /// borrowed from the cache.
     pub fn live_names<'a>(&'a self, ip: &str) -> impl Iterator<Item = CachedNameRef<'a>> + use<'a> {
         let now = Instant::now();
+        let addr = ip.parse::<IpAddr>().ok();
+
+        addr.and_then(|addr| self.entries.get(&addr))
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(move |entry| entry.expires > now)
+            .map(move |entry| entry.cached_name(now))
+    }
+
+    /// Every live hostname mapped to a parsed [`IpAddr`], most recently
+    /// remembered first, borrowed from the cache.
+    pub fn live_names_ip(&self, ip: IpAddr) -> impl Iterator<Item = CachedNameRef<'_>> + use<'_> {
+        let now = Instant::now();
 
         self.entries
-            .get(ip)
+            .get(&ip)
             .into_iter()
             .flatten()
             .rev()
@@ -282,28 +335,27 @@ impl DnsCache {
 
         let now = Instant::now();
         let wall_now = unix_now();
-        let mut entries: HashMap<Cow<'_, str>, Vec<CacheEntry<'_>>> = HashMap::new();
+        let mut entries: HashMap<Cow<'_, str>, Vec<CacheEntry<'_>>> =
+            HashMap::with_capacity(self.entries.len());
 
         // Merge existing unexpired disk entries so a writer with a partial
         // in-memory view does not drop unrelated mappings. Disk names this
         // cache also holds are superseded by the live ones appended below.
         if let Some(file) = read_cache_file(path) {
-            for (ip, items) in file.entries {
-                let live = self.entries.get(&*ip);
+            entries.reserve(file.entries.len());
+            for (ip, mut items) in file.entries {
+                let live = ip.parse::<IpAddr>().ok().and_then(|a| self.entries.get(&a));
 
-                let kept: Vec<CacheEntry<'_>> = items
-                    .into_iter()
-                    .filter(|item| {
-                        item.expires > wall_now
-                            && is_displayable_hostname(&item.host)
-                            && !live.is_some_and(|names| {
-                                names.iter().any(|entry| entry.host == item.host)
-                            })
-                    })
-                    .collect();
+                items.retain(|item| {
+                    item.expires > wall_now
+                        && is_displayable_hostname(&item.host)
+                        && !live.is_some_and(|names| {
+                            names.iter().any(|entry| entry.host.as_ref() == &*item.host)
+                        })
+                });
 
-                if !kept.is_empty() {
-                    entries.insert(ip, kept);
+                if !items.is_empty() {
+                    entries.insert(ip, items);
                 }
             }
         }
@@ -315,13 +367,20 @@ impl DnsCache {
                 continue;
             }
 
-            entries
-                .entry(Cow::Borrowed(ip.as_str()))
-                .or_default()
-                .extend(live.map(|entry| CacheEntry {
-                    host: Cow::Borrowed(&entry.host),
-                    expires: wall_now + entry.expires.duration_since(now).as_secs_f64(),
-                }));
+            let mut ip_buf = StackBuf::<45>::new();
+            let _ = write!(&mut ip_buf, "{ip}");
+            let Ok(ip_str) = ip_buf.as_str() else {
+                continue;
+            };
+            let items = if let Some(items) = entries.get_mut(ip_str) {
+                items
+            } else {
+                entries.entry(Cow::Owned(ip_str.to_owned())).or_default()
+            };
+            items.extend(live.map(|entry| CacheEntry {
+                host: Cow::Borrowed(&entry.host),
+                expires: wall_now + entry.expires.duration_since(now).as_secs_f64(),
+            }));
         }
 
         bound_snapshot(&mut entries);
@@ -344,20 +403,25 @@ impl DnsCache {
         };
 
         let now = unix_now();
+        let instant_now = Instant::now();
         self.entries.clear();
+        self.inserts_since_prune = 0;
 
         for (ip, items) in file.entries {
+            let Ok(addr) = ip.parse::<IpAddr>() else {
+                continue;
+            };
             let names: Vec<LiveCacheEntry> = items
                 .into_iter()
                 .filter(|item| item.expires > now && is_displayable_hostname(&item.host))
                 .map(|item| LiveCacheEntry {
-                    host: item.host.into_owned(),
-                    expires: Instant::now() + Duration::from_secs_f64(item.expires - now),
+                    host: Arc::from(item.host.as_ref()),
+                    expires: instant_now + Duration::from_secs_f64(item.expires - now),
                 })
                 .collect();
 
             if !names.is_empty() {
-                self.entries.insert(ip.into_owned(), names);
+                self.entries.insert(addr, names);
             }
         }
     }
@@ -373,39 +437,49 @@ struct LoadedFile {
 /// uses a single path.
 static LOADED_FILES: LazyLock<Mutex<HashMap<PathBuf, LoadedFile>>> = LazyLock::new(Mutex::default);
 
+/// Cached default DNS cache path derived from `AGENT_SANDBOX_DNS_CACHE` or
+/// [`DEFAULT_CACHE_PATH`].
+static DEFAULT_RESOLVED_CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn default_cache_path() -> &'static Path {
+    DEFAULT_RESOLVED_CACHE_PATH
+        .get_or_init(|| {
+            std::env::var_os("AGENT_SANDBOX_DNS_CACHE")
+                .map_or_else(|| PathBuf::from(DEFAULT_CACHE_PATH), PathBuf::from)
+        })
+        .as_path()
+}
+
 /// Run `read` on the parsed cache file (from `cache_path`, the
 /// `AGENT_SANDBOX_DNS_CACHE` environment variable, or the default path).
 ///
 /// The file is parsed again only when it changed since the previous read of
 /// the same path. A missing file yields `None`.
 fn with_loaded_cache<R>(cache_path: Option<&Path>, read: impl FnOnce(&DnsCache) -> R) -> Option<R> {
-    let path = match cache_path {
-        Some(path) => Cow::Borrowed(path),
-        None => std::env::var_os("AGENT_SANDBOX_DNS_CACHE").map_or_else(
-            || Cow::Borrowed(Path::new(DEFAULT_CACHE_PATH)),
-            |value| Cow::Owned(PathBuf::from(value)),
-        ),
+    let path: &Path = match cache_path {
+        Some(p) => p,
+        None => default_cache_path(),
     };
 
     let mut files = LOADED_FILES.lock().unwrap_or_else(PoisonError::into_inner);
 
     // The stamp is read before the file, so a write in between leaves an
     // older stamp on newer content and the next read reloads.
-    let Ok(Some(stamp)) = crate::internal::FileVersion::of(&path) else {
-        files.remove(&*path);
+    let Ok(Some(stamp)) = crate::internal::FileVersion::of(path) else {
+        files.remove(path);
         return None;
     };
 
-    if let Some(loaded) = files.get(&*path)
+    if let Some(loaded) = files.get(path)
         && loaded.stamp == stamp
     {
         return Some(read(&loaded.cache));
     }
 
-    let mut cache = DnsCache::new(Some(&path), DEFAULT_MAX_TTL);
+    let mut cache = DnsCache::new(Some(path), DEFAULT_MAX_TTL);
     cache.reload();
     let result = read(&cache);
-    files.insert(path.into_owned(), LoadedFile { stamp, cache });
+    files.insert(path.to_path_buf(), LoadedFile { stamp, cache });
     drop(files);
     Some(result)
 }
@@ -420,11 +494,39 @@ pub fn lookup_dns_names(ip: &str, cache_path: Option<&Path>) -> Vec<CachedName> 
     with_loaded_cache(cache_path, |cache| cache.names(ip)).unwrap_or_default()
 }
 
-/// The most recently remembered live hostname for `ip`, as
+/// The most recently remembered live hostname for a parsed [`IpAddr`], as
 /// [`lookup_dns_names`] would list it first.
-pub(crate) fn lookup_dns_name(ip: &str, cache_path: Option<&Path>) -> Option<CachedName> {
+pub(crate) fn lookup_dns_name_ip(ip: IpAddr, cache_path: Option<&Path>) -> Option<CachedName> {
     with_loaded_cache(cache_path, |cache| {
-        cache.live_names(ip).next().map(CachedName::from)
+        cache.live_names_ip(ip).next().map(CachedName::from)
     })
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_keying_and_in_place_ttl_refresh_order() {
+        let mut cache = DnsCache::new(None::<PathBuf>, 600);
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+        cache.remember_ephemeral_ip(ip, "first.example", 30);
+        cache.remember_ephemeral_ip(ip, "second.example", 60);
+        // Refreshing first.example promotes it to most-recent with updated TTL.
+        cache.remember_ephemeral_ip(ip, "first.example", 120);
+
+        let names: Vec<CachedName> = cache.live_names_ip(ip).map(CachedName::from).collect();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].host, "first.example");
+        assert!(names[0].remaining_ttl >= 119);
+        assert_eq!(names[1].host, "second.example");
+
+        // Canonical lookup via string matches parsed IP key.
+        assert_eq!(
+            cache.lookup("198.51.100.7").as_deref(),
+            Some("first.example")
+        );
+        assert_eq!(cache.lookup("not-an-ip"), None);
+    }
 }

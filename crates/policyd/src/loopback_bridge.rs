@@ -10,7 +10,6 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::MetadataExt,
-    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -78,11 +77,15 @@ pub async fn open(peer: ClientPeer, port: u16) -> Result<(), PolicydError> {
 
 /// Network namespace of the RPC peer.
 fn peer_netns(peer: ClientPeer) -> io::Result<File> {
-    let proc_dir = PathBuf::from(format!("/proc/{}", peer.pid));
-    let netns = File::open(proc_dir.join("ns/net"))?;
+    let proc_dir = agent_sandbox_core::StackBuf::<32>::try_fmt(format_args!("/proc/{}", peer.pid))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proc path overflow"))?;
+    let netns_path =
+        agent_sandbox_core::StackBuf::<40>::try_fmt(format_args!("/proc/{}/ns/net", peer.pid))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proc netns overflow"))?;
+    let netns = File::open(netns_path.as_path())?;
 
     // The pid comes from SO_PEERCRED; another owner means it was reused.
-    if std::fs::metadata(&proc_dir)?.uid() != peer.uid {
+    if std::fs::metadata(proc_dir.as_path())?.uid() != peer.uid {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
 

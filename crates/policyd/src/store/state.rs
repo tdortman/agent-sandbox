@@ -11,7 +11,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::Instant,
 };
@@ -66,8 +66,6 @@ pub struct NetworkWaiter {
 #[derive(Debug, Clone)]
 pub struct SettledVerdict {
     pub verdict: Verdict,
-    /// Decision target path override for filesystem/resource approvals.
-    pub target_path: Option<PathBuf>,
 }
 
 /// What the decision on an elevation tells the request that waits for it.
@@ -241,9 +239,13 @@ impl<K: Clone + Eq + std::hash::Hash> SessionBuckets<'_, K> {
             DecisionAction::Approve => (self.allow, self.deny),
             DecisionAction::Deny => (self.deny, self.allow),
         };
-        add.entry(session_id.to_owned())
-            .or_default()
-            .insert(key.clone());
+        if let Some(bucket) = add.get_mut(session_id) {
+            bucket.insert(key.clone());
+        } else {
+            let mut bucket = HashSet::new();
+            bucket.insert(key.clone());
+            add.insert(session_id.to_owned(), bucket);
+        }
         if let Some(bucket) = clear.get_mut(session_id) {
             bucket.remove(key);
         }
@@ -271,16 +273,16 @@ impl<K> SessionBuckets<'_, K> {
     /// The action the Session runtime decisions of `session_ids` record for
     /// one request. A covering deny entry wins over a covering allow entry.
     #[must_use]
-    pub fn decision(
+    pub fn decision<'a>(
         &self,
-        session_ids: &HashSet<&str>,
+        session_ids: &(impl Iterator<Item = &'a str> + Clone),
         denies: impl Fn(&K) -> bool,
         allows: impl Fn(&K) -> bool,
     ) -> Option<DecisionAction> {
         let any = |buckets: &HashMap<String, HashSet<K>>, covers: &dyn Fn(&K) -> bool| {
-            session_ids.iter().any(|id| {
+            session_ids.clone().any(|id| {
                 buckets
-                    .get(*id)
+                    .get(id)
                     .is_some_and(|bucket| bucket.iter().any(covers))
             })
         };
@@ -352,11 +354,11 @@ with_session_buckets!(session_state);
 /// The pending approval map plus the unified oneshot waiter table.
 #[derive(Default)]
 pub struct PendingBoard {
-    pub(crate) pending: HashMap<String, Arc<Pending>>,
-    pub(crate) waiters: HashMap<String, Vec<PendingWaiter>>,
+    pub(crate) pending: HashMap<Arc<str>, Arc<Pending>>,
+    pub(crate) waiters: HashMap<Arc<str>, Vec<PendingWaiter>>,
     /// Freeze holds of pending elevations. An approval releases its hold
     /// before the command runs, and the request releases any hold left.
-    pub(crate) elevation_freezes: HashMap<String, CgroupFreezeHold>,
+    pub(crate) elevation_freezes: HashMap<Arc<str>, CgroupFreezeHold>,
     pub(crate) http_waiters: HashMap<ProxyCheckId, PendingHttpId>,
     /// In-flight counts and queue positions per sandbox scope.
     pub(crate) queue: PromptQueue,
@@ -385,7 +387,7 @@ pub struct PolicyDecisionState {
     /// Short-lived verdict cache across all cached capability kinds.
     pub(crate) verdict_cache: HashMap<VerdictKey<'static>, VerdictEntry>,
     pub(crate) sandbox_filesystem_static_allow: HashMap<String, Arc<[FilesystemRule]>>,
-    pub(crate) deny_inode_caches: Vec<DenyInodeCache>,
+    pub(crate) deny_inode_caches: Vec<Arc<DenyInodeCache>>,
     pub(crate) proxy_flows: HashMap<NetworkFlowKey, ProxyFlowState>,
     /// The claimed flow of each attribution token.
     pub(crate) flow_by_token: HashMap<AttributionToken, NetworkFlowKey>,

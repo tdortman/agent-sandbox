@@ -50,10 +50,14 @@ pub enum RpcClientError {
     UntrustedPeer,
 }
 
+const RETAINED_BUF_CAP: usize = 64 * 1024;
+
 /// Connected policyd session (typestate: socket is open).
 pub struct RpcConnection {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
 }
 
 impl RpcConnection {
@@ -95,6 +99,8 @@ impl RpcConnection {
         Ok(Self {
             reader: BufReader::new(reader),
             writer,
+            read_buf: Vec::new(),
+            write_buf: Vec::new(),
         })
     }
 
@@ -129,11 +135,18 @@ impl RpcConnection {
     /// Returns [`RpcClientError::InvalidJson`] if serialization fails, or
     /// [`RpcClientError::Io`] if the write fails.
     pub async fn write_request(&mut self, req: &RpcRequest<'_>) -> Result<(), RpcClientError> {
-        self.write_line(&(serde_json::to_string(req)? + "\n")).await
+        self.write_buf.clear();
+        serde_json::to_writer(&mut self.write_buf, req)?;
+        self.write_buf.push(b'\n');
+        self.write_buf_line().await
     }
 
-    async fn write_line(&mut self, line: &str) -> Result<(), RpcClientError> {
-        self.writer.write_all(line.as_bytes()).await?;
+    async fn write_buf_line(&mut self) -> Result<(), RpcClientError> {
+        let result = self.writer.write_all(&self.write_buf).await;
+        if self.write_buf.capacity() > RETAINED_BUF_CAP {
+            self.write_buf.shrink_to(RETAINED_BUF_CAP);
+        }
+        result?;
         self.writer.flush().await?;
         Ok(())
     }
@@ -145,11 +158,17 @@ impl RpcConnection {
     /// peer, [`RpcClientError::InvalidJson`] if the message is not valid
     /// JSON, or [`RpcClientError::Io`] on I/O errors.
     pub async fn read_message(&mut self) -> Result<RpcMessage, RpcClientError> {
-        let mut buf = String::new();
-        if self.reader.read_line(&mut buf).await? == 0 || !buf.ends_with('\n') {
+        self.read_buf.clear();
+        if self.reader.read_until(b'\n', &mut self.read_buf).await? == 0
+            || !self.read_buf.ends_with(b"\n")
+        {
             return Err(RpcClientError::Closed);
         }
-        Ok(serde_json::from_str(buf.trim())?)
+        let parsed = crate::rpc::decode_rpc_message(self.read_buf.trim_ascii());
+        if self.read_buf.capacity() > RETAINED_BUF_CAP {
+            self.read_buf.shrink_to(RETAINED_BUF_CAP);
+        }
+        Ok(parsed?)
     }
 
     /// Read until a reply arrives, skipping heartbeats and pushes. With
@@ -177,7 +196,8 @@ impl RpcConnection {
     /// Returns any error from writing the request or
     /// [`read_message`](Self::read_message).
     pub async fn request(&mut self, req: &RpcRequest<'_>) -> Result<RpcReply, RpcClientError> {
-        self.write_line(&heartbeat_line(req)?).await?;
+        encode_heartbeat_line(req, &mut self.write_buf)?;
+        self.write_buf_line().await?;
         self.read_reply(None).await
     }
 
@@ -196,36 +216,28 @@ impl RpcConnection {
         req: &RpcRequest<'_>,
         silence: Duration,
     ) -> Result<RpcReply, RpcClientError> {
-        self.request_line_within(&heartbeat_line(req)?, silence)
-            .await
-    }
-
-    /// [`request_within`](Self::request_within) for a request already
-    /// serialized by [`heartbeat_line`].
-    async fn request_line_within(
-        &mut self,
-        line: &str,
-        silence: Duration,
-    ) -> Result<RpcReply, RpcClientError> {
-        time::timeout(silence, self.write_line(line))
+        encode_heartbeat_line(req, &mut self.write_buf)?;
+        time::timeout(silence, self.write_buf_line())
             .await
             .map_err(|_| RpcClientError::Timeout)??;
         self.read_reply(Some(silence)).await
     }
 }
 
-/// The wire line of `req` asking for heartbeat lines while policyd works.
-fn heartbeat_line(req: &RpcRequest<'_>) -> Result<String, RpcClientError> {
-    let mut line = serde_json::to_string(req)?;
+/// Write the wire line of `req` into `buf`, asking for heartbeat lines while
+/// policyd works.
+fn encode_heartbeat_line(req: &RpcRequest<'_>, buf: &mut Vec<u8>) -> Result<(), RpcClientError> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, req)?;
 
     // Every request serializes as a JSON object with its `op` first.
-    let object_end = line.pop();
-    debug_assert_eq!(object_end, Some('}'));
-    line.push_str(",\"");
-    line.push_str(HEARTBEAT_FIELD);
-    line.push_str("\":true}\n");
+    let object_end = buf.pop();
+    debug_assert_eq!(object_end, Some(b'}'));
+    buf.extend_from_slice(b",\"");
+    buf.extend_from_slice(HEARTBEAT_FIELD.as_bytes());
+    buf.extend_from_slice(b"\":true}\n");
 
-    Ok(line)
+    Ok(())
 }
 
 /// Whether the listener on a connected Unix socket runs as a host process
@@ -319,28 +331,27 @@ impl PersistentRpcClient {
         req: &RpcRequest<'_>,
         timeout: Duration,
     ) -> Result<RpcReply, RpcClientError> {
-        let line = heartbeat_line(req)?;
-        let result = self.exchange(&line, timeout).await;
+        let result = self.exchange(req, timeout).await;
 
         if matches!(result, Err(RpcClientError::Closed)) && req.is_replayable() {
-            return self.exchange(&line, timeout).await;
+            return self.exchange(req, timeout).await;
         }
 
         result
     }
 
-    /// Write `line` and read its reply. The connection is kept only once the
+    /// Write `req` and read its reply. The connection is kept only once the
     /// reply is read: one that still owes a reply would answer the next
     /// request with it.
     async fn exchange(
         &mut self,
-        line: &str,
+        req: &RpcRequest<'_>,
         timeout: Duration,
     ) -> Result<RpcReply, RpcClientError> {
         let mut connection = time::timeout(timeout, self.take_connection())
             .await
             .map_err(|_| RpcClientError::Timeout)??;
-        let reply = connection.request_line_within(line, timeout).await?;
+        let reply = connection.request_within(req, timeout).await?;
         self.connection = Some(connection);
         Ok(reply)
     }

@@ -7,7 +7,7 @@ use std::{
 
 use agent_sandbox_core::{
     FileAccess, FilesystemCheckReply, PersistentRpcClient, ProcessIds, RequestContext,
-    ResourceCheckReply, RpcReply, RpcRequest, wire_context,
+    ResourceCheckReply, RpcReply, RpcRequest, StackBuf, wire_context,
 };
 
 use crate::{NetworkTarget, ResourceTarget};
@@ -58,14 +58,28 @@ impl PersistentPolicyClient {
         pid: u32,
         timeout: Duration,
     ) -> bool {
-        let host = target.address.ip().to_string();
+        let ip = target.address.ip();
         let port = target.address.port();
         let scheme = target.protocol.as_str();
+        let host_stack = StackBuf::<45>::try_fmt(format_args!("{ip}"));
+        let host_heap;
+        let host = if let Some(s) = host_stack.as_ref().and_then(|buf| buf.as_str().ok()) {
+            s
+        } else {
+            host_heap = ip.to_string();
+            host_heap.as_str()
+        };
+        let url_stack = StackBuf::<64>::try_fmt(format_args!("{scheme}://{host}:{port}"));
+        let url = if let Some(s) = url_stack.as_ref().and_then(|buf| buf.as_str().ok()) {
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(format!("{scheme}://{host}:{port}"))
+        };
         let req = RpcRequest::Check {
-            url: Some(Cow::Owned(format!("{scheme}://{host}:{port}"))),
-            aliases: Cow::default(),
-            host: Some(Cow::Borrowed(&host)),
-            connect_host: Some(Cow::Borrowed(&host)),
+            url: Some(url),
+            aliases: agent_sandbox_core::WireStringList::empty(),
+            host: Some(Cow::Borrowed(host)),
+            connect_host: Some(Cow::Borrowed(host)),
             port: Some(port),
             scheme: Cow::Borrowed(scheme),
             ctx: request_context(&self.paths, pid, sandbox_session_id),

@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::InvalidScopeError;
 
-mod borrow;
+pub(crate) mod borrow;
+mod fast_de;
 mod proxy;
 mod push;
 mod reply;
 mod request;
 
+pub use fast_de::decode_rpc_message;
 pub use proxy::{
     AttributionToken, FlowContext, FlowRegistration, NetworkFlowKey, NetworkFlowSelector,
     NormalizedPolicyHost, ProcessIdentity, ProcessStartTimeTicks, ProxyConnectionId,
@@ -29,7 +31,7 @@ pub use reply::{
 };
 pub use request::{
     ApprovalTarget, HEARTBEAT_FIELD, MAX_REVIEWED_COMMAND_BYTES, RequestContext, RpcEnvelope,
-    RpcRequest, parse_rpc_envelope,
+    RpcRequest, WireDbusFdMetadata, WireDbusTarget, WireStringList, parse_rpc_envelope,
 };
 
 pub use crate::transport::FlowProtocol;
@@ -106,15 +108,7 @@ impl std::str::FromStr for ApprovalScope {
     type Err = InvalidScopeError;
 
     fn from_str(scope: &str) -> Result<Self, Self::Err> {
-        match scope {
-            "once" => Ok(Self::Once),
-            "session" => Ok(Self::Session),
-            "project_package" => Ok(Self::ProjectPackage),
-            "project" => Ok(Self::Project),
-            "global_package" => Ok(Self::GlobalPackage),
-            "global" => Ok(Self::Global),
-            other => Err(InvalidScopeError::new(other)),
-        }
+        Self::parse_opt(scope).ok_or_else(|| InvalidScopeError::new(scope))
     }
 }
 
@@ -134,6 +128,18 @@ impl ApprovalScope {
         Self::GlobalPackage,
         Self::Global,
     ];
+
+    pub(super) fn parse_opt(scope: &str) -> Option<Self> {
+        match scope {
+            "once" => Some(Self::Once),
+            "session" => Some(Self::Session),
+            "project_package" => Some(Self::ProjectPackage),
+            "project" => Some(Self::Project),
+            "global_package" => Some(Self::GlobalPackage),
+            "global" => Some(Self::Global),
+            _ => None,
+        }
+    }
 
     /// Returns the `snake_case` wire label for this scope.
     #[must_use]

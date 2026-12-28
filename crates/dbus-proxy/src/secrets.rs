@@ -211,14 +211,22 @@ impl Call<'_> {
         err: impl Into<Cow<'static, str>>,
     ) -> Result<SecretRequest, CallError> {
         let req = RpcRequest::CheckSecret {
-            request,
+            request: agent_sandbox_core::WireSecretRequest {
+                partition: request.partition,
+                collection: Cow::Borrowed(&request.collection),
+                is_default_collection: request.is_default_collection,
+                attributes: agent_sandbox_core::WireSecretAttributes::from_map(&request.attributes),
+                label: Cow::Borrowed(&request.label),
+                access: request.access,
+                operation: request.operation,
+                replace: request.replace,
+                batch: request.batch,
+            },
             ctx: self.ctx.borrowed(),
         };
         let ok = rpc_call!(self.policy, req, POLICY_TIMEOUT, "CheckSecret", RpcReply::SecretCheck(r) => r.ok && r.verdict.allowed).unwrap_or(false);
-        match req {
-            RpcRequest::CheckSecret { request, .. } if ok => Ok(request),
-            _ => Err(deny(err)),
-        }
+        drop(req);
+        if ok { Ok(request) } else { Err(deny(err)) }
     }
 
     fn rebuild<B: Serialize + ZType>(&self, body: &B) -> Result<Message, CallError> {

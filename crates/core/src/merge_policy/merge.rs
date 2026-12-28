@@ -23,7 +23,7 @@ use crate::{
 /// deny rule for a key is final and cannot be re-allowed by a later layer.
 /// Returns the merged policy.
 #[must_use]
-pub fn merge_layers(layers: &[Arc<Policy>]) -> Policy {
+pub fn merge_layers(layers: &[Arc<Policy>]) -> Arc<Policy> {
     // policyd re-merges the same layers on every check. Reuse is sound: the
     // merge only reads the filesystem to decide whether a deny fully covers an
     // allow, and a stale answer there either keeps an allow whose deny is
@@ -31,7 +31,7 @@ pub fn merge_layers(layers: &[Arc<Policy>]) -> Policy {
     // allow (fails closed).
     struct Entry {
         layers: Vec<Arc<Policy>>,
-        merged: Policy,
+        merged: Arc<Policy>,
     }
 
     static MERGED: LazyLock<Mutex<VecDeque<Entry>>> = LazyLock::new(Mutex::default);
@@ -41,13 +41,20 @@ pub fn merge_layers(layers: &[Arc<Policy>]) -> Policy {
     const CAPACITY: usize = 16;
 
     if layers.is_empty() {
-        return Policy::default();
+        return Arc::default();
     }
 
     if let Ok(cache) = MERGED.lock()
-        && let Some(entry) = cache.iter().find(|entry| entry.layers == layers)
+        && let Some(entry) = cache.iter().find(|entry| {
+            entry.layers.len() == layers.len()
+                && entry
+                    .layers
+                    .iter()
+                    .zip(layers)
+                    .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+        })
     {
-        return entry.merged.clone();
+        return Arc::clone(&entry.merged);
     }
 
     let mut merged = Policy {
@@ -117,6 +124,8 @@ pub fn merge_layers(layers: &[Arc<Policy>]) -> Policy {
         crate::internal::extend_unique(&mut merged.ssh_keys.deny, &layer.ssh_keys.deny);
     }
 
+    let merged = Arc::new(merged);
+
     if let Ok(mut cache) = MERGED.lock() {
         if cache.len() >= CAPACITY {
             cache.pop_front();
@@ -124,7 +133,7 @@ pub fn merge_layers(layers: &[Arc<Policy>]) -> Policy {
 
         cache.push_back(Entry {
             layers: layers.to_vec(),
-            merged: merged.clone(),
+            merged: Arc::clone(&merged),
         });
     }
 
@@ -205,14 +214,23 @@ where
     }
 }
 
-fn merge_http_rules(layers: &[Arc<Policy>], allow_rules: bool) -> Vec<HttpRule> {
+struct MergedHttpRules {
+    rules: Vec<HttpRule>,
+    targets: Vec<Arc<HttpRuleTarget>>,
+}
+
+fn merge_http_rules(
+    layers: &[Arc<Policy>],
+    allow_rules: bool,
+    keep_targets: bool,
+) -> MergedHttpRules {
     struct ParsedRule<'a> {
         target: Arc<HttpRuleTarget>,
-        comment: Option<&'a str>,
+        comment: Option<&'a Arc<str>>,
     }
     struct Methods<'a> {
         methods: Cow<'a, HttpMethodMatcher>,
-        comment: Option<&'a str>,
+        comment: Option<&'a Arc<str>>,
     }
 
     let rules: Vec<_> = layers
@@ -224,10 +242,14 @@ fn merge_http_rules(layers: &[Arc<Policy>], allow_rules: bool) -> Vec<HttpRule> 
         .filter_map(|rule| {
             Some(ParsedRule {
                 target: rule.target().ok()?,
-                comment: rule.comment.as_deref(),
+                comment: rule.comment.as_ref(),
             })
         })
         .collect();
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "HttpUrl ordering and hashing ignore the cached GlobMatcher interior state"
+    )]
     let mut merged: BTreeMap<&HttpUrl, Methods<'_>> = BTreeMap::new();
 
     for ParsedRule { target, comment } in &rules {
@@ -242,17 +264,30 @@ fn merge_http_rules(layers: &[Arc<Policy>], allow_rules: bool) -> Vec<HttpRule> 
         }
     }
 
-    merged
-        .into_iter()
-        .map(|(url, Methods { methods, comment })| {
-            let methods = methods
-                .methods()
-                .iter()
-                .map(|method| method.as_str().to_owned())
-                .collect();
-            HttpRule::from_url(methods, url, comment.map(str::to_owned))
-        })
-        .collect()
+    let mut out_rules = Vec::with_capacity(merged.len());
+    let mut out_targets = if keep_targets {
+        Vec::with_capacity(merged.len())
+    } else {
+        Vec::new()
+    };
+
+    for (url, Methods { methods, comment }) in merged {
+        let method_names = methods
+            .methods()
+            .iter()
+            .map(|method| method.as_str().to_owned())
+            .collect();
+        let rule = HttpRule::from_url(method_names, url, comment.map(Arc::clone));
+        if keep_targets && let Ok(target) = rule.target() {
+            out_targets.push(target);
+        }
+        out_rules.push(rule);
+    }
+
+    MergedHttpRules {
+        rules: out_rules,
+        targets: out_targets,
+    }
 }
 
 fn merge_network(layers: &[Arc<Policy>]) -> NetworkSection {
@@ -262,12 +297,10 @@ fn merge_network(layers: &[Arc<Policy>]) -> NetworkSection {
         |rule| Some(rule.key()),
         network_rules_overlap,
     );
-    let http_deny = merge_http_rules(layers, false);
-    let http_deny_targets: Vec<_> = http_deny
-        .iter()
-        .filter_map(|rule| rule.target().ok())
-        .collect();
-    let http_allow = merge_http_rules(layers, true)
+    let http_deny = merge_http_rules(layers, false, true);
+    let http_deny_targets = http_deny.targets;
+    let http_allow = merge_http_rules(layers, true, false)
+        .rules
         .into_iter()
         .filter(|allow| {
             allow.target().ok().is_none_or(|allow_target| {
@@ -282,7 +315,7 @@ fn merge_network(layers: &[Arc<Policy>]) -> NetworkSection {
         direct,
         http: HttpSection {
             allow: http_allow,
-            deny: http_deny,
+            deny: http_deny.rules,
         },
     }
 }
