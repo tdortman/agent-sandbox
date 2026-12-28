@@ -29,11 +29,11 @@ use crate::{
         webtransport::{PendingWebTransportSessions, relay_webtransport_datagrams},
     },
     policy::{
-        FlowClaim, HttpCheck, ParsedPolicyTarget, normalize_authority, parse_policy_target,
-        reconcile_authorities,
+        FlowClaim, HttpCheck, ParsedPolicyTarget, format_policy_authority,
+        normalize_authority_value, parse_policy_target, reconcile_authority_values,
     },
     readahead::{ReadAhead, process_budget},
-    semantic::{SemanticHeaders, SemanticRequest, SemanticRequestParts, semantic_request_headers},
+    semantic::{SemanticRequest, strip_hop_by_hop_and_host_in_place},
 };
 
 /// Unfrozen time a downstream client gets to send its SETTINGS.
@@ -144,11 +144,12 @@ pub(super) async fn relay_upstream_body(
     sender: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
 ) -> Result<(), BoxError> {
     let mut capsules = session::CapsuleDecoder::default();
+    let mut decoded = Vec::new();
     loop {
         match recv.recv_data().await {
             Ok(Some(mut chunk)) => {
                 let chunk = chunk.copy_to_bytes(chunk.remaining());
-                send_capsules(&mut capsules, &chunk, false, sender).await?;
+                send_capsules(&mut capsules, chunk, &mut decoded, false, sender).await?;
             }
             Ok(None) => break,
             Err(error) => {
@@ -168,24 +169,31 @@ pub(super) async fn relay_upstream_body(
 }
 
 /// Decode, optionally validate CONNECT-UDP context, and emit capsules from one
-/// body chunk without allocating an intermediate `Vec<Bytes>`.
+/// body chunk without allocating an intermediate `Vec<Capsule>` per chunk.
 pub(super) async fn send_capsules<S: H3DataSender>(
     decoder: &mut session::CapsuleDecoder,
-    chunk: &Bytes,
+    chunk: Bytes,
+    decoded: &mut Vec<session::Capsule>,
     validate_connect_udp: bool,
     sender: &mut S,
 ) -> Result<(), BoxError> {
-    for capsule in decoder.push(chunk)? {
-        let payload = if validate_connect_udp && capsule.kind == session::DATAGRAM_CAPSULE_TYPE {
-            session::encode_connect_udp_datagram_payload(session::decode_connect_udp_datagram(
-                &capsule.payload,
-            )?)
+    decoder.push_into(chunk, decoded)?;
+    for capsule in decoded.drain(..) {
+        let encoded = if validate_connect_udp && capsule.kind == session::DATAGRAM_CAPSULE_TYPE {
+            if capsule.payload.starts_with(&[0])
+                && capsule.payload.len() - 1 <= session::MAX_CONNECT_UDP_PAYLOAD_BYTES
+            {
+                capsule.raw
+            } else {
+                let payload = session::encode_connect_udp_datagram_payload(
+                    session::decode_connect_udp_datagram(&capsule.payload)?,
+                );
+                session::encode_capsule(capsule.kind, &payload)
+            }
         } else {
-            capsule.payload
+            capsule.raw
         };
-        sender
-            .send_chunk(session::encode_capsule(capsule.kind, &payload))
-            .await?;
+        sender.send_chunk(encoded).await?;
     }
     Ok(())
 }
@@ -274,7 +282,7 @@ pub(super) async fn prepare_and_authorize_request(
 }
 
 pub(super) async fn serve_request(
-    request: http::Request<()>,
+    mut request: http::Request<()>,
     mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     context: &Http3RequestContext,
     datagrams: Option<DatagramRelay>,
@@ -290,7 +298,9 @@ pub(super) async fn serve_request(
     };
 
     let datagrams = datagrams.filter(|_| requested_protocol == Some(SessionProtocol::ConnectUdp));
-    relay_request(stream, semantic, normalized, context, datagrams).await
+    let mut headers = std::mem::take(request.headers_mut());
+    strip_hop_by_hop_and_host_in_place(&mut headers);
+    relay_request(stream, semantic, normalized, headers, context, datagrams).await
 }
 
 async fn send_denied_response(
@@ -382,17 +392,22 @@ fn semantic_request_with_sni(
         .authority()
         .ok_or_else(|| boxed("HTTP/3 request has no :authority"))?;
     let authority = match origin_authority {
-        Some(origin) => reconcile_authorities(&[authority.as_str(), origin], fallback_port)
+        Some(origin) => reconcile_authority_values(&[authority.as_str(), origin], fallback_port)
             .map_err(|error| error.into_boxed("HTTP/3 authority does not match its origin"))?,
-        None => normalize_authority(authority.as_str(), fallback_port)?,
+        None => normalize_authority_value(authority.as_str(), fallback_port)?,
     };
+    let mut auth_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let authority_str =
+        format_policy_authority(authority.host(), authority.port_number(), &mut auth_buf);
     if let Some(sni) = tls_server_name {
-        reconcile_authorities(&[&authority, sni], fallback_port)
+        reconcile_authority_values(&[authority_str, sni], fallback_port)
             .map_err(|error| error.into_boxed("HTTP/3 :authority does not match TLS SNI"))?;
     }
     let scheme = uri
         .scheme_str()
         .ok_or_else(|| boxed("HTTP/3 request has no :scheme"))?;
+    let scheme = agent_sandbox_core::HttpScheme::parse(scheme)
+        .map_err(crate::semantic::SemanticRequestError::from)?;
     let protocol = SessionProtocol::from_request(request)?;
     if request.method() == http::Method::CONNECT && protocol.is_none() {
         return Err(boxed("HTTP/3 CONNECT request has no supported protocol"));
@@ -401,70 +416,72 @@ fn semantic_request_with_sni(
         return Err(boxed("HTTP/3 session protocol requires CONNECT"));
     }
     let session = protocol
-        .map(|protocol| session::metadata(protocol, &authority))
+        .map(|protocol| session::metadata(protocol, authority_str))
         .transpose()?;
-    let headers = semantic_request_headers(request.headers());
-    for header in headers
-        .as_slice()
-        .iter()
-        .filter(|header| header.name.as_str() == "host")
-    {
-        let host = std::str::from_utf8(header.value.as_bytes())
+    for value in request.headers().get_all("host") {
+        let host = value
+            .to_str()
             .map_err(|_| boxed("HTTP/3 Host header is not valid UTF-8"))?;
-        reconcile_authorities(&[&authority, host], fallback_port)
+        reconcile_authority_values(&[authority_str, host], fallback_port)
             .map_err(|error| error.into_boxed("HTTP/3 Host header does not match :authority"))?;
     }
-    Ok(SemanticRequest::from_parts(SemanticRequestParts {
-        method: request.method().as_str(),
+    Ok(SemanticRequest::from_typed(
+        request.method().as_str(),
         scheme,
-        authority: &authority,
-        path: uri.path(),
-        raw_query: uri.query(),
-        headers,
+        authority,
+        uri.path(),
+        uri.query(),
         session,
-    })?)
+    )?)
 }
 
-fn has_capsule_protocol(semantic: &SemanticRequest) -> bool {
-    let mut values = semantic
-        .headers()
-        .as_slice()
-        .iter()
-        .filter(|header| header.name.as_str() == "capsule-protocol");
-    values
-        .next()
-        .is_some_and(|header| header.value.as_bytes() == b"?1")
-        && values.next().is_none()
+fn has_capsule_protocol(headers: &http::HeaderMap) -> bool {
+    let mut values = headers.get_all("capsule-protocol").iter();
+    values.next().is_some_and(|value| value.as_bytes() == b"?1") && values.next().is_none()
 }
 
 async fn relay_request(
     stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     semantic: SemanticRequest,
     normalized: Arc<HttpRequest>,
+    headers: http::HeaderMap,
     context: &Http3RequestContext,
     datagrams: Option<DatagramRelay>,
 ) -> Result<(), BoxError> {
     let downstream_stream_id = stream.id();
     let ParsedPolicyTarget {
-        url: upstream_url,
-        authority: upstream_authority,
-        ..
-    } = parse_policy_target(&normalized)?;
+        scheme: upstream_scheme,
+        host: upstream_host,
+        port: upstream_port,
+    } = parse_policy_target(&normalized);
+    let mut up_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let upstream_authority = format_policy_authority(&upstream_host, upstream_port, &mut up_buf);
 
     let protocol = semantic
         .session()
         .map(|metadata| {
             metadata
                 .protocol()
-                .ok_or_else(|| BoxError::from("invalid HTTP/3 session protocol"))
+                .ok_or_else(|| boxed("invalid HTTP/3 session protocol"))
                 .and_then(|name| {
                     SessionProtocol::from_name(name)
-                        .map_err(|_| BoxError::from("invalid HTTP/3 session protocol"))
+                        .map_err(|_| boxed("invalid HTTP/3 session protocol"))
                 })
         })
         .transpose()?;
-    let upstream_req =
-        build_upstream_request(&semantic, &upstream_url, &upstream_authority, protocol)?;
+    let capsule_protocol = has_capsule_protocol(&headers);
+    let expects_continue = protocol.is_none()
+        && headers
+            .get_all("expect")
+            .iter()
+            .any(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let upstream_req = build_upstream_request(
+        &semantic,
+        upstream_scheme,
+        upstream_authority,
+        headers,
+        protocol,
+    )?;
 
     let (upstream, request_stream, session) = if let Some(protocol) = protocol {
         let key = session_key(
@@ -477,8 +494,8 @@ async fn relay_request(
         // carries the whole session.
         let opened = reserve_and_open_session::<ConnectStreamOnly>(
             context,
-            upstream_url.scheme(),
-            &upstream_authority,
+            upstream_scheme.as_str(),
+            upstream_authority,
             &key,
             upstream_req,
             downstream_stream_id,
@@ -498,8 +515,8 @@ async fn relay_request(
     } else {
         let upstream = connect_upstream_for_request(
             context,
-            upstream_url.scheme(),
-            &upstream_authority,
+            upstream_scheme.as_str(),
+            upstream_authority,
             UpstreamUse::Request(&context.claim.attribution_token),
         )
         .await?;
@@ -511,16 +528,6 @@ async fn relay_request(
     let binding_id = protocol.map(|_| downstream_stream_id);
     let (mut send_stream, mut recv_response) = request_stream.split();
     let (mut send_half, mut recv_half) = stream.split();
-    let capsule_protocol = has_capsule_protocol(&semantic);
-
-    let expects_continue = protocol.is_none()
-        && semantic.headers().as_slice().iter().any(|header| {
-            header.name.as_str().eq_ignore_ascii_case("expect")
-                && header
-                    .value
-                    .as_bytes()
-                    .eq_ignore_ascii_case(b"100-continue")
-        });
     let (mut continue_tx, continue_gate) = if expects_continue {
         let (tx, rx) = oneshot::channel();
         (Some(tx), Some(rx))
@@ -528,16 +535,13 @@ async fn relay_request(
         (None, None)
     };
 
-    let mut body_task = tokio::spawn(async move {
-        relay_request_body(
-            &mut recv_half,
-            &mut send_stream,
-            protocol,
-            capsule_protocol,
-            continue_gate,
-        )
-        .await
-    });
+    let body_fut = relay_request_body(
+        &mut recv_half,
+        &mut send_stream,
+        protocol,
+        capsule_protocol,
+        continue_gate,
+    );
     let mut datagram_task = datagrams.map(|datagrams| {
         tokio::spawn(relay_webtransport_datagrams(
             datagrams.reader,
@@ -572,22 +576,25 @@ async fn relay_request(
                     .map_err(|error| BoxError::from(format!("HTTP Datagram relay failed: {error}")))?,
             }
         };
+        tokio::pin!(body_fut);
         tokio::pin!(relay_fut);
 
-        tokio::select! {
-            biased;
-            body_result = &mut body_task => {
-                let body_result = flatten_join(body_result, "HTTP request body relay failed");
-                if body_result.is_err() {
-                    body_failed = true;
-                    (Ok(()), body_result)
-                } else {
-                    (relay_fut.await, body_result)
+        let mut body_done = false;
+        let mut body_result = Ok(());
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut body_fut, if !body_done => {
+                    body_done = true;
+                    body_result = res;
+                    if body_result.is_err() {
+                        body_failed = true;
+                        break (Ok(()), body_result);
+                    }
                 }
-            }
-            relay_result = &mut relay_fut => {
-                body_task.abort();
-                (relay_result, flatten_join(body_task.await, "HTTP request body relay failed"))
+                relay_result = &mut relay_fut => {
+                    break (relay_result, body_result);
+                }
             }
         }
     };
@@ -609,17 +616,6 @@ async fn relay_request(
 
     relay_result?;
     body_result
-}
-
-fn flatten_join(
-    result: Result<Result<(), BoxError>, tokio::task::JoinError>,
-    label: &'static str,
-) -> Result<(), BoxError> {
-    match result {
-        Ok(result) => result,
-        Err(error) if error.is_cancelled() => Ok(()),
-        Err(error) => Err(BoxError::from(format!("{label}: {error}"))),
-    }
 }
 
 /// How a request uses its upstream connection.
@@ -694,8 +690,14 @@ async fn open_session_request<R: UpstreamRoute>(
     downstream_stream_id: StreamId,
 ) -> Result<SessionOpen<R>, BoxError> {
     let mut last_error = None;
-    for _ in 0..2 {
+    let mut request = Some(request);
+    for attempt in 0..2 {
         context.sessions.validate(downstream_stream_id, key).await?;
+        let req = if attempt == 0 {
+            request.as_ref().expect("present on first attempt").clone()
+        } else {
+            request.take().expect("present on final attempt")
+        };
         let upstream = match connect_upstream_for_request(
             context,
             scheme,
@@ -710,7 +712,7 @@ async fn open_session_request<R: UpstreamRoute>(
                 continue;
             }
         };
-        let mut stream = match upstream.send_request(request.clone()).await {
+        let mut stream = match upstream.send_request(req).await {
             Ok(stream) => stream,
             Err(error) => {
                 last_error = Some(BoxError::from(format!(
@@ -781,15 +783,19 @@ async fn open_session_request<R: UpstreamRoute>(
 
 pub(super) fn build_upstream_request(
     semantic: &SemanticRequest,
-    upstream_url: &url::Url,
+    upstream_scheme: agent_sandbox_core::HttpScheme,
     upstream_authority: &str,
+    headers: http::HeaderMap,
     protocol: Option<SessionProtocol>,
 ) -> Result<http::Request<()>, BoxError> {
-    let uri = format!(
-        "{}://{upstream_authority}{}",
-        upstream_url.scheme(),
-        semantic.forwarding_target()
+    let scheme_str = upstream_scheme.as_str();
+    let mut uri = String::with_capacity(
+        scheme_str.len() + 3 + upstream_authority.len() + semantic.forwarding_target_len(),
     );
+    uri.push_str(scheme_str);
+    uri.push_str("://");
+    uri.push_str(upstream_authority);
+    semantic.write_forwarding_target(&mut uri);
     let mut request = http::Request::builder()
         .method(semantic.method().as_str())
         .uri(uri)
@@ -798,7 +804,7 @@ pub(super) fn build_upstream_request(
     if let Some(protocol) = protocol {
         request.extensions_mut().insert(protocol.extension());
     }
-    *request.headers_mut() = upstream_headers(semantic.headers());
+    *request.headers_mut() = headers;
     Ok(request)
 }
 
@@ -816,12 +822,14 @@ pub(super) async fn relay_request_body(
     }
 
     let mut capsules = session::CapsuleDecoder::default();
+    let mut decoded = Vec::new();
     loop {
         match stream.recv_data().await {
             Ok(Some(mut chunk)) => {
                 let chunk = chunk.copy_to_bytes(chunk.remaining());
                 if let Err(error) = send_body_chunk(
                     &mut capsules,
+                    &mut decoded,
                     chunk,
                     protocol,
                     capsule_protocol,
@@ -860,6 +868,7 @@ pub(super) async fn relay_request_body(
 /// validated Capsule Protocol messages).
 pub(super) async fn send_body_chunk<S: H3DataSender>(
     capsules: &mut session::CapsuleDecoder,
+    decoded: &mut Vec<session::Capsule>,
     chunk: Bytes,
     protocol: Option<SessionProtocol>,
     capsule_protocol: bool,
@@ -872,9 +881,11 @@ pub(super) async fn send_body_chunk<S: H3DataSender>(
                     "HTTP/3 CONNECT-UDP body requires Capsule-Protocol: ?1",
                 ));
             }
-            send_capsules(capsules, &chunk, true, sender).await
+            send_capsules(capsules, chunk, decoded, true, sender).await
         }
-        Some(SessionProtocol::WebTransport) => send_capsules(capsules, &chunk, false, sender).await,
+        Some(SessionProtocol::WebTransport) => {
+            send_capsules(capsules, chunk, decoded, false, sender).await
+        }
         _ => Ok(sender.send_chunk(chunk).await?),
     }
 }
@@ -952,7 +963,8 @@ async fn relay_response(
     continue_tx: &mut Option<oneshot::Sender<()>>,
 ) -> Result<(), BoxError> {
     let alt_svc = &context.state.alt_svc;
-    let origin = semantic.authority();
+    let mut origin_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let origin = semantic.write_canonical_authority(&mut origin_buf);
     let protocol = session.as_ref().map(|head| head.binding.key.protocol);
     let (mut response, binding_id) = if let Some(SessionHead {
         informational_responses,
@@ -1060,10 +1072,19 @@ async fn relay_upstream_items(
     capsule_protocol: bool,
 ) -> Result<(), BoxError> {
     let mut capsules = session::CapsuleDecoder::default();
+    let mut decoded = Vec::new();
     while let Some(item) = std::future::poll_fn(|context| queue.poll_next(context)).await {
         match item {
             UpstreamItem::Data(chunk) => {
-                send_body_chunk(&mut capsules, chunk, protocol, capsule_protocol, stream).await?;
+                send_body_chunk(
+                    &mut capsules,
+                    &mut decoded,
+                    chunk,
+                    protocol,
+                    capsule_protocol,
+                    stream,
+                )
+                .await?;
             }
             UpstreamItem::DataFailed(error) => {
                 stream.stop_stream(map_stream_error(&error));
@@ -1084,15 +1105,6 @@ async fn relay_upstream_items(
     }
     stream.finish().await?;
     Ok(())
-}
-
-fn upstream_headers(headers: &SemanticHeaders) -> http::HeaderMap {
-    let mut map = http::HeaderMap::new();
-    for header in headers.as_slice() {
-        map.append(header.name.clone(), header.value.clone());
-    }
-    map.remove("host");
-    map
 }
 
 const fn is_session_refusal(error: &StreamError) -> bool {

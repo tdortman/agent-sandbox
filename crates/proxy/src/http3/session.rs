@@ -7,7 +7,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use h3::{ext::Protocol, quic::StreamId};
 
 const MAX_CAPSULE_BYTES: usize = 1024 * 1024;
-const MAX_CONNECT_UDP_PAYLOAD_BYTES: usize = 65_527;
+pub const MAX_CONNECT_UDP_PAYLOAD_BYTES: usize = 65_527;
 pub(super) const DATAGRAM_CAPSULE_TYPE: u64 = 0;
 
 /// One protocol supported by the approved HTTP/3 session path.
@@ -131,6 +131,9 @@ pub struct Capsule {
     /// Capsule type.
     pub kind: u64,
 
+    /// Original wire-encoded capsule bytes (`type || length || payload`).
+    pub raw: Bytes,
+
     /// Capsule payload without the type and length fields.
     pub payload: Bytes,
 }
@@ -142,18 +145,58 @@ pub struct CapsuleDecoder {
 }
 
 impl CapsuleDecoder {
-    /// Add one body chunk and return every complete capsule.
+    /// Add one body chunk and append every complete capsule to `capsules`
+    /// without allocating a `Vec` per chunk.
     ///
     /// # Errors
     ///
     /// Returns an error when a varint or capsule length is invalid.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Capsule>, SessionError> {
+    pub fn push_into(
+        &mut self,
+        mut chunk: Bytes,
+        capsules: &mut Vec<Capsule>,
+    ) -> Result<(), SessionError> {
+        capsules.clear();
         if self.buffered.len().saturating_add(chunk.len()) > MAX_CAPSULE_BYTES {
             return Err(SessionError::CapsuleTooLarge);
         }
 
-        self.buffered.extend_from_slice(chunk);
-        let mut capsules = Vec::new();
+        if self.buffered.is_empty() {
+            while !chunk.is_empty() {
+                let Some(kind) = decode_varint(&chunk)? else {
+                    break;
+                };
+                let Some(length) = decode_varint(&chunk[kind.encoded_len..])? else {
+                    break;
+                };
+                if length.value > MAX_CAPSULE_BYTES as u64 {
+                    return Err(SessionError::CapsuleTooLarge);
+                }
+                let start = kind.encoded_len + length.encoded_len;
+                let end = start
+                    .checked_add(
+                        usize::try_from(length.value).map_err(|_| SessionError::InvalidCapsule)?,
+                    )
+                    .ok_or(SessionError::InvalidCapsule)?;
+                if end > chunk.len() {
+                    break;
+                }
+                let raw = chunk.slice(..end);
+                let payload = raw.slice(start..end);
+                chunk.advance(end);
+                capsules.push(Capsule {
+                    kind: kind.value,
+                    raw,
+                    payload,
+                });
+            }
+            if !chunk.is_empty() {
+                self.buffered.extend_from_slice(&chunk);
+            }
+            return Ok(());
+        }
+
+        self.buffered.extend_from_slice(&chunk);
 
         while !self.buffered.is_empty() {
             let Some(kind) = decode_varint(&self.buffered)? else {
@@ -180,15 +223,27 @@ impl CapsuleDecoder {
                 break;
             }
 
-            // The payload shares the receive buffer instead of copying it.
-            let mut capsule = self.buffered.split_to(end);
-            capsule.advance(start);
+            // Both raw and payload share the receive buffer instead of copying.
+            let raw = self.buffered.split_to(end).freeze();
+            let payload = raw.slice(start..end);
             capsules.push(Capsule {
                 kind: kind.value,
-                payload: capsule.freeze(),
+                raw,
+                payload,
             });
         }
 
+        Ok(())
+    }
+
+    /// Add one body chunk and return every complete capsule.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a varint or capsule length is invalid.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Capsule>, SessionError> {
+        let mut capsules = Vec::new();
+        self.push_into(Bytes::copy_from_slice(chunk), &mut capsules)?;
         Ok(capsules)
     }
 
@@ -275,14 +330,26 @@ pub fn quarter_stream_id(stream_id: StreamId) -> Result<u64, SessionError> {
     Ok(id / 4)
 }
 
-/// Encode one HTTP Datagram with a quarter stream ID prefix.
+/// Encode one HTTP Datagram into `slab`, returning a frozen slice sharing the
+/// slab's allocation.
 ///
 /// # Errors
 ///
 /// Returns an error when the stream is not a client-initiated bidirectional
 /// stream.
-pub fn encode_http_datagram(stream_id: StreamId, payload: &[u8]) -> Result<Bytes, SessionError> {
-    Ok(encode_prefixed(quarter_stream_id(stream_id)?, payload))
+pub fn encode_http_datagram_into(
+    stream_id: StreamId,
+    payload: &[u8],
+    slab: &mut BytesMut,
+) -> Result<Bytes, SessionError> {
+    let prefix = quarter_stream_id(stream_id)?;
+    let needed = varint_len(prefix) + payload.len();
+    if slab.capacity() < needed {
+        slab.reserve(needed.max(8 * 1024));
+    }
+    encode_varint_mut(prefix, slab);
+    slab.extend_from_slice(payload);
+    Ok(slab.split_to(needed).freeze())
 }
 
 /// Decode one HTTP Datagram and validate its quarter stream ID.
@@ -370,6 +437,27 @@ fn decode_varint(bytes: &[u8]) -> Result<Option<DecodedVarint>, SessionError> {
         value,
         encoded_len: length,
     }))
+}
+
+fn encode_varint_mut(value: u64, output: &mut BytesMut) {
+    match value {
+        0..=63 => output.extend_from_slice(&[u8::try_from(value).expect("bounded QUIC varint")]),
+
+        64..=16_383 => {
+            let value = u16::try_from(value | 0x4000).expect("bounded QUIC varint");
+            output.extend_from_slice(&value.to_be_bytes());
+        }
+
+        16_384..=1_073_741_823 => {
+            let value = u32::try_from(value | 0x8000_0000).expect("bounded QUIC varint");
+            output.extend_from_slice(&value.to_be_bytes());
+        }
+
+        _ => {
+            let value = value | 0xC000_0000_0000_0000;
+            output.extend_from_slice(&value.to_be_bytes());
+        }
+    }
 }
 
 fn encode_varint(value: u64, output: &mut Vec<u8>) {

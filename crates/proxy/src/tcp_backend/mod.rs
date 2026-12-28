@@ -72,10 +72,10 @@ use crate::{
     http3,
     policy::{
         ActiveChecks, FlowClaim, HttpCheck, PolicySession, authority_for_policy, flow_key,
-        normalize_authority, reconcile_authorities,
+        format_policy_authority, normalize_authority_value, reconcile_authority_values,
     },
     readahead::read_ahead_body,
-    semantic::{SemanticHeaders, SemanticRequest, SemanticRequestParts},
+    semantic::SemanticRequest,
 };
 
 /// The maximum number of concurrent in-flight policy checks per proxy.
@@ -437,6 +437,46 @@ pub struct BoundPortsReport {
     pub http3_ports: Vec<u16>,
 }
 
+type TcpTlsCache =
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Arc<rustls::ServerConfig>>>;
+
+const TLS_CONFIG_CACHE_CAP: usize = 256;
+
+fn cached_tls_config(
+    base: &Arc<rustls::ServerConfig>,
+    issuer: &CertificateIssuer,
+    destination_ip: std::net::IpAddr,
+    cache: Option<&TcpTlsCache>,
+) -> Arc<rustls::ServerConfig> {
+    if let Some(cache) = cache
+        && let Some(found) = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&destination_ip)
+            .cloned()
+    {
+        return found;
+    }
+
+    let mut tls_config = Arc::unwrap_or_clone(Arc::clone(base));
+    tls_config.cert_resolver = Arc::new(http3::SandboxCertResolver {
+        issuer: issuer.clone(),
+        fallback_ip: destination_ip,
+    });
+    let built = Arc::new(tls_config);
+
+    if let Some(cache) = cache {
+        let mut map = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= TLS_CONFIG_CACHE_CAP {
+            map.clear();
+        }
+        map.insert(destination_ip, Arc::clone(&built));
+    }
+    built
+}
+
 struct ListenerState {
     executor: Executor,
     policy: Arc<PolicySession>,
@@ -444,6 +484,7 @@ struct ListenerState {
     connection_limits: ConnectionLimits,
     issuer: CertificateIssuer,
     tls_config: Arc<rustls::ServerConfig>,
+    tls_cache: Arc<TcpTlsCache>,
     destination_resolver: DestinationResolver,
     test_tls: bool,
     listen_port: u16,
@@ -474,7 +515,7 @@ fn build_listener_service(
     let tls_config = Arc::new(build_tcp_tls_config(
         issuer.clone(),
         ech.as_ref(),
-        Ipv4Addr::LOCALHOST.to_string(),
+        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
     )?);
     // One pool for every flow: repeat requests to an origin reuse warm
     // connections and TLS sessions. Each request is still checked with policyd
@@ -488,6 +529,7 @@ fn build_listener_service(
         connection_limits,
         issuer,
         tls_config,
+        tls_cache: Arc::new(std::sync::Mutex::default()),
         destination_resolver,
         test_tls,
         listen_port,
@@ -568,6 +610,7 @@ fn build_listener_service(
                     listener.shutdown.clone(),
                     listener.issuer.clone(),
                     listener.tls_config.clone(),
+                    Some(Arc::clone(&listener.tls_cache)),
                 );
                 let result = tokio::select! {
                     result = serving => result,
@@ -631,14 +674,15 @@ pub(crate) async fn serve_remote(
             upstream_clients: UpstreamClients::with_tunnel(Arc::default(), Some(flow))?,
         }),
     };
-    let tls = build_tcp_tls_config(session.issuer.clone(), None, destination.ip().to_string())?;
+    let tls = Arc::clone(&session.tcp_tls);
     serve_http(
         stream,
         state,
         Executor::default(),
         Arc::clone(&session.shutdown),
         session.issuer.clone(),
-        Arc::new(tls),
+        tls,
+        None,
     )
     .await
 }
@@ -650,6 +694,7 @@ async fn serve_http<IO>(
     shutdown: Arc<Notify>,
     issuer: CertificateIssuer,
     tls_config: Arc<rustls::ServerConfig>,
+    tls_cache: Option<Arc<TcpTlsCache>>,
 ) -> Result<(), BoxError>
 where
     IO: rama_core::io::Io + Unpin + ExtensionsRef + std::fmt::Debug + Sync + 'static,
@@ -703,20 +748,10 @@ where
         let http = downstream_http_server(graceful).service(request_service);
         let fallback_http = HttpPeekRouter::new(http.clone());
 
-        // The listener's configuration is shared: each connection takes its
-        // own copy so the certificate resolver can fall back to the
-        // destination address for clients that send no SNI. A copy shares
-        // the ticketer and session storage through their `Arc` fields, so
-        // resumption state survives between connections.
-        let mut tls_config = Arc::unwrap_or_clone(tls_config);
-
-        tls_config.cert_resolver = Arc::new(http3::SandboxCertResolver {
-            issuer,
-            fallback_name: destination_ip.to_string(),
-        });
+        let config = cached_tls_config(&tls_config, &issuer, destination_ip, tls_cache.as_deref());
 
         let tls = RustlsTlsService {
-            config: Arc::new(tls_config),
+            config,
             inner: http,
         };
 
@@ -866,7 +901,7 @@ fn original_destination(stream: &TcpStream) -> Option<SocketAddr> {
 struct CheckedHttpPolicy {
     semantic_request: SemanticRequest,
     check: HttpCheck,
-    authority: String,
+    authority: agent_sandbox_core::HttpAuthority,
 }
 
 async fn check_http_policy(
@@ -884,50 +919,70 @@ async fn check_http_policy(
         })
         .transpose()?;
 
-    let uri_host = request.uri().authority().map(|value| value.to_string());
+    let uri_auth_buf;
+    let uri_auth_owned;
+    let uri_host = match request.uri().authority() {
+        None => None,
+        Some(value) => {
+            if let Some(buf) = agent_sandbox_core::StackBuf::<280>::try_fmt(format_args!("{value}"))
+                && buf.as_str().is_ok()
+            {
+                uri_auth_buf = buf;
+                uri_auth_buf.as_str().ok()
+            } else {
+                uri_auth_owned = value.to_string();
+                Some(uri_auth_owned.as_str())
+            }
+        }
+    };
 
     // The TLS layer records the verified server name on the connection, which
     // the request's extensions reach through their ingress chain.
     let tls_host = request
         .extensions()
         .get_ref::<TlsServerName>()
-        .map(|name| name.0.as_str());
+        .map(|name| name.0.as_ref());
 
-    let ip_fallback = (request.version() == Version::HTTP_10).then(|| {
-        authority_for_policy(
-            &state.destination.ip().to_string(),
-            state.destination.port(),
-        )
-    });
+    let ip_fallback_buf = if header_host.is_none()
+        && uri_host.is_none()
+        && tls_host.is_none()
+        && request.version() == Version::HTTP_10
+    {
+        agent_sandbox_core::StackBuf::<64>::try_fmt(format_args!("{}", state.destination))
+    } else {
+        None
+    };
+    let ip_fallback = ip_fallback_buf.as_ref().and_then(|buf| buf.as_str().ok());
 
     let authority = resolve_request_authority(
         header_host,
-        uri_host.as_deref(),
+        uri_host,
         tls_host,
-        ip_fallback.as_deref(),
+        ip_fallback,
         state.authority_fallback_port(),
     )?;
 
     // Policy sees the path; the query travels separately as `raw_query`.
     let path = request.uri().path_or_root();
 
-    let scheme = if state.tls { "https" } else { "http" };
+    let scheme = if state.tls {
+        agent_sandbox_core::HttpScheme::Https
+    } else {
+        agent_sandbox_core::HttpScheme::Http
+    };
     let raw_query = request.uri().query().map(QueryRef::as_encoded_str);
     if request.version() == Version::HTTP_09 {
         return Err(BoxError::from_static_str("HTTP/0.9 is not supported"));
     }
 
-    let semantic_request = SemanticRequest::from_parts(SemanticRequestParts {
-        method: request.method().as_str(),
+    let semantic_request = SemanticRequest::from_typed(
+        request.method().as_str(),
         scheme,
-        authority: &authority,
-        path: &path,
-        raw_query: raw_query.as_deref(),
-        // Policy reads the method, scheme, authority and path; the upstream
-        // request is built from the original headers.
-        headers: SemanticHeaders::new(),
-        session: None,
-    })?;
+        authority.clone(),
+        &path,
+        raw_query.as_deref(),
+        None,
+    )?;
 
     let check = state
         .policy
@@ -967,9 +1022,12 @@ async fn proxy_request(
         check,
         authority,
     } = check_http_policy(&request, state, shutdown).await?;
+    let mut auth_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let authority_str =
+        format_policy_authority(authority.host(), authority.port_number(), &mut auth_buf);
     if !check.allowed {
         info!(
-            %authority, path = %request.uri().path_or_root(), method = %request.method().as_str(),
+            authority = %authority_str, path = %request.uri().path_or_root(), method = %request.method().as_str(),
             ?websocket, version = ?request.version(),
             "HTTP request denied by policy"
         );
@@ -996,8 +1054,14 @@ async fn proxy_request(
     let response_status = response.status();
     let response_version = response.version();
 
+    let mut up_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let upstream_authority_str = format_policy_authority(
+        upstream_authority.host(),
+        upstream_authority.port_number(),
+        &mut up_buf,
+    );
     if websocket {
-        info!(host = %upstream_authority, ?response_status, ?response_version, "received WebSocket upgrade response");
+        info!(host = %upstream_authority_str, ?response_status, ?response_version, "received WebSocket upgrade response");
     }
 
     adapt_response_version(&mut response, &response_context)?;
@@ -1006,7 +1070,7 @@ async fn proxy_request(
         response = adapt_http10_response(response);
     }
 
-    preserve_response_alt_svc(&mut response, &state.settings.alt_svc, &authority).await;
+    preserve_response_alt_svc(&mut response, &state.settings.alt_svc, authority_str).await;
 
     if doh {
         response = rewrite_doh_response(
@@ -1024,7 +1088,7 @@ async fn proxy_request(
 
     debug!(
         %original_uri,
-        host = %upstream_authority,
+        host = %upstream_authority_str,
         destination = %state.destination,
         ?websocket,
         ?response_status,
@@ -1367,16 +1431,16 @@ fn resolve_request_authority(
     tls_host: Option<&str>,
     ip_fallback: Option<&str>,
     fallback_port: u16,
-) -> Result<String, BoxError> {
+) -> Result<agent_sandbox_core::HttpAuthority, BoxError> {
     if let (Some(header), Some(uri)) = (header_host, uri_host) {
-        reconcile_authorities(&[header, uri], fallback_port)
+        reconcile_authority_values(&[header, uri], fallback_port)
             .map_err(|error| error.into_boxed("HTTP request has conflicting origin authorities"))?;
     }
 
     if let Some(tls) = tls_host
         && let Some(request_host) = header_host.or(uri_host)
     {
-        reconcile_authorities(&[tls, request_host], fallback_port)
+        reconcile_authority_values(&[tls, request_host], fallback_port)
             .map_err(|error| error.into_boxed("HTTP request conflicts with TLS server identity"))?;
     }
 
@@ -1386,56 +1450,23 @@ fn resolve_request_authority(
         .or(ip_fallback)
         .ok_or_else(|| BoxError::from_static_str("HTTP request has no authority"))?;
 
-    normalize_authority(host, fallback_port).map_err(BoxError::from)
+    normalize_authority_value(host, fallback_port).map_err(BoxError::from)
 }
 
-struct BoundedResponseBody(Body);
-
-impl StreamingBody for BoundedResponseBody {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let poll = Pin::new(&mut self.0).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(ref frame))) = poll
-            && frame
-                .data_ref()
-                .is_some_and(|data| data.len() > MAX_RESPONSE_CHUNK_BYTES)
-        {
-            return Poll::Ready(Some(Err(BoxError::from_static_str(
-                "response body chunk exceeds the configured limit",
-            ))));
-        }
-        poll
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
-    }
-
-    fn size_hint(&self) -> rama_http::body::SizeHint {
-        self.0.size_hint()
-    }
-}
-
-/// Apply freeze-aware read-ahead and a per-chunk size bound to a final
-/// response body.
+/// Apply freeze-aware read-ahead to a final response body. Chunk bounds are
+/// enforced by `idle::TrackedBody` in the same wrapper layer.
 fn bridge_response_body(mut response: Response, owner_cgroup: Option<&Arc<Path>>) -> Response {
     if response.status().as_u16() < 200 || is_websocket_upgrade_response(&response) {
         return response;
     }
 
     let body = std::mem::replace(response.body_mut(), Body::empty());
-    let body = read_ahead_body(body, owner_cgroup);
-    *response.body_mut() = Body::new(BoundedResponseBody(body));
+    *response.body_mut() = read_ahead_body(body, owner_cgroup);
     response
 }
 
 #[derive(Debug, Clone)]
-struct TlsServerName(String);
+struct TlsServerName(Arc<str>);
 
 impl rama_core::extensions::Extension for TlsServerName {}
 
@@ -1466,7 +1497,7 @@ where
         // server clones those extensions into each request's `Ingress`,
         // giving policy the verified TLS identity for authority resolution.
         // With an accepted ECH offer this is the decrypted inner name.
-        let server_name = stream.get_ref().1.server_name().map(ToString::to_string);
+        let server_name = stream.get_ref().1.server_name().map(Arc::from);
 
         let stream = RustlsTlsStream::new(stream);
 
@@ -1484,16 +1515,16 @@ where
 /// connection with a destination-aware certificate resolver. The clone
 /// shares the ticketer and session storage through their `Arc` fields,
 /// so resumption state survives between handshakes.
-fn build_tcp_tls_config(
+pub(crate) fn build_tcp_tls_config(
     issuer: CertificateIssuer,
     ech: Option<&DownstreamEch>,
-    fallback_name: String,
+    fallback_ip: std::net::IpAddr,
 ) -> Result<rustls::ServerConfig, BoxError> {
     // The per-connection clone replaces this resolver with one that
     // issues certificates for the destination address, so the placeholder
     // is never used for a real handshake.
     // h2 preferred, http/1.1 fallback.
-    let mut tls = http3::build_server_tls_config(issuer, ech, fallback_name, vec![
+    let mut tls = http3::build_server_tls_config(issuer, ech, fallback_ip, vec![
         b"h2".to_vec(),
         b"http/1.1".to_vec(),
     ])?;

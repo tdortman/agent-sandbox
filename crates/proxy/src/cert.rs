@@ -36,10 +36,39 @@ pub enum CertificateError {
     IssuedKey,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct CertificateCacheKey {
-    server_name: String,
-    algorithm: LeafKeyAlgorithm,
+/// Per-algorithm leaf certificate caches so lookups borrow `&str` without
+/// allocating a cache key on hits.
+#[derive(Default)]
+struct CertificateCache {
+    ecdsa_p256: HashMap<String, Arc<CertifiedKey>>,
+    ecdsa_p384: HashMap<String, Arc<CertifiedKey>>,
+    rsa: HashMap<String, Arc<CertifiedKey>>,
+}
+
+impl CertificateCache {
+    const fn map_mut(
+        &mut self,
+        algorithm: LeafKeyAlgorithm,
+    ) -> &mut HashMap<String, Arc<CertifiedKey>> {
+        match algorithm {
+            LeafKeyAlgorithm::EcdsaP256 => &mut self.ecdsa_p256,
+            LeafKeyAlgorithm::EcdsaP384 => &mut self.ecdsa_p384,
+            LeafKeyAlgorithm::Rsa => &mut self.rsa,
+        }
+    }
+
+    fn total_len(&self) -> usize {
+        self.ecdsa_p256.len() + self.ecdsa_p384.len() + self.rsa.len()
+    }
+
+    fn evict_one(&mut self) {
+        if self.ecdsa_p256.extract_if(|_, _| true).next().is_some()
+            || self.ecdsa_p384.extract_if(|_, _| true).next().is_some()
+        {
+            return;
+        }
+        self.rsa.extract_if(|_, _| true).next();
+    }
 }
 
 /// Upper bound on cached leaf certificates, so SNI names chosen by a client
@@ -57,7 +86,7 @@ pub struct CertificateIssuer {
 struct Authority {
     issuer: Issuer<'static, KeyPair>,
     certificate_der: CertificateDer<'static>,
-    cache: Mutex<HashMap<CertificateCacheKey, Arc<CertifiedKey>>>,
+    cache: Mutex<CertificateCache>,
 }
 
 /// The leaf public key algorithm, independent of the CA's signing algorithm.
@@ -100,7 +129,7 @@ impl CertificateIssuer {
             authority: Arc::new(Authority {
                 issuer: ca_issuer,
                 certificate_der: ca_certificate_der,
-                cache: Mutex::new(HashMap::new()),
+                cache: Mutex::new(CertificateCache::default()),
             }),
         })
     }
@@ -117,9 +146,20 @@ impl CertificateIssuer {
         server_name: &str,
         algorithm: LeafKeyAlgorithm,
     ) -> Result<Arc<CertifiedKey>, CertificateError> {
-        let cache_key = CertificateCacheKey {
-            server_name: normalize_server_name(server_name),
-            algorithm,
+        let trimmed = server_name.trim_end_matches('.');
+        let mut lower_buf = [0_u8; 256];
+        let owned_lower;
+        let normalized = if !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            trimmed
+        } else if trimmed.len() <= lower_buf.len() {
+            for (dst, src) in lower_buf[..trimmed.len()].iter_mut().zip(trimmed.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&lower_buf[..trimmed.len()])
+                .map_err(|_| CertificateError::MissingCertificate)?
+        } else {
+            owned_lower = trimmed.to_ascii_lowercase();
+            owned_lower.as_str()
         };
 
         let cached = self
@@ -127,14 +167,16 @@ impl CertificateIssuer {
             .cache
             .lock()
             .map_err(|_| CertificateError::MissingCertificate)?
-            .get(&cache_key)
+            .map_mut(algorithm)
+            .get(normalized)
             .cloned();
 
         if let Some(certificate) = cached {
             return Ok(certificate);
         }
 
-        let mut params = CertificateParams::new(vec![cache_key.server_name.clone()])?;
+        let owned_name = normalized.to_owned();
+        let mut params = CertificateParams::new(vec![owned_name.clone()])?;
         // RFC 5280 requires the Authority Key Identifier in CA-issued
         // certificates. Strict verifiers, such as Python 3.13+ by
         // default, reject leaves without it.
@@ -164,17 +206,15 @@ impl CertificateIssuer {
 
         // shortcut: evicts an arbitrary entry, not the least recently used;
         // upgrade if hit rate matters.
-        if cache.len() >= CERTIFICATE_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
-            cache.extract_if(|_, _| true).next();
+        if cache.total_len() >= CERTIFICATE_CACHE_CAPACITY
+            && !cache.map_mut(algorithm).contains_key(&owned_name)
+        {
+            cache.evict_one();
         }
 
-        cache.insert(cache_key, issued.clone());
+        cache.map_mut(algorithm).insert(owned_name, issued.clone());
         drop(cache);
 
         Ok(issued)
     }
-}
-
-fn normalize_server_name(server_name: &str) -> String {
-    server_name.trim_end_matches('.').to_ascii_lowercase()
 }

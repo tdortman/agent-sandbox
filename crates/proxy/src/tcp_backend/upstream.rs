@@ -22,14 +22,15 @@ use rama_http::{
     conn::{FallbackHttpVersion, TargetHttpVersion},
 };
 use rama_http_backend::client::{
-    BasicHttpConId, BindBodyToConn, HttpClientService, HttpConnectRequestAdapter, HttpConnector,
-    HttpPooledConnectorConfig,
+    BasicHttpConId, BindBodyToConn, HttpClientService, HttpConnector, HttpPooledConnectorConfig,
 };
 use rama_net::{
+    AuthorityInputExt, ProtocolInputExt, TransportProtocolInputExt,
     address::{Host, HostWithPort},
     client::{
         ConnectRequest, ConnectorTarget, EstablishedClientConnection, pool::MultiplexedConnection,
     },
+    http::HttpRequestVersion,
     uri::Uri,
 };
 use rama_tcp::client::service::TcpConnector;
@@ -41,7 +42,7 @@ use super::{
     request_head_clone,
 };
 use crate::{
-    policy::{ActiveChecks, ParsedPolicyTarget, parse_policy_target},
+    policy::{ActiveChecks, ParsedPolicyTarget, format_policy_authority, parse_policy_target},
     semantic::SemanticRequest,
     upstream_tls::UpstreamClientIdentities,
 };
@@ -58,11 +59,34 @@ fn claimed_connector_target(destination: std::net::SocketAddr) -> ConnectorTarge
     ))
 }
 
+type UpstreamConn = BindBodyToConn<MultiplexedConnection<HttpClientService<Body>, BasicHttpConId>>;
+
 /// The connection type the pooled upstream client establishes.
-type UpstreamConnection = EstablishedClientConnection<
-    BindBodyToConn<MultiplexedConnection<HttpClientService<Body>, BasicHttpConId>>,
-    Request,
->;
+type UpstreamConnection = EstablishedClientConnection<UpstreamConn, Request>;
+
+/// Raw connect-request connection established before re-attaching extensions.
+type RawUpstreamConnection = EstablishedClientConnection<UpstreamConn, ConnectRequest>;
+
+fn connect_request_from_http(request: &Request) -> Result<ConnectRequest, BoxError> {
+    let application_protocol = request.protocol().cloned();
+    let authority = request
+        .authority()
+        .and_then(|authority| {
+            authority.into_host_with_port(
+                application_protocol
+                    .as_ref()
+                    .and_then(|protocol| protocol.default_port()),
+            )
+        })
+        .ok_or_else(|| {
+            BoxError::from_static_str("HTTP request authority is missing a host or port")
+        })?;
+    let extensions = request.extensions().fork();
+    extensions.insert(HttpRequestVersion(request.version()));
+    Ok(ConnectRequest::new_with_extensions(authority, extensions)
+        .maybe_with_application_protocol(application_protocol)
+        .maybe_with_transport_protocol(request.transport_protocol()))
+}
 
 /// Report whether an HTTP/2-targeted connection negotiated no ALPN protocol.
 fn connection_h2_without_alpn(connection: &UpstreamConnection) -> bool {
@@ -190,9 +214,9 @@ impl StreamingBody for ReplayBody {
 }
 
 pub struct UpstreamClients {
-    automatic: BoxService<Request, UpstreamConnection, BoxError>,
-    http1: BoxService<Request, UpstreamConnection, BoxError>,
-    http2: BoxService<Request, UpstreamConnection, BoxError>,
+    automatic: BoxService<ConnectRequest, RawUpstreamConnection, BoxError>,
+    http1: BoxService<ConnectRequest, RawUpstreamConnection, BoxError>,
+    http2: BoxService<ConnectRequest, RawUpstreamConnection, BoxError>,
 }
 
 impl UpstreamClients {
@@ -219,17 +243,24 @@ impl UpstreamClients {
     async fn send_with_recovery(
         &self,
         connection: UpstreamConnection,
-        body: &Arc<ReplayBodyState>,
+        body: Option<&Arc<ReplayBodyState>>,
         head: Option<&Request>,
     ) -> Result<Response, BoxError> {
         let version = target_version(&connection);
         // Only an HTTP/2 connection can be retried.
         let retryable = version == Version::HTTP_2;
-        let replay = || Body::new(ReplayBody::new(Arc::clone(body)));
+        let replay = || match body {
+            Some(state) => Body::new(ReplayBody::new(Arc::clone(state))),
+            None => Body::empty(),
+        };
         let spare = (retryable && head.is_none())
             .then(|| request_head_clone(&connection.input, version, replay()));
         match send_connection(connection).await {
-            Err(error) if retryable && body.can_replay() && is_unprocessed_h2(error.as_ref()) => {
+            Err(error)
+                if retryable
+                    && body.is_none_or(|state| state.can_replay())
+                    && is_unprocessed_h2(error.as_ref()) =>
+            {
                 let Some(retry) =
                     spare.or_else(|| head.map(|head| request_head_clone(head, version, replay())))
                 else {
@@ -243,7 +274,10 @@ impl UpstreamClients {
         }
     }
 
-    async fn connect(&self, request: Request) -> Result<UpstreamConnection, BoxError> {
+    /// Connect without consuming `request`, so a failed negotiation can retry
+    /// directly without cloning the request head.
+    async fn connect_raw(&self, request: &Request) -> Result<RawUpstreamConnection, BoxError> {
+        let connect_request = connect_request_from_http(request)?;
         // Rama's pool key omits the HTTP version. Keep pinned connections out
         // of the automatic pool, including h2 WebSocket Extended CONNECT.
         let client = match request.extensions().get_ref::<TargetHttpVersion>() {
@@ -251,7 +285,17 @@ impl UpstreamClients {
             Some(_) => &self.http1,
             None => &self.automatic,
         };
-        client.serve(request).await
+        client.serve(connect_request).await
+    }
+
+    async fn connect(&self, request: Request) -> Result<UpstreamConnection, BoxError> {
+        let raw = self.connect_raw(&request).await?;
+        let (mut parts, body) = request.into_parts();
+        parts.extensions = raw.input.extensions;
+        Ok(EstablishedClientConnection {
+            conn: raw.conn,
+            input: Request::from_parts(parts, body),
+        })
     }
 }
 
@@ -319,23 +363,31 @@ where
                 .insert(TargetHttpVersion(Version::HTTP_11));
         }
 
-        // The authority has already been rebuilt from the policy-approved
-        // origin by the HTTP connect request adapter.
-        let origin = format!(
-            "{}://{}",
-            request
+        if !self.identities.is_empty() {
+            let scheme = request
                 .application_protocol
                 .as_ref()
-                .map_or("http", rama_net::Protocol::as_str),
-            request.authority
-        );
-        if let Some(resolver) = self.identities.resolver(&origin)? {
-            TlsClientConfig::new()
-                .with_modify_rustls_config(move |mut config| {
-                    config.client_auth_cert_resolver = resolver.clone();
-                    Ok(config)
-                })
-                .write_to(request.extensions());
+                .map_or("http", rama_net::Protocol::as_str);
+            let origin_buf = agent_sandbox_core::StackBuf::<280>::try_fmt(format_args!(
+                "{scheme}://{}",
+                request.authority
+            ));
+            let resolver = if let Some(buf) = &origin_buf
+                && let Ok(origin) = buf.as_str()
+            {
+                self.identities.resolver(origin)?
+            } else {
+                self.identities
+                    .resolver(&format!("{scheme}://{}", request.authority))?
+            };
+            if let Some(resolver) = resolver {
+                TlsClientConfig::new()
+                    .with_modify_rustls_config(move |mut config| {
+                        config.client_auth_cert_resolver = resolver.clone();
+                        Ok(config)
+                    })
+                    .write_to(request.extensions());
+            }
         }
 
         let established = self.inner.serve(request).await.map_err(Into::into)?;
@@ -479,7 +531,7 @@ impl tokio::io::AsyncWrite for UpstreamIo {
 fn build_upstream_client(
     identities: Arc<UpstreamClientIdentities>,
     tunnel: Option<Arc<crate::remote::Flow>>,
-) -> Result<BoxService<Request, UpstreamConnection, BoxError>, BoxError> {
+) -> Result<BoxService<ConnectRequest, RawUpstreamConnection, BoxError>, BoxError> {
     let is_remote = tunnel.is_some();
     let options = Arc::new(rama_net::socket::SocketOptions {
         tcp_no_delay: Some(true),
@@ -527,7 +579,6 @@ fn build_upstream_client(
         ..HttpPooledConnectorConfig::default()
     }
     .try_build_connector(connector)?;
-    let connector = HttpConnectRequestAdapter::new(connector);
 
     // Version resolution is a property of the connector input in rama 0.4: the
     // TLS connector records the ALPN-negotiated version on the connection, and
@@ -571,28 +622,108 @@ static HOST_LOOKUPS: LazyLock<ActiveChecks> = LazyLock::new(|| ActiveChecks::new
 /// How long a request waits for its host to resolve.
 const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn resolve_plain_host(
-    name: &str,
+fn origin_list_contains(origins: &[String], scheme: &str, authority: &str) -> bool {
+    origins.iter().any(|entry| {
+        entry
+            .strip_prefix(scheme)
+            .and_then(|rest| rest.strip_prefix("://"))
+            == Some(authority)
+    })
+}
+
+async fn plain_http_dial_ip(
+    host: &agent_sandbox_core::HttpHost,
     port: u16,
+    claimed: std::net::IpAddr,
     owner: Option<&Arc<Path>>,
-) -> Result<Vec<std::net::IpAddr>, BoxError> {
+) -> Result<std::net::IpAddr, BoxError> {
+    const DNS_TTL: Duration = Duration::from_secs(5);
+    const DNS_CACHE_CAP: usize = 512;
+
+    #[derive(PartialEq, Eq, Hash)]
+    struct PlainDnsKey {
+        name: Arc<str>,
+        port: u16,
+        claimed: std::net::IpAddr,
+    }
+
+    struct CachedDnsEntry {
+        ip: std::net::IpAddr,
+        expires: std::time::Instant,
+    }
+
+    static PLAIN_DNS_CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<PlainDnsKey, CachedDnsEntry>>,
+    > = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+    let name = match host {
+        agent_sandbox_core::HttpHost::Ip(ip) => {
+            return Ok(agent_sandbox_core::hosts::canonicalize_ip(*ip));
+        }
+        agent_sandbox_core::HttpHost::Dns(name) => name,
+    };
+
+    let now = std::time::Instant::now();
+    let claimed_canonical = claimed.to_canonical();
+    let cache_key = PlainDnsKey {
+        name: Arc::clone(name),
+        port,
+        claimed: claimed_canonical,
+    };
+    if let Some(entry) = PLAIN_DNS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&cache_key)
+        && entry.expires > now
+    {
+        return Ok(entry.ip);
+    }
+
     let permit = HOST_LOOKUPS
         .acquire_permit(owner)
         .await
         .map_err(|_| super::PolicyDenied)?;
-    let name = name.to_owned();
+    let lookup_name = Arc::clone(name);
     let lookup = tokio::spawn(async move {
-        let answers = tokio::net::lookup_host((name.as_str(), port)).await;
+        let answers = tokio::net::lookup_host((lookup_name.as_ref(), port)).await;
         drop(permit);
         answers.map(|answers| {
-            answers
-                .map(|address| address.ip().to_canonical())
-                .collect::<Vec<_>>()
+            let mut same_family = None;
+            let mut first = None;
+            for address in answers {
+                let ip = address.ip().to_canonical();
+                if ip == claimed_canonical {
+                    return Some(claimed);
+                }
+                if first.is_none() {
+                    first = Some(ip);
+                }
+                if same_family.is_none() && ip.is_ipv4() == claimed.is_ipv4() {
+                    same_family = Some(ip);
+                }
+            }
+            same_family.or(first)
         })
     });
 
     match tokio::time::timeout(HOST_LOOKUP_TIMEOUT, lookup).await {
-        Ok(Ok(Ok(answers))) => Ok(answers),
+        Ok(Ok(Ok(Some(ip)))) => {
+            let mut cache = PLAIN_DNS_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= DNS_CACHE_CAP {
+                cache.retain(|_, v| v.expires > now);
+                if cache.len() >= DNS_CACHE_CAP {
+                    cache.clear();
+                }
+            }
+            cache.insert(cache_key, CachedDnsEntry {
+                ip,
+                expires: now + DNS_TTL,
+            });
+            drop(cache);
+            Ok(ip)
+        }
         outcome => {
             tracing::debug!(?outcome, "cannot resolve plaintext HTTP host");
             Err(Box::new(super::PolicyDenied))
@@ -600,47 +731,12 @@ async fn resolve_plain_host(
     }
 }
 
-/// Choose the address a plaintext HTTP request is dialed at.
-///
-/// Policy judged the request's host, so the connection must reach an address
-/// that host maps to; TLS gets this from certificate verification, plaintext
-/// has no other check. The address the client chose is kept when the host
-/// maps to it, so a name that resolves to a different subset for the proxy
-/// than for the client still reaches the client's endpoint. Otherwise the
-/// request goes to a resolved address of the same family when one exists.
-///
-/// # Errors
-/// Denies the request when the host does not resolve.
-async fn plain_http_dial_ip(
-    host: url::Host<&str>,
-    port: u16,
-    claimed: std::net::IpAddr,
-    owner: Option<&Arc<Path>>,
-) -> Result<std::net::IpAddr, BoxError> {
-    let answers: Vec<std::net::IpAddr> = match host {
-        url::Host::Ipv4(ip) => vec![ip.into()],
-        url::Host::Ipv6(ip) => vec![std::net::IpAddr::from(ip).to_canonical()],
-        url::Host::Domain(name) => resolve_plain_host(name, port, owner).await?,
-    };
-
-    if answers.contains(&claimed.to_canonical()) {
-        return Ok(claimed);
-    }
-
-    answers
-        .iter()
-        .copied()
-        .find(|ip| ip.is_ipv4() == claimed.is_ipv4())
-        .or_else(|| answers.first().copied())
-        .ok_or_else(|| Box::new(super::PolicyDenied) as BoxError)
-}
-
 /// One upstream HTTP response with the authority that served it.
 pub struct UpstreamSendResult {
     /// The response received from the upstream.
     pub response: Response,
     /// The upstream authority that served the response.
-    pub authority: String,
+    pub authority: agent_sandbox_core::HttpAuthority,
     /// The URI the client requested, before it was rebuilt for the upstream.
     pub original_uri: Uri,
 }
@@ -662,14 +758,22 @@ pub async fn send_upstream_request(
             rama_http::proto::h1::ext::informational::OnInformational::new_fn(move |head| {
                 let mut response = Response::new(());
                 *response.status_mut() = head.status();
-                let connection_values = head.headers().get_all("connection");
-                let tokens = crate::semantic::connection_tokens(
-                    connection_values
-                        .iter()
-                        .filter_map(|value| value.to_str().ok()),
-                );
-                for (name, value) in head.headers() {
-                    if !crate::semantic::is_hop_by_hop_header(name.as_str(), &tokens) {
+                let headers = head.headers();
+                let has_connection = headers.contains_key("connection");
+                response.headers_mut().reserve(headers.len());
+                for (name, value) in headers {
+                    let is_hop = if has_connection {
+                        crate::semantic::is_hop_by_hop_header_iter(
+                            name.as_str(),
+                            headers
+                                .get_all("connection")
+                                .iter()
+                                .filter_map(|v| v.to_str().ok()),
+                        )
+                    } else {
+                        crate::semantic::is_hop_by_hop_header(name.as_str(), &[])
+                    };
+                    if !is_hop {
                         response.headers_mut().append(name.clone(), value.clone());
                     }
                 }
@@ -682,42 +786,46 @@ pub async fn send_upstream_request(
     }
 
     let ParsedPolicyTarget {
-        url: upstream_url,
+        scheme: upstream_scheme,
+        host: upstream_host,
         port: upstream_port,
-        authority: upstream_authority,
-    } = parse_policy_target(normalized)?;
+    } = parse_policy_target(normalized);
+    let mut auth_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let upstream_authority = format_policy_authority(&upstream_host, upstream_port, &mut auth_buf);
 
     // The origin the HTTP/1.0 and h2c lists are keyed by: scheme and
     // authority of the URL parsed above, without a trailing-dot host.
-    if upstream_url
-        .host_str()
-        .is_some_and(|host| host.ends_with('.'))
-    {
+    if matches!(&upstream_host, agent_sandbox_core::HttpHost::Dns(name) if name.ends_with('.')) {
         return Err(BoxError::from(format!(
             "upstream origin must not use a trailing dot: {upstream_authority:?}"
         )));
     }
 
-    let upstream_origin = format!("{}://{upstream_authority}", upstream_url.scheme());
-
+    let scheme_str = upstream_scheme.as_str();
+    let displayed_url = std::cell::LazyCell::new(|| normalized.url.to_string());
     let websocket_http11 = websocket
-        && state
-            .settings
-            .websocket_http11_urls
-            .iter()
-            .any(|pattern| pattern.matches(&normalized.url));
+        && state.settings.websocket_http11_urls.iter().any(|pattern| {
+            if pattern.has_pattern() {
+                pattern.matches_with_display(&normalized.url, &displayed_url)
+            } else {
+                pattern.covers(&normalized.url)
+            }
+        });
 
-    let uri = format!("{upstream_origin}{}", semantic_request.forwarding_target());
-    let original_uri = std::mem::replace(request.uri_mut(), uri.parse()?);
+    let mut uri = String::with_capacity(
+        scheme_str.len() + 3 + upstream_authority.len() + semantic_request.forwarding_target_len(),
+    );
+    uri.push_str(scheme_str);
+    uri.push_str("://");
+    uri.push_str(upstream_authority);
+    semantic_request.write_forwarding_target(&mut uri);
+    let original_uri = std::mem::replace(request.uri_mut(), Uri::try_from(uri)?);
 
     let dial = if state.tls || matches!(state.policy, crate::policy::HttpPolicy::Remote(_)) {
         state.destination
     } else {
-        let host = upstream_url
-            .host()
-            .ok_or_else(|| BoxError::from_static_str("normalized policy target has no host"))?;
         let ip = plain_http_dial_ip(
-            host,
+            &upstream_host,
             upstream_port,
             state.destination.ip(),
             state.claim.owner_cgroup.as_ref(),
@@ -729,10 +837,11 @@ pub async fn send_upstream_request(
     request.extensions().insert(claimed_connector_target(dial));
 
     let requested_http10 = downstream_version == Version::HTTP_10
-        || state
-            .settings
-            .http10_upstream_origins
-            .contains(&upstream_origin);
+        || origin_list_contains(
+            &state.settings.http10_upstream_origins,
+            scheme_str,
+            upstream_authority,
+        );
 
     let websocket_version = websocket.then_some(
         if websocket_http11 || downstream_version <= Version::HTTP_11 {
@@ -742,23 +851,27 @@ pub async fn send_upstream_request(
         },
     );
     let h2c = !websocket
-        && state
-            .settings
-            .h2c_upstream_origins
-            .contains(&upstream_origin);
+        && origin_list_contains(
+            &state.settings.h2c_upstream_origins,
+            scheme_str,
+            upstream_authority,
+        );
     let upstream_version = if h2c {
         Some(Version::HTTP_2)
     } else {
-        select_upstream_version(
-            requested_http10,
-            upstream_url.scheme() == "https",
-            websocket_version,
-        )
+        select_upstream_version(requested_http10, scheme_str == "https", websocket_version)
     };
 
-    request
-        .headers_mut()
-        .insert("host", upstream_authority.parse()?);
+    if request
+        .headers()
+        .get("host")
+        .map(rama_http::HeaderValue::as_bytes)
+        != Some(upstream_authority.as_bytes())
+    {
+        request
+            .headers_mut()
+            .insert("host", upstream_authority.parse()?);
+    }
 
     // An HTTPS origin that negotiates no ALPN must fall back to HTTP/1.1
     // instead of attempting an HTTP/2 handshake that can never complete. An
@@ -781,36 +894,97 @@ pub async fn send_upstream_request(
         .get_ref::<TargetHttpVersion>()
         .map(|target| target.0);
 
-    let source = std::mem::replace(request.body_mut(), Body::empty());
-
-    let replay_state = Arc::new(ReplayBodyState::new(source));
-
-    let mut retry_request =
-        (!h2c && selected_version.is_none_or(|version| version == Version::HTTP_2)).then(|| {
-            request_head_clone(
-                &request,
-                Version::HTTP_11,
-                Body::new(ReplayBody::new(replay_state.clone())),
-            )
-        });
-    request = request.map(|_| Body::new(ReplayBody::new(replay_state.clone())));
-    let response = {
-        let connection = match state.settings.upstream_clients.connect(request).await {
-            Ok(connection) => connection,
-            Err(error)
-                if replay_state.can_replay()
-                    && is_protocol_negotiation_failure(&error)
-                    && let Some(retry) = retry_request.take() =>
-            {
-                state.settings.upstream_clients.connect(retry).await?
-            }
-            Err(error) => return Err(error),
+    let can_retry = h2c || selected_version.is_none_or(|version| version == Version::HTTP_2);
+    let response = if can_retry && request.body().is_end_stream() {
+        let can_fallback_h1 =
+            !h2c && selected_version.is_none_or(|version| version == Version::HTTP_2);
+        *request.body_mut() = Body::empty();
+        let EstablishedClientConnection { conn, input } =
+            match state.settings.upstream_clients.connect_raw(&request).await {
+                Ok(raw) => raw,
+                Err(error) if is_protocol_negotiation_failure(&error) && can_fallback_h1 => {
+                    request
+                        .extensions()
+                        .insert(TargetHttpVersion(Version::HTTP_11));
+                    state
+                        .settings
+                        .upstream_clients
+                        .connect_raw(&request)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
+        let (mut parts, body) = request.into_parts();
+        parts.extensions = input.extensions;
+        let connection = EstablishedClientConnection {
+            conn,
+            input: Request::from_parts(parts, body),
         };
         let h2_without_alpn = connection_h2_without_alpn(&connection);
+        let retry_request = (can_fallback_h1
+            && (target_version(&connection) == Version::HTTP_2 || h2_without_alpn))
+            .then(|| request_head_clone(&connection.input, Version::HTTP_11, Body::empty()));
         match state
             .settings
             .upstream_clients
-            .send_with_recovery(connection, &replay_state, retry_request.as_ref())
+            .send_with_recovery(connection, None, retry_request.as_ref())
+            .await
+        {
+            Ok(response) => response,
+            Err(error)
+                if (is_h2_protocol_negotiation_failure(error.as_ref(), h2_without_alpn)
+                    || (h2_without_alpn && is_no_alpn_h2_cancellation(error.as_ref())))
+                    && let Some(retry) = retry_request =>
+            {
+                send_connection(state.settings.upstream_clients.connect(retry).await?).await?
+            }
+            Err(error) => return Err(error),
+        }
+    } else if can_retry {
+        let source = std::mem::replace(request.body_mut(), Body::empty());
+        let replay_state = Arc::new(ReplayBodyState::new(source));
+        let can_fallback_h1 =
+            !h2c && selected_version.is_none_or(|version| version == Version::HTTP_2);
+        request = request.map(|_| Body::new(ReplayBody::new(replay_state.clone())));
+        let EstablishedClientConnection { conn, input } =
+            match state.settings.upstream_clients.connect_raw(&request).await {
+                Ok(raw) => raw,
+                Err(error)
+                    if replay_state.can_replay()
+                        && is_protocol_negotiation_failure(&error)
+                        && can_fallback_h1 =>
+                {
+                    request
+                        .extensions()
+                        .insert(TargetHttpVersion(Version::HTTP_11));
+                    state
+                        .settings
+                        .upstream_clients
+                        .connect_raw(&request)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
+        let (mut parts, body) = request.into_parts();
+        parts.extensions = input.extensions;
+        let connection = EstablishedClientConnection {
+            conn,
+            input: Request::from_parts(parts, body),
+        };
+        let h2_without_alpn = connection_h2_without_alpn(&connection);
+        let retry_request = (can_fallback_h1
+            && (target_version(&connection) == Version::HTTP_2 || h2_without_alpn))
+            .then(|| {
+                request_head_clone(
+                    &connection.input,
+                    Version::HTTP_11,
+                    Body::new(ReplayBody::new(replay_state.clone())),
+                )
+            });
+        match state
+            .settings
+            .upstream_clients
+            .send_with_recovery(connection, Some(&replay_state), retry_request.as_ref())
             .await
         {
             Ok(response) => response,
@@ -818,16 +992,19 @@ pub async fn send_upstream_request(
                 if replay_state.can_replay()
                     && (is_h2_protocol_negotiation_failure(error.as_ref(), h2_without_alpn)
                         || (h2_without_alpn && is_no_alpn_h2_cancellation(error.as_ref())))
-                    && let Some(retry) = retry_request.take() =>
+                    && let Some(retry) = retry_request =>
             {
                 send_connection(state.settings.upstream_clients.connect(retry).await?).await?
             }
             Err(error) => return Err(error),
         }
+    } else {
+        let connection = state.settings.upstream_clients.connect(request).await?;
+        send_connection(connection).await?
     };
     Ok(UpstreamSendResult {
         response,
-        authority: upstream_authority,
+        authority: normalized.url.authority.clone(),
         original_uri,
     })
 }

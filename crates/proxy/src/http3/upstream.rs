@@ -128,6 +128,8 @@ struct UpstreamTls {
     provider: Arc<rustls::crypto::CryptoProvider>,
     roots: Arc<rustls::RootCertStore>,
     identities: Arc<crate::upstream_tls::UpstreamClientIdentities>,
+    transport: Arc<quinn::TransportConfig>,
+    default_client_config: std::sync::OnceLock<quinn::ClientConfig>,
 }
 
 impl UpstreamPool {
@@ -139,6 +141,10 @@ impl UpstreamPool {
         test_ech_dns: Option<SocketAddr>,
         handshake_timeout: Duration,
     ) -> Self {
+        let mut transport = quinn::TransportConfig::default();
+        if let Ok(timeout) = Duration::from_secs(10).max(handshake_timeout).try_into() {
+            transport.max_idle_timeout(Some(timeout));
+        }
         Self {
             endpoint,
             tunnel,
@@ -148,6 +154,8 @@ impl UpstreamPool {
                 provider: Arc::new(rustls::crypto::ring::default_provider()),
                 roots,
                 identities,
+                transport: Arc::new(transport),
+                default_client_config: std::sync::OnceLock::new(),
             },
             ech: UpstreamEch::new(test_ech_dns),
             handshake_timeout,
@@ -319,9 +327,7 @@ impl UpstreamPool {
         address: SocketAddr,
         pool_key: Option<&Arc<UpstreamPoolKey<'static>>>,
     ) -> Result<Arc<UpstreamConnection>, BoxError> {
-        let client_config = self
-            .client_config(host, &format!("{scheme}://{authority}"))
-            .await?;
+        let client_config = self.client_config(scheme, host, authority).await?;
         let connecting =
             self.endpoint
                 .connect_with(client_config, self.tunnel.unwrap_or(address), host)?;
@@ -383,8 +389,9 @@ impl UpstreamPool {
     /// advertised configuration is an error, so the connection fails closed.
     async fn client_config(
         &self,
+        scheme: &str,
         host: &str,
-        origin: &str,
+        authority: &str,
     ) -> Result<quinn::ClientConfig, BoxError> {
         // The workstation must not resolve the remote origin.
         let ech = if self.tunnel.is_some() {
@@ -393,6 +400,36 @@ impl UpstreamPool {
             self.ech.config_for(host).await?
         };
 
+        let resolver = if self.tls.identities.is_empty() {
+            None
+        } else if let Some(buf) =
+            agent_sandbox_core::StackBuf::<280>::try_fmt(format_args!("{scheme}://{authority}"))
+            && let Ok(origin) = buf.as_str()
+        {
+            self.tls.identities.resolver(origin)?
+        } else {
+            self.tls
+                .identities
+                .resolver(&format!("{scheme}://{authority}"))?
+        };
+
+        if ech.is_none() && resolver.is_none() {
+            if let Some(cached) = self.tls.default_client_config.get() {
+                return Ok(cached.clone());
+            }
+            let built = self.build_client_config(None, None)?;
+            let _ = self.tls.default_client_config.set(built.clone());
+            return Ok(built);
+        }
+
+        self.build_client_config(ech, resolver)
+    }
+
+    fn build_client_config(
+        &self,
+        ech: Option<Arc<rustls::client::EchConfig>>,
+        resolver: Option<Arc<dyn rustls::client::ResolvesClientCert>>,
+    ) -> Result<quinn::ClientConfig, BoxError> {
         // `with_ech` fixes TLS 1.3 as the only protocol version; the plain
         // path keeps the safe defaults instead.
         let builder = rustls::ClientConfig::builder_with_provider(self.tls.provider.clone());
@@ -408,7 +445,7 @@ impl UpstreamPool {
             .with_root_certificates(self.tls.roots.clone())
             .with_no_client_auth();
 
-        if let Some(resolver) = self.tls.identities.resolver(origin)? {
+        if let Some(resolver) = resolver {
             tls.client_auth_cert_resolver = resolver;
         }
         tls.enable_early_data = false;
@@ -417,14 +454,8 @@ impl UpstreamPool {
         let client_config =
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(BoxError::from)?;
 
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_idle_timeout(Some(
-            Duration::from_secs(10)
-                .max(self.handshake_timeout)
-                .try_into()?,
-        ));
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_config));
-        client_config.transport_config(Arc::new(transport));
+        client_config.transport_config(Arc::clone(&self.tls.transport));
         Ok(client_config)
     }
 }

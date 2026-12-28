@@ -91,6 +91,7 @@ impl ConnectionActivity {
         *response.body_mut() = Body::new(TrackedBody {
             inner: body,
             guard: Some(guard),
+            bounded: response.status().as_u16() >= 200,
         });
         response
     }
@@ -257,10 +258,12 @@ impl Drop for RequestGuard {
     }
 }
 
-/// A response body that keeps its request in progress until it ends or drops.
+/// A response body that keeps its request in progress until it ends or drops
+/// and enforces the per-chunk response size bound for final responses.
 struct TrackedBody {
     inner: Body,
     guard: Option<RequestGuard>,
+    bounded: bool,
 }
 
 impl StreamingBody for TrackedBody {
@@ -272,6 +275,18 @@ impl StreamingBody for TrackedBody {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let poll = Pin::new(&mut self.inner).poll_frame(context);
+        if self.bounded
+            && let Poll::Ready(Some(Ok(ref frame))) = poll
+            && frame
+                .data_ref()
+                .is_some_and(|data| data.len() > super::MAX_RESPONSE_CHUNK_BYTES)
+        {
+            self.guard = None;
+            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "response body chunk exceeds the configured limit",
+            )))));
+        }
         if matches!(poll, Poll::Ready(None | Some(Err(_)))) {
             self.guard = None;
         }

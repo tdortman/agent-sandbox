@@ -128,7 +128,8 @@ pub fn tunnel_stream_pair(buffer_bytes: usize) -> TunnelStreamPair {
 pub struct InMemoryUdpSocket {
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
+    outbound_tx: mpsc::Sender<Bytes>,
+    outbound_slab: Mutex<bytes::BytesMut>,
     inbound_rx: Mutex<mpsc::Receiver<Bytes>>,
     write_ready: Arc<Notify>,
 }
@@ -143,7 +144,7 @@ impl fmt::Debug for InMemoryUdpSocket {
 }
 
 struct InMemoryUdpPoller {
-    outbound_tx: mpsc::Sender<Vec<u8>>,
+    outbound_tx: mpsc::Sender<Bytes>,
     write_ready: Arc<Notify>,
     /// Wait for the broker to take datagrams off a full queue.
     drained: Option<Pin<Box<OwnedNotified>>>,
@@ -186,7 +187,19 @@ impl quinn::AsyncUdpSocket for InMemoryUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        match self.outbound_tx.try_send(transmit.contents.to_vec()) {
+        let len = transmit.contents.len();
+        let bytes = {
+            let mut slab = self
+                .outbound_slab
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if slab.capacity() < len {
+                slab.reserve(len.max(64 * 1024));
+            }
+            slab.extend_from_slice(transmit.contents);
+            slab.split_to(len).freeze()
+        };
+        match self.outbound_tx.try_send(bytes) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 Err(io::Error::from(io::ErrorKind::WouldBlock))
@@ -260,7 +273,7 @@ pub struct UdpTunnelPair {
     pub inbound_tx: mpsc::Sender<Bytes>,
     /// Broker reads datagrams produced by `quinn` here and forwards them over
     /// SSH.
-    pub outbound_rx: mpsc::Receiver<Vec<u8>>,
+    pub outbound_rx: mpsc::Receiver<Bytes>,
     /// The broker calls `notify_waiters` after taking a datagram off
     /// `outbound_rx`, and after dropping it, to wake `quinn`.
     pub write_ready: Arc<Notify>,
@@ -277,6 +290,7 @@ pub fn udp_tunnel_pair(local_addr: SocketAddr, peer_addr: SocketAddr) -> UdpTunn
             local_addr,
             peer_addr,
             outbound_tx,
+            outbound_slab: Mutex::new(bytes::BytesMut::with_capacity(64 * 1024)),
             inbound_rx: Mutex::new(inbound_rx),
             write_ready: Arc::clone(&write_ready),
         },
@@ -313,6 +327,8 @@ pub trait RemoteFlowHandler: Send + Sync + 'static {
 pub struct RemoteSessionContext {
     /// Ephemeral session CA issuer with cached leaf certificates.
     pub issuer: CertificateIssuer,
+    /// Shared downstream TLS configuration template for remote TCP flows.
+    pub tcp_tls: Arc<rustls::ServerConfig>,
     /// Pre-parsed upstream CA root store (loaded once per broker process).
     pub roots: Arc<rustls::RootCertStore>,
     /// Synthetic freeze key registered with
@@ -326,14 +342,26 @@ pub struct RemoteSessionContext {
 
 impl RemoteSessionContext {
     /// Create a shared proxy context for one remote SSH session.
+    ///
+    /// # Panics
+    /// Panics if the default ring TLS server configuration cannot be built.
     #[must_use]
     pub fn new(
         issuer: CertificateIssuer,
         roots: Arc<rustls::RootCertStore>,
         freeze_key: Arc<Path>,
     ) -> Self {
+        let tcp_tls = Arc::new(
+            crate::tcp_backend::build_tcp_tls_config(
+                issuer.clone(),
+                None,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            )
+            .expect("building remote TCP TLS config with ring provider"),
+        );
         Self {
             issuer,
+            tcp_tls,
             roots,
             freeze_key,
             shutdown: Arc::new(Notify::new()),

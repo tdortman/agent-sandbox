@@ -1,9 +1,10 @@
 //! WebTransport session handling for downstream HTTP/3 associations:
 //! preparation, approval, session association, and stream relay.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use bytes::{Buf, Bytes};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use h3::{
     error::Code,
     quic::{BidiStream as _, RecvStream as _, SendStream as _, StreamId},
@@ -19,7 +20,7 @@ use crate::{
         BoxError, ConnectionIdBindings, DatagramRelay, DatagramRouter, DatagramRouterState,
         RequestDatagrams, RoutedDatagram,
         association::{
-            Http3RequestContext, MAX_WEBTRANSPORT_SESSIONS, ResolvedRequest, rebind_migrated_path,
+            Http3RequestContext, MAX_WEBTRANSPORT_SESSIONS, PendingResolvers, rebind_migrated_path,
             reject_0rtt_stream, spawn_h3_request, stop_h3_tasks, stop_task,
         },
         boxed,
@@ -39,6 +40,8 @@ type AcceptedBiResult = Result<
     h3_webtransport::server::AcceptedBi<h3_quinn::Connection, Bytes>,
     h3::error::StreamError,
 >;
+
+type PendingAcceptedBi = FuturesUnordered<Pin<Box<dyn Future<Output = AcceptedBiResult> + Send>>>;
 
 enum RouteEvent {
     Incoming {
@@ -166,7 +169,7 @@ pub(super) struct WebTransportServeInput {
     pub(super) req: Arc<Http3RequestContext>,
     pub(super) tasks: Vec<tokio::task::JoinHandle<()>>,
     pub(super) datagram_router: DatagramRouterState,
-    pub(super) resolved_rx: mpsc::UnboundedReceiver<ResolvedRequest>,
+    pub(super) pending_resolvers: PendingResolvers,
     pub(super) setup: WebTransportSetup,
     pub(super) connection_ids: ConnectionIdBindings,
 }
@@ -185,7 +188,7 @@ pub(super) async fn serve_webtransport(input: WebTransportServeInput) -> Result<
                 router: datagram_router,
                 task: datagram_task,
             },
-        resolved_rx,
+        pending_resolvers,
         setup,
         connection_ids,
     } = input;
@@ -239,7 +242,6 @@ pub(super) async fn serve_webtransport(input: WebTransportServeInput) -> Result<
     };
 
     let (route_event_tx, route_event_rx) = mpsc::unbounded_channel();
-    let (accepted_bi_tx, accepted_bi_rx) = mpsc::unbounded_channel();
     let session_id = session.session_id();
 
     let mut association = WebTransportAssociation {
@@ -249,11 +251,10 @@ pub(super) async fn serve_webtransport(input: WebTransportServeInput) -> Result<
         bound_source,
         req,
         datagram_router,
-        resolved_rx,
+        pending_resolvers,
         route_event_rx,
         route_event_tx,
-        accepted_bi_rx,
-        accepted_bi_tx,
+        pending_accepted_bi: PendingAcceptedBi::new(),
         routes: HashMap::new(),
         tasks,
         connection_ids,
@@ -300,10 +301,13 @@ pub(super) async fn prepare_webtransport(
     };
 
     let ParsedPolicyTarget {
-        url: upstream_url,
-        authority: upstream_authority,
-        ..
-    } = parse_policy_target(&normalized)?;
+        scheme: upstream_scheme,
+        host: upstream_host,
+        port: upstream_port,
+    } = parse_policy_target(&normalized);
+    let mut up_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let upstream_authority =
+        crate::policy::format_policy_authority(&upstream_host, upstream_port, &mut up_buf);
     let key = session_key(
         &semantic,
         &normalized,
@@ -313,8 +317,9 @@ pub(super) async fn prepare_webtransport(
     let downstream_stream_id = downstream_stream.id();
     let upstream_request = build_upstream_request(
         &semantic,
-        &upstream_url,
-        &upstream_authority,
+        upstream_scheme,
+        upstream_authority,
+        crate::semantic::filtered_headers_clone(request.headers()),
         Some(key.protocol),
     )?;
 
@@ -326,21 +331,19 @@ pub(super) async fn prepare_webtransport(
         route: upstream_incoming,
     } = reserve_and_open_session::<IncomingWebTransportReceiver>(
         context,
-        upstream_url.scheme(),
-        &upstream_authority,
+        upstream_scheme.as_str(),
+        upstream_authority,
         &key,
         upstream_request,
         downstream_stream_id,
     )
     .await?;
 
+    let mut origin_buf = agent_sandbox_core::StackBuf::<260>::new();
+    let origin = semantic.write_canonical_authority(&mut origin_buf);
     for header_resp in informational_responses.iter_mut().chain([&mut response]) {
-        crate::alt_svc::preserve_response_alt_svc(
-            header_resp,
-            &context.state.alt_svc,
-            semantic.authority(),
-        )
-        .await;
+        crate::alt_svc::preserve_response_alt_svc(header_resp, &context.state.alt_svc, origin)
+            .await;
     }
 
     let upstream_stream_id = upstream_connect.id();
@@ -367,11 +370,10 @@ struct WebTransportAssociation {
     bound_source: SocketAddr,
     req: Arc<Http3RequestContext>,
     datagram_router: DatagramRouter,
-    resolved_rx: mpsc::UnboundedReceiver<ResolvedRequest>,
+    pending_resolvers: PendingResolvers,
     route_event_rx: mpsc::UnboundedReceiver<RouteEvent>,
     route_event_tx: mpsc::UnboundedSender<RouteEvent>,
-    accepted_bi_rx: mpsc::UnboundedReceiver<AcceptedBiResult>,
-    accepted_bi_tx: mpsc::UnboundedSender<AcceptedBiResult>,
+    pending_accepted_bi: PendingAcceptedBi,
     routes: HashMap<h3::webtransport::SessionId, WebTransportRoute>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     connection_ids: ConnectionIdBindings,
@@ -406,12 +408,11 @@ impl WebTransportAssociation {
                     };
                     // A stream's first frame may never arrive; classify it
                     // without stalling the association loop.
-                    let accepted_bi_tx = self.accepted_bi_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = accepted_bi_tx.send(resolver.resolve().await);
-                    });
+                    self.pending_accepted_bi.push(Box::pin(async move {
+                        resolver.resolve().await
+                    }));
                 }
-                Some(resolved) = self.accepted_bi_rx.recv() => match resolved {
+                Some(resolved) = self.pending_accepted_bi.next(), if !self.pending_accepted_bi.is_empty() => match resolved {
                     Ok(accepted) => {
                         if let Err(error) = Box::pin(self.handle_bi(accepted)).await {
                             warn!(%error, "WebTransport bidirectional stream rejected");
@@ -446,7 +447,7 @@ impl WebTransportAssociation {
                         warn!(%error, "WebTransport unidirectional stream rejected");
                     }
                 }
-                Some(resolved) = self.resolved_rx.recv() => match resolved {
+                Some(resolved) = self.pending_resolvers.next(), if !self.pending_resolvers.is_empty() => match resolved {
                     Ok(resolved) => {
                         if let Err(error) =
                             Box::pin(self.handle_request(resolved.request, resolved.stream)).await
@@ -593,14 +594,13 @@ impl WebTransportAssociation {
     }
 
     async fn cleanup_setup(
-        &self,
+        req: &Http3RequestContext,
         downstream_stream_id: StreamId,
         upstream: &Arc<UpstreamConnection>,
         upstream_session_id: h3::webtransport::SessionId,
     ) {
-        self.req.sessions.remove(downstream_stream_id).await;
-        self.req
-            .pending_webtransport
+        req.sessions.remove(downstream_stream_id).await;
+        req.pending_webtransport
             .remove_and_unregister(upstream, upstream_session_id)
             .await;
     }
@@ -643,8 +643,13 @@ impl WebTransportAssociation {
         let (session_id, downstream_stream) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
-                self.cleanup_setup(downstream_stream_id, &cleanup_upstream, upstream_session_id)
-                    .await;
+                Self::cleanup_setup(
+                    &self.req,
+                    downstream_stream_id,
+                    &cleanup_upstream,
+                    upstream_session_id,
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -664,8 +669,13 @@ impl WebTransportAssociation {
         .await;
 
         if let Err(error) = registered {
-            self.cleanup_setup(downstream_stream_id, &cleanup_upstream, upstream_session_id)
-                .await;
+            Self::cleanup_setup(
+                &self.req,
+                downstream_stream_id,
+                &cleanup_upstream,
+                upstream_session_id,
+            )
+            .await;
             return Err(error);
         }
 
@@ -806,6 +816,7 @@ pub(super) async fn relay_webtransport_datagrams(
     upstream_stream_id: StreamId,
     validate_connect_udp: bool,
 ) -> Result<(), BoxError> {
+    let mut slab = bytes::BytesMut::with_capacity(8 * 1024);
     loop {
         tokio::select! {
             payload = downstream_reader.recv() => {
@@ -815,7 +826,7 @@ pub(super) async fn relay_webtransport_datagrams(
                 if validate_connect_udp {
                     session::decode_connect_udp_datagram(&payload)?;
                 }
-                upstream.send_datagram(session::encode_http_datagram(upstream_stream_id, &payload)?)?;
+                upstream.send_datagram(session::encode_http_datagram_into(upstream_stream_id, &payload, &mut slab)?)?;
             }
             datagram = upstream.recv_datagram() => {
                 let datagram = datagram?;

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use agent_sandbox_core::{
     HttpAuthority, HttpMethod, HttpParseError, HttpRequest as CoreHttpRequest, HttpScheme,
-    HttpSessionMetadata as CoreHttpSessionMetadata,
+    HttpSessionMetadata as CoreHttpSessionMetadata, HttpTarget, HttpUrl, NormalizedHttpPath,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 
@@ -35,31 +35,110 @@ pub fn is_hop_by_hop_header(name: &str, connection_tokens: &[&str]) -> bool {
             .any(|token| token.eq_ignore_ascii_case(name))
 }
 
-/// The tokens named by `Connection` header values, borrowed from them.
-#[must_use]
-pub fn connection_tokens<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    values
+/// Whether `connection_values` contains a comma-separated token matching
+/// `name` (case-insensitive) without allocating a `Vec`.
+fn has_connection_token<'a>(
+    connection_values: impl IntoIterator<Item = &'a str>,
+    name: &str,
+) -> bool {
+    connection_values
         .into_iter()
         .flat_map(|value| value.split(','))
         .map(str::trim)
-        .collect()
+        .any(|token| token.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is a hop-by-hop header (fixed set or listed in
+/// `connection_values`) without allocating a `Vec` of tokens.
+#[must_use]
+pub fn is_hop_by_hop_header_iter<'a>(
+    name: &str,
+    connection_values: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    is_hop_by_hop_header(name, &[]) || has_connection_token(connection_values, name)
+}
+
+/// Remove `host`, fixed hop-by-hop headers, and any headers named in
+/// `connection` from `headers` in place without allocating when no
+/// `connection` header is present.
+pub(crate) fn strip_hop_by_hop_and_host_in_place(headers: &mut HeaderMap) {
+    const REMOVE: [&str; 9] = [
+        "host",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    if headers.contains_key("connection") {
+        let mut to_remove = Vec::new();
+        let conn_values = headers.get_all("connection");
+        for (name, _) in headers.iter() {
+            if has_connection_token(
+                conn_values.iter().filter_map(|v| v.to_str().ok()),
+                name.as_str(),
+            ) {
+                to_remove.push(name.clone());
+            }
+        }
+        for name in to_remove {
+            headers.remove(name);
+        }
+    }
+    for name in REMOVE {
+        headers.remove(name);
+    }
+}
+
+/// Clone only end-to-end headers (excluding `host` and hop-by-hop headers).
+#[must_use]
+pub(crate) fn filtered_headers_clone(headers: &HeaderMap) -> HeaderMap {
+    let has_connection = headers.contains_key("connection");
+    let mut out = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let s = name.as_str();
+        if s == "host" || is_hop_by_hop_header(s, &[]) {
+            continue;
+        }
+        if has_connection
+            && has_connection_token(
+                headers
+                    .get_all("connection")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+                s,
+            )
+        {
+            continue;
+        }
+        out.append(name.clone(), value.clone());
+    }
+    out
 }
 
 /// Build the end-to-end headers of one request, filtering hop-by-hop
 /// fields and connection-header tokens.
 #[must_use]
 pub fn semantic_request_headers(headers: &HeaderMap) -> SemanticHeaders {
-    let connection_tokens = connection_tokens(
-        headers
-            .get_all("connection")
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-    );
-
+    let has_connection = headers.contains_key("connection");
     SemanticHeaders(
         headers
             .iter()
-            .filter(|(name, _)| !is_hop_by_hop_header(name.as_str(), &connection_tokens))
+            .filter(|(name, _)| {
+                let lower_hop = is_hop_by_hop_header(name.as_str(), &[]);
+                !lower_hop
+                    && (!has_connection
+                        || !has_connection_token(
+                            headers
+                                .get_all("connection")
+                                .iter()
+                                .filter_map(|value| value.to_str().ok()),
+                            name.as_str(),
+                        ))
+            })
             .map(|(name, value)| SemanticHeader {
                 name: name.clone(),
                 value: value.clone(),
@@ -147,11 +226,10 @@ pub type SessionMetadata = CoreHttpSessionMetadata;
 pub struct SemanticRequest {
     method: HttpMethod,
     scheme: HttpScheme,
-    authority: Box<str>,
+    authority_value: HttpAuthority,
     path: SemanticPath,
-    raw_path: Box<str>,
+    raw_path: Option<Box<str>>,
     raw_query: Option<RawQuery>,
-    headers: SemanticHeaders,
     session: Option<SessionMetadata>,
 }
 
@@ -172,9 +250,6 @@ pub struct SemanticRequestParts<'a> {
     /// The raw (unparsed) query, without a leading `?`.
     pub raw_query: Option<&'a str>,
 
-    /// The validated end-to-end request headers.
-    pub headers: SemanticHeaders,
-
     /// Optional session attribution.
     pub session: Option<SessionMetadata>,
 }
@@ -183,22 +258,44 @@ impl SemanticRequest {
     /// # Errors
     /// Returns [`SemanticRequestError`] when any request value is invalid.
     pub fn from_parts(parts: SemanticRequestParts<'_>) -> Result<Self, SemanticRequestError> {
-        let method = HttpMethod::parse(parts.method)?;
         let scheme = HttpScheme::parse(parts.scheme)?;
         let authority_value = HttpAuthority::parse(scheme, parts.authority)?;
-        let authority = canonical_authority(scheme, &authority_value).into_boxed_str();
-        let semantic_path = SemanticPath::parse(parts.path, method.as_str())?;
-        let raw_query = parts.raw_query.map(RawQuery::parse).transpose()?;
+        Self::from_typed(
+            parts.method,
+            scheme,
+            authority_value,
+            parts.path,
+            parts.raw_query,
+            parts.session,
+        )
+    }
+
+    /// Construct a [`SemanticRequest`] from an already-validated
+    /// [`HttpAuthority`], avoiding re-parsing or authority string allocation.
+    ///
+    /// # Errors
+    /// Returns [`SemanticRequestError`] when method, path, or query is invalid.
+    pub fn from_typed(
+        method: &str,
+        scheme: HttpScheme,
+        authority_value: HttpAuthority,
+        path: &str,
+        raw_query: Option<&str>,
+        session: Option<SessionMetadata>,
+    ) -> Result<Self, SemanticRequestError> {
+        let method = HttpMethod::parse(method)?;
+        let semantic_path = SemanticPath::parse(path, method.as_str())?;
+        let raw_path = (path != semantic_path.as_str()).then(|| Box::from(path));
+        let raw_query = raw_query.map(RawQuery::parse).transpose()?;
 
         Ok(Self {
             method,
             scheme,
-            authority,
+            authority_value,
             path: semantic_path,
-            raw_path: parts.path.into(),
+            raw_path,
             raw_query,
-            headers: parts.headers,
-            session: parts.session,
+            session,
         })
     }
 
@@ -209,7 +306,7 @@ impl SemanticRequest {
     ///
     /// Returns [`HttpParseError`] when the normalized policy target is invalid.
     pub fn policy_request(&self) -> Result<CoreHttpRequest, HttpParseError> {
-        let request = self.sessionless_policy_request()?;
+        let request = self.sessionless_policy_request();
 
         if let Some(session) = &self.session {
             return Ok(request.with_session(Some(session.clone())));
@@ -220,28 +317,57 @@ impl SemanticRequest {
 
     /// [`Self::policy_request`] without the session attribution, for callers
     /// that only need the target.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HttpParseError`] when the normalized policy target is invalid.
-    pub(crate) fn sessionless_policy_request(&self) -> Result<CoreHttpRequest, HttpParseError> {
-        CoreHttpRequest::from_parts(
-            self.method.as_str(),
-            self.scheme.as_str(),
-            &self.authority,
-            self.path.as_str(),
-        )
+    pub(crate) fn sessionless_policy_request(&self) -> CoreHttpRequest {
+        let target = match &self.path.0 {
+            SemanticPathValue::Asterisk => HttpTarget::Asterisk,
+            SemanticPathValue::Path(normalized) => HttpTarget::Path(normalized.clone()),
+        };
+        CoreHttpRequest {
+            method: self.method.clone(),
+            url: HttpUrl::from_typed(self.scheme, self.authority_value.clone(), target),
+            session: None,
+        }
+    }
+
+    fn raw_path_str(&self) -> &str {
+        self.raw_path
+            .as_deref()
+            .unwrap_or_else(|| self.path.as_str())
     }
 
     /// The raw path and query as forwarded to the upstream, preserving the
     /// original un-normalized path.
     #[must_use]
     pub fn forwarding_target(&self) -> Cow<'_, str> {
+        let raw_path = self.raw_path_str();
         self.raw_query
             .as_ref()
-            .map_or(Cow::Borrowed(&*self.raw_path), |query| {
-                Cow::Owned(format!("{}?{}", self.raw_path, query.as_str()))
+            .map_or(Cow::Borrowed(raw_path), |query| {
+                let mut out = String::with_capacity(raw_path.len() + 1 + query.as_str().len());
+                out.push_str(raw_path);
+                out.push('?');
+                out.push_str(query.as_str());
+                Cow::Owned(out)
             })
+    }
+
+    /// Length in bytes of [`Self::forwarding_target`].
+    #[must_use]
+    pub fn forwarding_target_len(&self) -> usize {
+        self.raw_path_str().len()
+            + self
+                .raw_query
+                .as_ref()
+                .map_or(0, |query| 1 + query.as_str().len())
+    }
+
+    /// Append [`Self::forwarding_target`] directly to `out`.
+    pub fn write_forwarding_target(&self, out: &mut String) {
+        out.push_str(self.raw_path_str());
+        if let Some(query) = &self.raw_query {
+            out.push('?');
+            out.push_str(query.as_str());
+        }
     }
 
     /// The request method.
@@ -250,16 +376,29 @@ impl SemanticRequest {
         &self.method
     }
 
-    /// The canonical request authority.
-    #[must_use]
-    pub fn authority(&self) -> &str {
-        &self.authority
+    /// Write the canonical request authority (omitting the scheme's default
+    /// port) into `buf` without heap allocation.
+    pub fn write_canonical_authority<'a>(
+        &self,
+        buf: &'a mut agent_sandbox_core::StackBuf<260>,
+    ) -> &'a str {
+        use std::fmt::Write as _;
+        if self.authority_value.host().is_ipv6() {
+            let _ = write!(buf, "[{}]", self.authority_value.host());
+        } else {
+            let _ = write!(buf, "{}", self.authority_value.host());
+        }
+        if !self.authority_value.is_default_port(self.scheme) {
+            let _ = write!(buf, ":{}", self.authority_value.port_number());
+        }
+        buf.as_str().unwrap_or("")
     }
 
-    /// The validated end-to-end request headers.
+    /// The canonical request authority as an owned string (omitting the
+    /// scheme's default port).
     #[must_use]
-    pub const fn headers(&self) -> &SemanticHeaders {
-        &self.headers
+    pub fn canonical_authority_string(&self) -> String {
+        canonical_authority(self.scheme, &self.authority_value)
     }
 
     /// The optional session attribution.
@@ -275,7 +414,7 @@ pub struct SemanticPath(SemanticPathValue);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SemanticPathValue {
-    Path(Box<str>),
+    Path(NormalizedHttpPath),
     Asterisk,
 }
 
@@ -289,17 +428,22 @@ impl SemanticPath {
             return Ok(Self(SemanticPathValue::Asterisk));
         }
 
-        let normalized = agent_sandbox_core::NormalizedHttpPath::parse(value)?;
-        Ok(Self(SemanticPathValue::Path(normalized.as_str().into())))
+        let normalized = NormalizedHttpPath::parse(value)?;
+        Ok(Self(SemanticPathValue::Path(normalized)))
     }
 
-    /// The path as a string: normalized, or `*` for asterisk-form.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
+    fn as_str(&self) -> &str {
         match &self.0 {
-            SemanticPathValue::Path(value) => value,
+            SemanticPathValue::Path(value) => value.as_str(),
             SemanticPathValue::Asterisk => "*",
         }
+    }
+
+    /// The path as a string, borrowing `raw_path` when normalization kept it
+    /// unchanged.
+    #[must_use]
+    pub fn as_str_with_raw<'a>(&'a self, _raw_path: &'a str) -> &'a str {
+        self.as_str()
     }
 }
 
@@ -328,15 +472,16 @@ pub enum SemanticRequestError {
 }
 
 fn canonical_authority(scheme: HttpScheme, authority: &HttpAuthority) -> String {
-    let host = if authority.host().is_ipv6() {
-        format!("[{}]", authority.host())
-    } else {
-        authority.host().to_string()
-    };
+    use std::fmt::Write as _;
 
-    if authority.is_default_port(scheme) {
-        host
+    let mut out = String::with_capacity(48);
+    if authority.host().is_ipv6() {
+        let _ = write!(&mut out, "[{}]", authority.host());
     } else {
-        format!("{host}:{}", authority.port_number())
+        let _ = write!(&mut out, "{}", authority.host());
     }
+    if !authority.is_default_port(scheme) {
+        let _ = write!(&mut out, ":{}", authority.port_number());
+    }
+    out
 }

@@ -436,7 +436,7 @@ fn bind_endpoint(
 pub(crate) fn build_server_tls_config(
     issuer: CertificateIssuer,
     ech: Option<&DownstreamEch>,
-    fallback_name: String,
+    fallback_ip: std::net::IpAddr,
     alpn: Vec<Vec<u8>>,
 ) -> Result<rustls::ServerConfig, BoxError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -445,7 +445,7 @@ pub(crate) fn build_server_tls_config(
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SandboxCertResolver {
             issuer,
-            fallback_name,
+            fallback_ip,
         }));
     // Terminate downstream ECH with the same key material on both legs, so
     // clients that fetch their configuration through the sandbox DNS rewrite
@@ -462,12 +462,11 @@ fn downstream_tls_config(
     issuer: &CertificateIssuer,
     ech: Option<&DownstreamEch>,
 ) -> Result<quinn::ServerConfig, BoxError> {
-    let fallback_name = match policy {
-        crate::policy::HttpPolicy::Local(_) => std::net::Ipv4Addr::LOCALHOST.to_string(),
-        crate::policy::HttpPolicy::Remote(flow) => flow.destination.ip().to_string(),
+    let fallback_ip = match policy {
+        crate::policy::HttpPolicy::Local(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        crate::policy::HttpPolicy::Remote(flow) => flow.destination.ip(),
     };
-    let mut tls =
-        build_server_tls_config(issuer.clone(), ech, fallback_name, vec![b"h3".to_vec()])?;
+    let mut tls = build_server_tls_config(issuer.clone(), ech, fallback_ip, vec![b"h3".to_vec()])?;
     tls.max_early_data_size = 0;
     let mut transport = quinn::TransportConfig::default();
     // A client frozen behind an approval prompt sends nothing; the
@@ -486,8 +485,8 @@ pub struct SandboxCertResolver {
     /// The certificate issuer used to mint leaf certificates.
     pub issuer: CertificateIssuer,
 
-    /// The server name used when a client sends no SNI.
-    pub fallback_name: String,
+    /// The fallback IP address used when a client sends no SNI.
+    pub fallback_ip: std::net::IpAddr,
 }
 
 impl std::fmt::Debug for SandboxCertResolver {
@@ -495,7 +494,7 @@ impl std::fmt::Debug for SandboxCertResolver {
         formatter
             .debug_struct("SandboxCertResolver")
             .field("issuer", &self.issuer)
-            .field("fallback_name", &self.fallback_name)
+            .field("fallback_ip", &self.fallback_ip)
             .finish()
     }
 }
@@ -505,7 +504,14 @@ impl rustls::server::ResolvesServerCert for SandboxCertResolver {
         &self,
         client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let server_name = client_hello.server_name().unwrap_or(&self.fallback_name);
+        let fallback_buf;
+        let server_name = if let Some(name) = client_hello.server_name() {
+            name
+        } else {
+            fallback_buf =
+                agent_sandbox_core::StackBuf::<45>::try_fmt(format_args!("{}", self.fallback_ip))?;
+            fallback_buf.as_str().ok()?
+        };
 
         use rustls::SignatureScheme;
 

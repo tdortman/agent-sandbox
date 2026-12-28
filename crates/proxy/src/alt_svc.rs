@@ -13,7 +13,6 @@
 //! SNI, certificate identity, policy identity, and connection pooling.
 
 use std::{
-    borrow::Cow,
     collections::HashMap,
     net::IpAddr,
     sync::{Arc, Mutex},
@@ -175,6 +174,9 @@ impl AltSvcStore {
         let mut cleared = false;
 
         let shared_origin: Arc<str> = Arc::from(origin);
+        let origin_parts = parse_authority(origin);
+        let origin_host = origin_parts.as_ref().and_then(|p| p.host);
+        let origin_port = origin_parts.map(|p| p.port);
 
         for value in values {
             for alternative in parse_alternatives(value) {
@@ -183,7 +185,13 @@ impl AltSvcStore {
 
                     Alternative::Service(service) => {
                         if self
-                            .resolved_entry(&shared_origin, &service, &mut new_entries)
+                            .resolved_entry(
+                                &shared_origin,
+                                origin_host,
+                                origin_port,
+                                &service,
+                                &mut new_entries,
+                            )
                             .await
                         {
                             preserved.push(service.raw);
@@ -213,7 +221,11 @@ impl AltSvcStore {
             }
         }
 
-        Some(preserved.join(&b", "[..]))
+        if preserved.len() == 1 {
+            Some(preserved[0].to_vec())
+        } else {
+            Some(preserved.join(&b", "[..]))
+        }
     }
 
     /// Resolve one validated alternative and append its transport entries to
@@ -224,6 +236,8 @@ impl AltSvcStore {
     async fn resolved_entry(
         &self,
         origin: &Arc<str>,
+        origin_host: Option<&str>,
+        origin_port: Option<u16>,
         service: &ServiceAlternative<'_>,
         mappings: &mut Vec<AltSvcMapping>,
     ) -> bool {
@@ -236,17 +250,12 @@ impl AltSvcStore {
             return false;
         }
 
-        let host = service.host.map_or_else(
-            || Cow::Owned(origin_host(origin).unwrap_or_default()),
-            Cow::Borrowed,
-        );
-
-        if host.is_empty() {
+        let Some(host) = service.host.or(origin_host).filter(|h| !h.is_empty()) else {
             debug!("filtering Alt-Svc alternative with an unresolvable host");
             return false;
-        }
+        };
 
-        let ips = self.resolve_cached(&host).await;
+        let ips = self.resolve_cached(host).await;
 
         if ips.is_empty() {
             debug!(%host, "filtering Alt-Svc alternative that does not resolve");
@@ -254,7 +263,6 @@ impl AltSvcStore {
         }
 
         let expiry = Instant::now() + service.max_age;
-        let origin_port = origin_port(origin);
 
         mappings.extend(ips.iter().map(|&ip| AltSvcMapping {
             endpoint: EndpointKey {
@@ -458,18 +466,6 @@ fn parse_authority(authority: &str) -> Option<ParsedAuthority<'_>> {
         host: Some(host),
         port,
     })
-}
-
-fn parse_origin(origin: &str) -> Option<url::Url> {
-    url::Url::parse(&format!("https://{origin}/")).ok()
-}
-
-fn origin_host(origin: &str) -> Option<String> {
-    parse_origin(origin).and_then(|url| url.host_str().map(str::to_owned))
-}
-
-fn origin_port(origin: &str) -> Option<u16> {
-    parse_origin(origin).and_then(|url| url.port_or_known_default())
 }
 
 async fn resolve_host(host: &str) -> Vec<IpAddr> {

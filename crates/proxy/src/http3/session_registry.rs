@@ -97,9 +97,20 @@ impl SessionRegistry {
         protocol: SessionProtocol,
         attribution: &agent_sandbox_core::AttributionToken,
     ) -> Option<Arc<HttpRequest>> {
-        let target = semantic.sessionless_policy_request().ok()?.url.to_string();
-        let origin = semantic.authority();
-        let target_str = target.as_str();
+        let req = semantic.sessionless_policy_request();
+        let mut target_buf = agent_sandbox_core::StackBuf::<512>::new();
+        use std::fmt::Write as _;
+        let owned_target;
+        let target_str = if write!(&mut target_buf, "{}", req.url).is_ok()
+            && let Ok(s) = target_buf.as_str()
+        {
+            s
+        } else {
+            owned_target = req.url.to_string();
+            owned_target.as_str()
+        };
+        let mut origin_buf = agent_sandbox_core::StackBuf::<260>::new();
+        let origin = semantic.write_canonical_authority(&mut origin_buf);
 
         let inner = self.inner.lock().await;
         inner
@@ -147,7 +158,7 @@ pub(super) fn session_key(
     attribution: agent_sandbox_core::AttributionToken,
 ) -> Arc<SessionKey> {
     Arc::new(SessionKey {
-        origin: semantic.authority().to_owned(),
+        origin: semantic.canonical_authority_string(),
         target: normalized.url.to_string(),
         protocol,
         attribution,

@@ -13,9 +13,10 @@
 //! the original origin. An association at an alternative endpoint whose
 //! mapping is missing or expired is refused before any claim is made.
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{future::Future, net::SocketAddr, path::Path, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use h3::{
     error::{Code, StreamError},
     server::RequestStream,
@@ -55,6 +56,9 @@ pub(super) struct ResolvedRequestValue {
 }
 
 pub(super) type ResolvedRequest = Result<ResolvedRequestValue, StreamError>;
+
+pub(super) type PendingResolvers =
+    FuturesUnordered<Pin<Box<dyn Future<Output = ResolvedRequest> + Send>>>;
 
 /// Resolve the original destination for intercepted UDP associations.
 #[derive(Clone, Copy)]
@@ -134,9 +138,9 @@ pub(super) async fn serve_incoming(
             incoming.refuse();
             return Ok(());
         };
-        let origin_port = url::Url::parse(&format!("http://{authority}/"))?
-            .port()
-            .unwrap_or(state.destination_port);
+        let origin_port =
+            crate::policy::parse_authority_with_fallback(&authority, state.destination_port)?
+                .port_number();
         info!(%source, %destination_address, origin = %authority, origin_port, "attributed alternative QUIC endpoint to its origin");
         Some(AttributedOrigin {
             authority,
@@ -187,7 +191,8 @@ pub(super) async fn serve_incoming(
         let tls_server_name = connection
             .handshake_data()
             .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-            .and_then(|d| d.server_name);
+            .and_then(|d| d.server_name)
+            .map(Arc::from);
         spawn_frozen_keep_alive(&connection, claim.owner_cgroup.clone(), FROZEN_KEEP_ALIVE);
         let req = Arc::new(Http3RequestContext {
             state: state.clone(),
@@ -278,7 +283,7 @@ pub(super) struct Http3RequestContext {
     pub(super) upstream_destination: SocketAddr,
     /// Set for associations at an alternative endpoint.
     pub(super) origin: Option<AttributedOrigin>,
-    pub(super) tls_server_name: Option<String>,
+    pub(super) tls_server_name: Option<Arc<str>>,
     pub(super) sessions: SessionRegistry,
     pub(super) pending_webtransport: PendingWebTransportSessions,
 }
@@ -341,7 +346,7 @@ async fn serve_h3_connection(
         tasks: Vec::new(),
     };
 
-    let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<ResolvedRequest>();
+    let mut pending_resolvers = PendingResolvers::new();
     let (webtransport_tx, mut webtransport_rx) = mpsc::unbounded_channel::<WebTransportPrep>();
     let mut preparing_wt = false;
 
@@ -364,13 +369,11 @@ async fn serve_h3_connection(
             () = connection.routing_changed() => {}
             accepted = h3.accept() => match accepted {
                 Ok(Some(resolver)) => {
-                    let tx = resolved_tx.clone();
-                    push_task(&mut ctx.tasks, tokio::spawn(async move {
-                        let resolved = resolver
+                    pending_resolvers.push(Box::pin(async move {
+                        resolver
                             .resolve_request()
                             .await
-                            .map(|(request, stream)| ResolvedRequestValue { request, stream });
-                        let _ = tx.send(resolved);
+                            .map(|(request, stream)| ResolvedRequestValue { request, stream })
                     }));
                 }
                 Ok(None) => break Ok(()),
@@ -403,7 +406,7 @@ async fn serve_h3_connection(
                             bound_source,
                             req,
                             tasks,
-                            resolved_rx,
+                            pending_resolvers,
                             setup,
                             connection_ids,
                         };
@@ -416,7 +419,7 @@ async fn serve_h3_connection(
                     }
                 }
             },
-            Some(resolved) = resolved_rx.recv(), if !preparing_wt => {
+            Some(resolved) = pending_resolvers.next(), if !preparing_wt && !pending_resolvers.is_empty() => {
                 preparing_wt = handle_resolved_request(
                     resolved,
                     &mut ctx,

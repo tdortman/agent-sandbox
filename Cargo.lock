@@ -151,6 +151,7 @@ dependencies = [
  "agent-sandbox-core",
  "bytes",
  "clap",
+ "futures-util",
  "h3",
  "h3-datagram",
  "h3-quinn",

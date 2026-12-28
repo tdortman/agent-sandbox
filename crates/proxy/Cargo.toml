@@ -13,6 +13,7 @@ agent-sandbox-core.workspace = true
 
 bytes.workspace = true
 clap = { workspace = true, features = ["env"] }
+futures-util.workspace = true
 h3.workspace = true
 h3-datagram.workspace = true
 h3-quinn.workspace = true

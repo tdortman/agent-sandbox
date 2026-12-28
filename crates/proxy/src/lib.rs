@@ -393,6 +393,10 @@ pub mod upstream_tls {
             Ok(Self { identities })
         }
 
+        pub(crate) fn is_empty(&self) -> bool {
+            self.identities.is_empty()
+        }
+
         pub(crate) fn resolver(
             &self,
             origin: &str,
