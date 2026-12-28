@@ -261,9 +261,46 @@ fn mount_of<'a>(
     fd: BorrowedFd<'_>,
     mountinfo: &'a str,
 ) -> Result<crate::kernel::MountInfo<'a>, HelperError> {
-    let fdinfo = read_proc(proc, &format!("self/fdinfo/{}", fd.as_raw_fd()))?;
+    let rel =
+        agent_sandbox_core::StackBuf::<32>::try_fmt(format_args!("self/fdinfo/{}", fd.as_raw_fd()))
+            .ok_or(HelperError::NotYours("mountpoint fdinfo path overflow"))?;
+    let info_fd = openat(
+        proc,
+        rel.as_path(),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(sys("read /proc"))?;
+    let mut file = std::fs::File::from(info_fd);
+    let mut raw = [0_u8; 512];
+    let mut filled = 0_usize;
+    let overflowed = loop {
+        if filled == raw.len() {
+            let mut extra = [0_u8; 1];
+            match file.read(&mut extra) {
+                Ok(0) => break false,
+                Ok(_) => break true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(sys("read /proc")(error)),
+            }
+        }
+        match file.read(&mut raw[filled..]) {
+            Ok(0) => break false,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(sys("read /proc")(error)),
+        }
+    };
+    let owned;
+    let fdinfo = if overflowed {
+        owned = read_proc(proc, rel.as_str().unwrap_or(""))?;
+        owned.as_str()
+    } else {
+        std::str::from_utf8(&raw[..filled])
+            .map_err(|_| HelperError::NotYours("mountpoint fdinfo is not valid UTF-8"))?
+    };
 
-    mount_id_from_fdinfo(&fdinfo)
+    mount_id_from_fdinfo(fdinfo)
         .and_then(|id| find_mount(mountinfo, id))
         .ok_or(HelperError::NotYours(
             "mountpoint is not visible in the mount table",

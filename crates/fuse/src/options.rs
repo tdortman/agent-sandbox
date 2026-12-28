@@ -99,35 +99,47 @@ pub fn parse_mount_options(
     let mut params = MountParams::default();
 
     for option in split_options(raw) {
-        apply(&mut params, &option, allow_other_permitted)?;
+        apply(&mut params, option, allow_other_permitted)?;
     }
 
     Ok(params)
 }
 
-/// Split on commas. A backslash escapes the next character only inside
-/// `fsname=` and `subtype=`, as fusermount does.
-fn split_options(raw: &str) -> Vec<String> {
-    let mut options = Vec::new();
-    let mut current = String::new();
-    let mut chars = raw.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        let escapable = current.starts_with("fsname=") || current.starts_with("subtype=");
-
-        if c == '\\' && escapable && chars.peek().is_some() {
-            current.push('\\');
-            current.extend(chars.next());
-        } else if c == ',' {
-            options.push(std::mem::take(&mut current));
-        } else {
-            current.push(c);
+/// Iterate comma-separated options without allocating. A backslash escapes the
+/// next character only inside `fsname=` and `subtype=`, as fusermount does.
+fn split_options(raw: &str) -> impl Iterator<Item = &str> {
+    let mut rest = raw;
+    std::iter::from_fn(move || {
+        loop {
+            if rest.is_empty() {
+                return None;
+            }
+            let escapable = rest.starts_with("fsname=") || rest.starts_with("subtype=");
+            let mut end = rest.len();
+            let mut escaped = false;
+            for (idx, ch) in rest.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' && escapable {
+                    escaped = true;
+                } else if ch == ',' {
+                    end = idx;
+                    break;
+                }
+            }
+            let token = &rest[..end];
+            rest = if end < rest.len() {
+                &rest[end + 1..]
+            } else {
+                ""
+            };
+            if !token.is_empty() {
+                return Some(token);
+            }
         }
-    }
-
-    options.push(current);
-    options.retain(|option| !option.is_empty());
-    options
+    })
 }
 
 fn apply(

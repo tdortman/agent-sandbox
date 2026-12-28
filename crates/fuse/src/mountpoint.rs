@@ -90,8 +90,13 @@ impl RefusedPaths {
 #[must_use]
 pub fn lexical_absolute(cwd: &Path, path: &Path) -> PathBuf {
     let mut clean = PathBuf::from("/");
+    let components = if path.is_absolute() {
+        None
+    } else {
+        Some(cwd.components())
+    };
 
-    for component in cwd.join(path).components() {
+    for component in components.into_iter().flatten().chain(path.components()) {
         match component {
             Component::Normal(name) => clean.push(name),
             Component::ParentDir => {

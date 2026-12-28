@@ -125,9 +125,13 @@ fn call(endpoint: &Endpoint, request: &RpcRequest) -> Result<Vec<OwnedFd>, ShimE
 
     // The mount may wait on a filesystem approval prompt, so ask for
     // heartbeats and bound the silence instead of the whole wait.
-    let mut line = serde_json::to_value(request).map_err(io::Error::from)?;
-    line[HEARTBEAT_FIELD] = true.into();
-    writeln!(stream, "{line}")?;
+    let mut req_buf = serde_json::to_vec(request).map_err(io::Error::from)?;
+    let object_end = req_buf.pop();
+    debug_assert_eq!(object_end, Some(b'}'));
+    req_buf.extend_from_slice(b",\"");
+    req_buf.extend_from_slice(HEARTBEAT_FIELD.as_bytes());
+    req_buf.extend_from_slice(b"\":true}\n");
+    stream.write_all(&req_buf)?;
 
     let mut pending = Vec::new();
     let mut fds = Vec::new();

@@ -33,14 +33,24 @@ pub enum HelperReply {
 /// # Errors
 /// Returns the socket error.
 pub fn send_reply(sock: impl AsFd, reply: &HelperReply) -> io::Result<()> {
-    let message = match reply {
+    let mut stack = agent_sandbox_core::StackBuf::<512>::new();
+    let bytes: &[u8] = match reply {
         HelperReply::Mounted(fd) => return send_fd(sock, b"M", fd.as_fd()),
-        HelperReply::Unmounted => "U".to_owned(),
+        HelperReply::Unmounted => b"U",
         HelperReply::Refused(r) => {
-            format!("E{}", r.chars().take(MAX_REASON_CHARS).collect::<String>())
+            let _ = stack.push_byte(b'E');
+            let mut end = 0;
+            for (count, ch) in r.chars().enumerate() {
+                if count >= MAX_REASON_CHARS {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            let _ = stack.push_str(&r[..end]);
+            stack.as_bytes()
         }
     };
-    rustix::io::write(sock, message.as_bytes())
+    rustix::io::write(sock, bytes)
         .map(drop)
         .map_err(io::Error::from)
 }

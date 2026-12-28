@@ -35,10 +35,23 @@ pub fn mount_fuse(
     if let Some(subtype) = &params.subtype {
         set_str("subtype", subtype)?;
     }
-    set_str("fd", &dev_fuse.as_raw_fd().to_string())?;
-    set_str("rootmode", &format!("{rootmode:o}"))?;
-    set_str("user_id", &uid.to_string())?;
-    set_str("group_id", &gid.to_string())?;
+    let mut num_buf = agent_sandbox_core::StackBuf::<16>::new();
+    macro_rules! set_fmt {
+        ($key:expr, $($arg:tt)*) => {{
+            num_buf.clear();
+            let _ = std::fmt::Write::write_fmt(&mut num_buf, format_args!($($arg)*));
+            set_str(
+                $key,
+                num_buf
+                    .as_str()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            )?;
+        }};
+    }
+    set_fmt!("fd", "{}", dev_fuse.as_raw_fd());
+    set_fmt!("rootmode", "{rootmode:o}");
+    set_fmt!("user_id", "{uid}");
+    set_fmt!("group_id", "{gid}");
 
     for (enabled, flag) in [
         (params.default_permissions, "default_permissions"),
@@ -53,7 +66,13 @@ pub fn mount_fuse(
     }
     for (value, key) in [(params.max_read, "max_read"), (params.blksize, "blksize")] {
         if let Some(value) = value {
-            set_str(key, &value.to_string())?;
+            let mut buf = agent_sandbox_core::StackBuf::<16>::new();
+            let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{value}"));
+            set_str(
+                key,
+                buf.as_str()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            )?;
         }
     }
 
@@ -91,8 +110,8 @@ pub struct MountInfo<'a> {
     /// The mounted subtree of the filesystem.
     pub root: &'a str,
 
-    /// Propagation fields such as `shared:3`.
-    pub optional: Vec<&'a str>,
+    /// Whether optional fields include a `shared:` peer group.
+    pub propagates: bool,
 
     /// The filesystem type.
     pub fstype: &'a str,
@@ -111,18 +130,19 @@ impl MountInfo<'_> {
     /// Whether the kernel recorded `uid` as the mount's owner.
     #[must_use]
     pub fn owned_by(&self, uid: u32) -> bool {
-        let wanted = format!("user_id={uid}");
-
-        self.super_options.split(',').any(|option| option == wanted)
+        self.super_options.split(',').any(|option| {
+            option
+                .strip_prefix("user_id=")
+                .and_then(|value| value.parse::<u32>().ok())
+                == Some(uid)
+        })
     }
 
     /// Whether mounts below this one propagate to its peers, which may sit in
     /// another mount namespace. A slave (`master:`) only receives.
     #[must_use]
-    pub fn propagates(&self) -> bool {
-        self.optional
-            .iter()
-            .any(|field| field.starts_with("shared:"))
+    pub const fn propagates(&self) -> bool {
+        self.propagates
     }
 }
 
@@ -136,15 +156,31 @@ pub fn find_mount(mountinfo: &str, id: u64) -> Option<MountInfo<'_>> {
 }
 
 fn parse_mountinfo_line(line: &str) -> Option<MountInfo<'_>> {
-    let fields: Vec<&str> = line.split(' ').collect();
-    let separator = fields.iter().position(|field| *field == "-")?;
+    let mut fields = line.split(' ');
+    let id = fields.next()?.parse().ok()?;
+    let root = fields.nth(2)?;
+    let _mount_point = fields.next()?;
+    let _mount_opts = fields.next()?;
+    let mut propagates = false;
+    loop {
+        let field = fields.next()?;
+        if field == "-" {
+            break;
+        }
+        if field.starts_with("shared:") {
+            propagates = true;
+        }
+    }
+    let fstype = fields.next()?;
+    let _source = fields.next()?;
+    let super_options = fields.next()?;
 
     Some(MountInfo {
-        id: fields.first()?.parse().ok()?,
-        root: fields.get(3)?,
-        optional: fields.get(6..separator)?.to_vec(),
-        fstype: fields.get(separator + 1)?,
-        super_options: fields.get(separator + 3)?,
+        id,
+        root,
+        propagates,
+        fstype,
+        super_options,
     })
 }
 
