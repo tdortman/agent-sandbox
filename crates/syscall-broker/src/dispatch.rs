@@ -2,9 +2,9 @@ use std::{net::SocketAddr, os::fd::AsRawFd};
 
 use agent_sandbox_core::NetworkOwnership;
 use agent_sandbox_syscall_broker::{
-    AddfdFailure, Entry, PendingNotif, PersistentPolicyClient, Received, ResourceCapture,
-    SECCOMP_USER_NOTIF_FLAG_CONTINUE, SyscallTarget, is_transient_tracee_io_err,
-    notification_arch_valid, reopen_held_terminal, target_from_notification_with,
+    AddfdFailure, Entry, PathScratch, PendingNotif, PersistentPolicyClient, Received,
+    ResourceCapture, SECCOMP_USER_NOTIF_FLAG_CONTINUE, SyscallTarget, is_transient_tracee_io_err,
+    notification_arch_valid, reopen_held_terminal, target_from_notification_with_scratch,
 };
 use tracing::{debug, info, warn};
 
@@ -26,6 +26,7 @@ fn respond_continue(pending: PendingNotif) {
 pub async fn dispatch_notification_with_mode(
     shared: &super::Shared,
     client: &mut PersistentPolicyClient,
+    scratch: &mut PathScratch,
     received: Received,
 ) -> bool {
     let Received { notif, pending } = received;
@@ -41,11 +42,12 @@ pub async fn dispatch_notification_with_mode(
 
     // Proxy mode bypasses every INET target whatever its scheme (see
     // `NetworkOwnership::syscall_gate_skips`), so skip the socket type lookup.
-    let target = match target_from_notification_with(
+    let target = match target_from_notification_with_scratch(
         &shared.resolver,
         &notif,
         !shared.network_policy.ownership.proxy_mode,
         shared.creation,
+        scratch,
     ) {
         Ok(Some(target)) => target,
         Ok(None) => {
@@ -122,7 +124,7 @@ pub async fn dispatch_notification_with_mode(
             // decision; see `reopen_held_terminal`.
             if let ResourceCapture::Device(device) = &target.capture
                 && let Some(fd) =
-                    reopen_held_terminal(&shared.resolver, notif.pid, &target.path, device)
+                    reopen_held_terminal(&shared.resolver, notif.pid, target.as_path(), device)
             {
                 let cloexec = device.flags & libc::O_CLOEXEC != 0;
                 if let Err(AddfdFailure { error, pending }) =
@@ -144,7 +146,7 @@ pub async fn dispatch_notification_with_mode(
                     {
                         let errno = err.raw_os_error().unwrap_or(libc::EACCES);
                         if matches!(target.capture, ResourceCapture::Device(_)) {
-                            info!(error = %err, errno, path = %target.path.display(), pid = notif.pid, "device open emulation failed in syscall broker before fanotify");
+                            info!(error = %err, errno, path = %target.as_path().display(), pid = notif.pid, "device open emulation failed in syscall broker before fanotify");
                         } else {
                             debug!(error = %err, errno, target = ?target, "resource emulation failed");
                         }
@@ -185,7 +187,7 @@ pub async fn dispatch_notification_with_mode(
                     {
                         Ok(reply) if reply.verdict.allowed => {}
                         Ok(reply) => {
-                            info!(path = %reply.path.display(), access = ?reply.access, source = ?reply.verdict.source, error = ?reply.error, "filesystem syscall denied by policy");
+                            info!(path = %check.path.display(), access = ?check.access, source = ?reply.verdict.source, error = ?reply.error, "filesystem syscall denied by policy");
                             respond_errno(pending, libc::EACCES);
                             return true;
                         }

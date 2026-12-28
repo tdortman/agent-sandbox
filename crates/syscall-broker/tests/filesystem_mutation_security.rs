@@ -27,7 +27,7 @@ fn unlink_checks(path: &str) -> Vec<FilesystemCheck> {
         panic!("expected filesystem mutation target");
     };
 
-    checks
+    checks.as_slice().to_vec()
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

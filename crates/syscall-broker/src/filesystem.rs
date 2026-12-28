@@ -21,12 +21,12 @@ use std::{
     sync::OnceLock,
 };
 
-use agent_sandbox_core::{FileAccess, policy::FilesystemCheck};
+use agent_sandbox_core::{FileAccess, InlineBuf, policy::FilesystemCheck};
 use agent_sandbox_syscall::policy::nr;
-use agent_sandbox_sysutil::read_tracee_path;
+use agent_sandbox_sysutil::{PATH_MAX, read_tracee_bytes_into, read_tracee_path_into_with};
 
 use crate::{
-    SeccompNotif, SyscallTarget, arg_u32,
+    PathScratch, SeccompNotif, SyscallTarget, arg_u32,
     capture::{OpenHow, at_fdcwd_arg},
     errno_err, errno_target,
     pinning::{DirBase, Entry, Resolver, Start},
@@ -65,7 +65,7 @@ pub enum FilesystemMutation {
     /// Create a symbolic link.
     Symlink {
         /// Link target bytes.
-        target: Vec<u8>,
+        target: InlineBuf<256>,
         /// Link entry.
         link: Entry,
     },
@@ -133,19 +133,56 @@ impl FilesystemMutation {
     }
 }
 
+/// Zero, one, or two filesystem checks stored inline without heap allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesystemChecks {
+    /// No path checks required.
+    Empty,
+    /// Single path check.
+    One([FilesystemCheck; 1]),
+    /// Two path checks.
+    Two([FilesystemCheck; 2]),
+}
+
+impl FilesystemChecks {
+    /// Borrow the checks as a slice.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[FilesystemCheck] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one.as_slice(),
+            Self::Two(two) => two.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for FilesystemChecks {
+    type Target = [FilesystemCheck];
+
+    fn deref(&self) -> &[FilesystemCheck] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a FilesystemChecks {
+    type IntoIter = std::slice::Iter<'a, FilesystemCheck>;
+    type Item = &'a FilesystemCheck;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// Filesystem mutation target from a sandboxed syscall.
 #[derive(Debug)]
 pub struct FilesystemTarget {
     /// Path/access pairs to check against policyd's filesystem policy.
-    pub checks: Vec<FilesystemCheck>,
+    pub checks: FilesystemChecks,
     /// Immutable syscall operation captured at classification time.
     pub operation: FilesystemMutation,
 }
 
-pub const fn target_with(
-    checks: Vec<FilesystemCheck>,
-    operation: FilesystemMutation,
-) -> SyscallTarget {
+pub const fn target_with(checks: FilesystemChecks, operation: FilesystemMutation) -> SyscallTarget {
     SyscallTarget::Filesystem(FilesystemTarget { checks, operation })
 }
 
@@ -156,17 +193,44 @@ fn check(path: &Path, access: FileAccess) -> FilesystemCheck {
     }
 }
 
-/// The checks of a mutation of `entries`. None when one of them is `.`, `..`
-/// or `/`: the kernel refuses the whole operation.
-fn entry_checks<const N: usize>(entries: [&Entry; N], access: FileAccess) -> Vec<FilesystemCheck> {
-    if !entries.iter().all(|entry| entry.names_entry()) {
-        return Vec::new();
+/// The check of a mutation of `entry`, or empty for `.`, `..` or `/`.
+fn entry_check(entry: &Entry, access: FileAccess) -> FilesystemChecks {
+    if !entry.names_entry() {
+        return FilesystemChecks::Empty;
     }
-    entries.map(|entry| check(&entry.path, access)).into()
+    FilesystemChecks::One([check(entry.as_path(), access)])
 }
 
-fn read_name(notif: &SeccompNotif, ptr: u64) -> io::Result<Vec<u8>> {
-    let raw = read_tracee_path(notif.pid, ptr)?;
+/// The checks of a mutation of `first` and `second`, or empty when either is
+/// `.`, `..` or `/`.
+fn entry_pair_checks(first: &Entry, second: &Entry, access: FileAccess) -> FilesystemChecks {
+    if !first.names_entry() || !second.names_entry() {
+        return FilesystemChecks::Empty;
+    }
+    FilesystemChecks::Two([
+        check(first.as_path(), access),
+        check(second.as_path(), access),
+    ])
+}
+
+fn read_tracee_path_into<'a>(
+    notif: &SeccompNotif,
+    ptr: u64,
+    buf: &'a mut [u8; PATH_MAX],
+) -> io::Result<&'a [u8]> {
+    read_tracee_path_into_with(
+        |addr, dst| read_tracee_bytes_into(notif.pid, addr, dst),
+        ptr,
+        buf,
+    )
+}
+
+fn read_name_into<'a>(
+    notif: &SeccompNotif,
+    ptr: u64,
+    buf: &'a mut [u8; PATH_MAX],
+) -> io::Result<&'a [u8]> {
+    let raw = read_tracee_path_into(notif, ptr, buf)?;
     if raw.is_empty() {
         return Err(errno_err(libc::ENOENT));
     }
@@ -178,19 +242,35 @@ fn capture_entry(
     notif: &SeccompNotif,
     dirfd: u64,
     ptr: u64,
+    scratch: &mut PathScratch,
 ) -> io::Result<Entry> {
-    let raw = read_name(notif, ptr)?;
-    let start = Start::of_syscall(dirfd, &raw)?;
-    resolver.entry(notif.pid, start, raw, 0)
+    let raw = read_name_into(notif, ptr, &mut scratch.raw_a)?;
+    let start = Start::of_syscall(dirfd, raw)?;
+    resolver.entry_with_scratch(
+        notif.pid,
+        start,
+        raw,
+        0,
+        &mut scratch.link_buf,
+        &mut scratch.proc_buf,
+        &mut scratch.walk_a,
+        &mut scratch.walk_b,
+    )
 }
 
 /// Policy path for a pinned file: the resolved path its procfs link names.
-fn pinned_check_path(resolver: &Resolver, fd: &OwnedFd) -> io::Result<PathBuf> {
-    let path = resolver.fd_link(fd.as_fd())?;
-    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
-        return Ok(resolver.normalize_path(&path));
-    }
-    Ok(path)
+fn pinned_check_path(
+    resolver: &Resolver,
+    fd: &OwnedFd,
+    link_buf: &mut [u8; PATH_MAX],
+) -> io::Result<PathBuf> {
+    resolver.with_fd_link(fd.as_fd(), link_buf, |path| {
+        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
+            resolver.normalize_path(path)
+        } else {
+            path.to_path_buf()
+        }
+    })
 }
 
 /// `link` and `linkat`: `dirfds` and `names` are the source and the
@@ -201,51 +281,77 @@ fn link_target(
     [old_dirfd, old_ptr]: [u64; 2],
     [new_dirfd, new_ptr]: [u64; 2],
     flags: u32,
+    scratch: &mut PathScratch,
 ) -> io::Result<SyscallTarget> {
     let follow = libc::AT_SYMLINK_FOLLOW.cast_unsigned();
     let empty_path = libc::AT_EMPTY_PATH.cast_unsigned();
     if flags & !(follow | empty_path) != 0 {
         return Err(errno_err(libc::EINVAL));
     }
-    let raw = read_tracee_path(notif.pid, old_ptr)?;
+    let raw = read_tracee_path_into(notif, old_ptr, &mut scratch.raw_a)?;
     let source = if raw.is_empty() {
         if flags & empty_path == 0 {
             return Err(errno_err(libc::ENOENT));
         }
         Some(resolver.pin_dir(notif.pid, DirBase::from_arg(old_dirfd)?)?)
     } else if flags & follow != 0 {
-        let start = Start::of_syscall(old_dirfd, &raw)?;
-        Some(resolver.resolve(notif.pid, start, &raw, false)?.fd)
+        let start = Start::of_syscall(old_dirfd, raw)?;
+        Some(
+            resolver
+                .resolve_with_scratch(
+                    notif.pid,
+                    start,
+                    raw,
+                    false,
+                    &mut scratch.link_buf,
+                    &mut scratch.proc_buf,
+                    &mut scratch.walk_a,
+                    &mut scratch.walk_b,
+                )?
+                .fd,
+        )
     } else {
         None
     };
     let Some(fd) = source else {
-        let start = Start::of_syscall(old_dirfd, &raw)?;
-        let old = resolver.entry(notif.pid, start, raw, 0)?;
-        let new = capture_entry(resolver, notif, new_dirfd, new_ptr)?;
+        let start = Start::of_syscall(old_dirfd, raw)?;
+        let old = resolver.entry_with_scratch(
+            notif.pid,
+            start,
+            raw,
+            0,
+            &mut scratch.link_buf,
+            &mut scratch.proc_buf,
+            &mut scratch.walk_a,
+            &mut scratch.walk_b,
+        )?;
+        let new = capture_entry(resolver, notif, new_dirfd, new_ptr, scratch)?;
         return Ok(target_with(
-            entry_checks([&old, &new], FileAccess::ReadWrite),
+            entry_pair_checks(&old, &new, FileAccess::ReadWrite),
             FilesystemMutation::Link { old, new, flags },
         ));
     };
     // An `O_TMPFILE` object has no directory entry yet: the kernel names it
     // `#<inode> (deleted)` under its backing directory, which the path rules
     // of that directory cover.
-    let source = resolver.fd_link(fd.as_fd())?;
-    if !source.is_absolute() {
-        return Err(errno_err(libc::EXDEV));
-    }
-    let new = capture_entry(resolver, notif, new_dirfd, new_ptr)?;
+    let source = resolver.with_fd_link(fd.as_fd(), &mut scratch.link_buf, |path| {
+        if path.is_absolute() {
+            Ok(path.to_path_buf())
+        } else {
+            Err(errno_err(libc::EXDEV))
+        }
+    })??;
+    let new = capture_entry(resolver, notif, new_dirfd, new_ptr, scratch)?;
     let checks = if new.names_entry() {
-        vec![
+        FilesystemChecks::Two([
             FilesystemCheck {
                 path: source,
                 access: FileAccess::ReadWrite,
             },
-            check(&new.path, FileAccess::ReadWrite),
-        ]
+            check(new.as_path(), FileAccess::ReadWrite),
+        ])
     } else {
-        Vec::new()
+        FilesystemChecks::Empty
     };
     Ok(target_with(checks, FilesystemMutation::LinkFd { fd, new }))
 }
@@ -256,29 +362,41 @@ fn symlink_target(
     target_ptr: u64,
     link_dirfd: u64,
     link_ptr: u64,
+    scratch: &mut PathScratch,
 ) -> io::Result<SyscallTarget> {
-    let target = read_tracee_path(notif.pid, target_ptr)?;
-    let link = capture_entry(resolver, notif, link_dirfd, link_ptr)?;
+    let raw = read_tracee_path_into(notif, target_ptr, &mut scratch.raw_a)?;
+    let target = InlineBuf::<256>::from_slice(raw);
+    let link = capture_entry(resolver, notif, link_dirfd, link_ptr, scratch)?;
     // A relative target is read from the link's own directory.
     let checks = if link.names_entry() {
         let start = Start::Pinned(link.dir.as_fd());
-        let target_path = match resolver.resolve(notif.pid, start, &target, false) {
-            Ok(pinned) if pinned.link.is_absolute() => pinned.link,
+        let target_path = match resolver.resolve_with_scratch(
+            notif.pid,
+            start,
+            &target,
+            false,
+            &mut scratch.link_buf,
+            &mut scratch.proc_buf,
+            &mut scratch.walk_a,
+            &mut scratch.walk_b,
+        ) {
+            Ok(pinned) if pinned.link_path().is_absolute() => pinned.link_path().to_path_buf(),
             _ => {
                 let name = Path::new(OsStr::from_bytes(&target));
-                let parent = link.path.parent().unwrap_or(&link.path);
+                let link_path = link.as_path();
+                let parent = link_path.parent().unwrap_or(link_path);
                 resolver.normalize_path(&parent.join(name))
             }
         };
-        vec![
+        FilesystemChecks::Two([
             FilesystemCheck {
                 path: target_path,
                 access: FileAccess::Read,
             },
-            check(&link.path, FileAccess::Write),
-        ]
+            check(link.as_path(), FileAccess::Write),
+        ])
     } else {
-        Vec::new()
+        FilesystemChecks::Empty
     };
     Ok(target_with(checks, FilesystemMutation::Symlink {
         target,
@@ -333,6 +451,7 @@ fn is_anonymous_memory_file(fd: &OwnedFd) -> io::Result<bool> {
 pub fn target_from_filesystem_mutation(
     resolver: &Resolver,
     notif: &SeccompNotif,
+    scratch: &mut PathScratch,
 ) -> Option<SyscallTarget> {
     let a = notif.data.args;
     let cwd = at_fdcwd_arg();
@@ -352,19 +471,20 @@ pub fn target_from_filesystem_mutation(
             };
             (|| {
                 let flags = arg_u32(raw_flags)?;
-                let old = capture_entry(resolver, notif, old_dir, old_ptr)?;
-                let new = capture_entry(resolver, notif, new_dir, new_ptr)?;
+                let old = capture_entry(resolver, notif, old_dir, old_ptr, scratch)?;
+                let new = capture_entry(resolver, notif, new_dir, new_ptr, scratch)?;
                 Ok(target_with(
-                    entry_checks([&old, &new], FileAccess::ReadWrite),
+                    entry_pair_checks(&old, &new, FileAccess::ReadWrite),
                     FilesystemMutation::Rename { old, new, flags },
                 ))
             })()
         }
-        nr::LINK => link_target(resolver, notif, [cwd, a[0]], [cwd, a[1]], 0),
-        nr::LINKAT => arg_u32(a[4])
-            .and_then(|flags| link_target(resolver, notif, [a[0], a[1]], [a[2], a[3]], flags)),
-        nr::SYMLINK => symlink_target(resolver, notif, a[0], cwd, a[1]),
-        nr::SYMLINKAT => symlink_target(resolver, notif, a[0], a[1], a[2]),
+        nr::LINK => link_target(resolver, notif, [cwd, a[0]], [cwd, a[1]], 0, scratch),
+        nr::LINKAT => arg_u32(a[4]).and_then(|flags| {
+            link_target(resolver, notif, [a[0], a[1]], [a[2], a[3]], flags, scratch)
+        }),
+        nr::SYMLINK => symlink_target(resolver, notif, a[0], cwd, a[1], scratch),
+        nr::SYMLINKAT => symlink_target(resolver, notif, a[0], a[1], a[2], scratch),
         nr::UNLINK | nr::UNLINKAT | nr::RMDIR => {
             let (dir, ptr, raw_flags) = match nr {
                 nr::UNLINK => (cwd, a[0], 0),
@@ -373,23 +493,34 @@ pub fn target_from_filesystem_mutation(
             };
             (|| {
                 let flags = arg_u32(raw_flags)?;
-                let entry = capture_entry(resolver, notif, dir, ptr)?;
+                let entry = capture_entry(resolver, notif, dir, ptr, scratch)?;
                 Ok(target_with(
-                    entry_checks([&entry], FileAccess::Write),
+                    entry_check(&entry, FileAccess::Write),
                     FilesystemMutation::Unlink { entry, flags },
                 ))
             })()
         }
         nr::TRUNCATE => (|| {
             let len = i64::try_from(a[1]).map_err(|_| errno_err(libc::EOVERFLOW))?;
-            let raw = read_name(notif, a[0])?;
-            let start = Start::of_syscall(cwd, &raw)?;
-            let file = resolver.resolve(notif.pid, start, &raw, false)?.fd;
+            let raw = read_name_into(notif, a[0], &mut scratch.raw_a)?;
+            let start = Start::of_syscall(cwd, raw)?;
+            let file = resolver
+                .resolve_with_scratch(
+                    notif.pid,
+                    start,
+                    raw,
+                    false,
+                    &mut scratch.link_buf,
+                    &mut scratch.proc_buf,
+                    &mut scratch.walk_a,
+                    &mut scratch.walk_b,
+                )?
+                .fd;
             Ok(target_with(
-                vec![FilesystemCheck {
-                    path: pinned_check_path(resolver, &file)?,
+                FilesystemChecks::One([FilesystemCheck {
+                    path: pinned_check_path(resolver, &file, &mut scratch.link_buf)?,
                     access: FileAccess::Write,
-                }],
+                }]),
                 FilesystemMutation::Truncate { file, len },
             ))
         })(),
@@ -402,12 +533,12 @@ pub fn target_from_filesystem_mutation(
             // Anonymous memory has no pathname authority; keep the duplicate so
             // an fd-table swap cannot redirect the unchecked operation.
             let checks = if is_anonymous_memory_file(&fd)? {
-                Vec::new()
+                FilesystemChecks::Empty
             } else {
-                vec![FilesystemCheck {
-                    path: pinned_check_path(resolver, &fd)?,
+                FilesystemChecks::One([FilesystemCheck {
+                    path: pinned_check_path(resolver, &fd, &mut scratch.link_buf)?,
                     access: FileAccess::Write,
-                }]
+                }])
             };
             Ok(target_with(checks, FilesystemMutation::Ftruncate {
                 fd,
@@ -422,9 +553,9 @@ pub fn target_from_filesystem_mutation(
             };
             (|| {
                 let mode = arg_u32(raw_mode)?;
-                let entry = capture_entry(resolver, notif, dir, ptr)?;
+                let entry = capture_entry(resolver, notif, dir, ptr, scratch)?;
                 Ok(target_with(
-                    entry_checks([&entry], FileAccess::Write),
+                    entry_check(&entry, FileAccess::Write),
                     FilesystemMutation::Mkdir { entry, mode },
                 ))
             })()
@@ -435,9 +566,9 @@ pub fn target_from_filesystem_mutation(
             } else {
                 (a[0], a[1], u32::try_from(a[2]).unwrap_or(0), a[3])
             };
-            capture_entry(resolver, notif, dir, ptr).map(|entry| {
+            capture_entry(resolver, notif, dir, ptr, scratch).map(|entry| {
                 target_with(
-                    entry_checks([&entry], FileAccess::Write),
+                    entry_check(&entry, FileAccess::Write),
                     FilesystemMutation::Mknod {
                         entry,
                         mode,

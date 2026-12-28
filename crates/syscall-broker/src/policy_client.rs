@@ -109,7 +109,7 @@ impl PersistentPolicyClient {
     ) -> io::Result<ResourceCheckReply> {
         let req = RpcRequest::CheckResource {
             kind: target.kind(),
-            path: Cow::Borrowed(&target.path),
+            path: Cow::Borrowed(target.as_path()),
             access: target.access,
             ctx: request_context(&self.paths, pid, sandbox_session_id),
         };

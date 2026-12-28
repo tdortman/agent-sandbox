@@ -7,8 +7,9 @@
 
 use std::io;
 
+use agent_sandbox_core::InlineBuf;
 use agent_sandbox_syscall::policy::nr;
-use agent_sandbox_sysutil::{read_tracee_bytes, read_tracee_path_with};
+use agent_sandbox_sysutil::{read_tracee_bytes_into, read_tracee_path_into_with};
 
 use crate::{SeccompNotif, errno_err};
 
@@ -107,7 +108,7 @@ pub struct OpenArgs {
 #[derive(Debug)]
 pub struct OpenCapture {
     /// Pathname without its terminator.
-    pub path: Vec<u8>,
+    pub path: InlineBuf<256>,
     /// Raw `dirfd` argument; `AT_FDCWD` for `open` and `creat`.
     pub dirfd: u64,
     /// Flags, mode and resolve flags the open requested.
@@ -168,22 +169,24 @@ impl OpenArgs {
     /// Returns the tracee read error, `ENAMETOOLONG` for an unterminated
     /// pathname, or `EINVAL` for flags outside `int`.
     pub fn capture(&self, pid: u32) -> io::Result<Option<OpenCapture>> {
-        self.capture_with(|addr, len| read_tracee_bytes(pid, addr, len))
-    }
-
-    /// [`Self::capture`] over an explicit tracee memory reader.
-    pub fn capture_with<R>(&self, mut read: R) -> io::Result<Option<OpenCapture>>
-    where
-        R: FnMut(u64, usize) -> io::Result<Vec<u8>>,
-    {
         if self.path_ptr == 0 {
             return Ok(None);
         }
-        let path = read_tracee_path_with(&mut read, self.path_ptr)?;
+        let mut buf = [0_u8; agent_sandbox_sysutil::PATH_MAX];
+        let path_slice = read_tracee_path_into_with(
+            |addr, dst| read_tracee_bytes_into(pid, addr, dst),
+            self.path_ptr,
+            &mut buf,
+        )?;
+        let path = InlineBuf::<256>::from_slice(path_slice);
         let how = match self.how {
             HowSource::Registers(how) => how,
             HowSource::Pointer(0) => return Err(errno_err(libc::EFAULT)),
-            HowSource::Pointer(ptr) => OpenHow::parse(&read(ptr, OPEN_HOW_SIZE)?)?,
+            HowSource::Pointer(ptr) => {
+                let mut raw = [0_u8; OPEN_HOW_SIZE];
+                let len = read_tracee_bytes_into(pid, ptr, &mut raw)?;
+                OpenHow::parse(&raw[..len])?
+            }
         };
         Ok(Some(OpenCapture {
             path,
@@ -194,12 +197,22 @@ impl OpenArgs {
 }
 
 /// A sockaddr captured from the tracee.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Sockaddr {
     /// Bytes read, at most [`SOCKADDR_CAPTURE`].
-    pub bytes: Vec<u8>,
+    pub bytes: [u8; SOCKADDR_CAPTURE],
+    /// Number of valid bytes in `bytes`.
+    pub filled: usize,
     /// Length the tracee claimed.
     pub len: usize,
+}
+
+impl Sockaddr {
+    /// The captured bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.filled]
+    }
 }
 
 /// Read the sockaddr at `addr`. `None` for a null pointer or zero length.
@@ -211,10 +224,9 @@ pub fn read_sockaddr(pid: u32, addr: u64, len: u64) -> io::Result<Option<Sockadd
     if addr == 0 || len == 0 {
         return Ok(None);
     }
-    Ok(Some(Sockaddr {
-        bytes: read_tracee_bytes(pid, addr, len.min(SOCKADDR_CAPTURE))?,
-        len,
-    }))
+    let mut bytes = [0_u8; SOCKADDR_CAPTURE];
+    let filled = read_tracee_bytes_into(pid, addr, &mut bytes[..len.min(SOCKADDR_CAPTURE)])?;
+    Ok(Some(Sockaddr { bytes, filled, len }))
 }
 
 /// The `struct msghdr` fields the broker uses, copied from the tracee.
@@ -277,10 +289,9 @@ pub fn capture_sendmsg(pid: u32, msg: u64) -> io::Result<Option<Destination>> {
     if msg == 0 {
         return Ok(None);
     }
-    read_destination(
-        pid,
-        Msghdr::parse(&read_tracee_bytes(pid, msg, MSGHDR_LEN)?)?,
-    )
+    let mut header = [0_u8; MSGHDR_LEN];
+    let filled = read_tracee_bytes_into(pid, msg, &mut header)?;
+    read_destination(pid, Msghdr::parse(&header[..filled])?)
 }
 
 /// The destinations of a `sendmmsg` batch.
@@ -300,23 +311,32 @@ pub enum Batch {
 /// # Errors
 /// Returns the tracee read error, or `EFAULT` for a header cut short.
 pub fn capture_sendmmsg(pid: u32, msgvec: u64, vlen: usize) -> io::Result<Batch> {
+    const CHUNK_HEADERS: usize = 16;
     let mut first: Option<Destination> = None;
     let count = vlen.min(BATCH_LIMIT);
-    // One read for every header; a vector cut short by unmapped memory leaves
-    // the missing headers empty, which `Msghdr::parse` rejects with `EFAULT`.
-    let headers = read_tracee_bytes(pid, msgvec, count * MMSGHDR_LEN)?;
-    for index in 0..count {
-        let entry = headers.chunks(MMSGHDR_LEN).nth(index).unwrap_or_default();
-        let Some(destination) = read_destination(pid, Msghdr::parse(entry)?)? else {
-            continue;
-        };
-        match &first {
-            None => first = Some(destination),
-            Some(first) if first.sockaddr.bytes != destination.sockaddr.bytes => {
-                return Ok(Batch::Conflicting);
+    let mut buf = [0_u8; CHUNK_HEADERS * MMSGHDR_LEN];
+    let mut done = 0_usize;
+    while done < count {
+        let chunk_count = (count - done).min(CHUNK_HEADERS);
+        let chunk_bytes = chunk_count * MMSGHDR_LEN;
+        let offset = u64::try_from(done * MMSGHDR_LEN).unwrap_or(u64::MAX);
+        let filled =
+            read_tracee_bytes_into(pid, msgvec.saturating_add(offset), &mut buf[..chunk_bytes])?;
+        let headers = &buf[..filled];
+        for index in 0..chunk_count {
+            let entry = headers.chunks(MMSGHDR_LEN).nth(index).unwrap_or_default();
+            let Some(destination) = read_destination(pid, Msghdr::parse(entry)?)? else {
+                continue;
+            };
+            match &first {
+                None => first = Some(destination),
+                Some(first) if first.sockaddr.as_bytes() != destination.sockaddr.as_bytes() => {
+                    return Ok(Batch::Conflicting);
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
+        done += chunk_count;
     }
     Ok(first.map_or(Batch::Unaddressed, Batch::Single))
 }

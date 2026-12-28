@@ -14,7 +14,7 @@ use std::{
     os::{
         fd::{AsFd, OwnedFd},
         unix::{
-            ffi::OsStringExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::{FileTypeExt, MetadataExt},
         },
     },
@@ -22,15 +22,16 @@ use std::{
 };
 
 use agent_sandbox_core::{
-    DeviceAccess, ResourceAccess, open_flags_to_file_access, policy::FilesystemCheck,
+    DeviceAccess, InlineBuf, ResourceAccess, open_flags_to_file_access, policy::FilesystemCheck,
 };
 use agent_sandbox_syscall::{floor::FileCreation, policy::nr};
+use agent_sandbox_sysutil::readlinkat_into;
 use nix::{errno::Errno, fcntl::AtFlags};
 
 use crate::{
-    DeviceCapture, ResourceCapture, ResourceTarget, SeccompNotif, SyscallTarget,
+    DeviceCapture, PathScratch, ResourceCapture, ResourceTarget, SeccompNotif, SyscallTarget,
     capture::{OPEN_HOW_SIZE, OpenArgs, OpenCapture, OpenHow},
-    filesystem::{FilesystemMutation, target_with},
+    filesystem::{FilesystemChecks, FilesystemMutation, target_with},
     pinning::{DirBase, Entry, MAX_LINKS, PinScope, RESOLVE_IN_ROOT, Resolver, Start, is_procfs},
 };
 
@@ -62,6 +63,7 @@ pub fn target_from_open(
     resolver: &Resolver,
     notif: &SeccompNotif,
     creation: FileCreation,
+    scratch: &mut PathScratch,
 ) -> Option<SyscallTarget> {
     let args = OpenArgs::from_notification(notif)?;
     if args.proves_not_a_device() {
@@ -73,7 +75,9 @@ pub fn target_from_open(
         return None;
     }
     match args.capture(notif.pid) {
-        Ok(Some(capture)) => classify_open(resolver, notif.pid, &capture, openat2, creation),
+        Ok(Some(capture)) => {
+            classify_open_with_scratch(resolver, notif.pid, &capture, openat2, creation, scratch)
+        }
         Err(err) if err.raw_os_error() == Some(libc::ENAMETOOLONG) => {
             Some(SyscallTarget::Errno(libc::ENAMETOOLONG))
         }
@@ -82,6 +86,10 @@ pub fn target_from_open(
 }
 
 /// How an `O_CREAT` open proceeds.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "short-lived stack return value; boxing would heap-allocate on every creating open"
+)]
 enum CreatingOpen {
     /// The classification is final; `None` continues the syscall.
     Settled(Option<SyscallTarget>),
@@ -101,6 +109,7 @@ fn classify_creating_open(
     pid: u32,
     capture: &OpenCapture,
     openat2: bool,
+    scratch: &mut PathScratch,
 ) -> io::Result<CreatingOpen> {
     let how = capture.how;
     if capture.path.is_empty() {
@@ -111,7 +120,16 @@ fn classify_creating_open(
     } else {
         Start::Tracee(DirBase::from_arg(capture.dirfd)?)
     };
-    let mut entry = resolver.entry(pid, start, capture.path.clone(), how.resolve)?;
+    let mut entry = resolver.entry_with_scratch(
+        pid,
+        start,
+        &capture.path,
+        how.resolve,
+        &mut scratch.link_buf,
+        &mut scratch.proc_buf,
+        &mut scratch.walk_a,
+        &mut scratch.walk_b,
+    )?;
     for _ in 0..=MAX_LINKS {
         // The kernel answers `EISDIR` for `.`, `..` and a trailing slash.
         if !entry.names_entry() || entry.name.ends_with(b"/") {
@@ -140,8 +158,35 @@ fn classify_creating_open(
                 if how.resolve != 0 || is_procfs(&entry.dir)? {
                     return Ok(CreatingOpen::Device);
                 }
-                let target = nix::fcntl::readlinkat(&entry.dir, entry.component())?.into_vec();
-                entry = resolver.entry(pid, Start::Pinned(entry.dir.as_fd()), target, 0)?;
+                let next = if let Some(len) = readlinkat_into(
+                    entry.dir.as_fd(),
+                    Path::new(entry.component()),
+                    &mut scratch.raw_a,
+                )? {
+                    resolver.entry_with_scratch(
+                        pid,
+                        Start::Pinned(entry.dir.as_fd()),
+                        &scratch.raw_a[..len],
+                        0,
+                        &mut scratch.link_buf,
+                        &mut scratch.proc_buf,
+                        &mut scratch.walk_a,
+                        &mut scratch.walk_b,
+                    )?
+                } else {
+                    let target = nix::fcntl::readlinkat(&entry.dir, entry.component())?.into_vec();
+                    resolver.entry_with_scratch(
+                        pid,
+                        Start::Pinned(entry.dir.as_fd()),
+                        &target,
+                        0,
+                        &mut scratch.link_buf,
+                        &mut scratch.proc_buf,
+                        &mut scratch.walk_a,
+                        &mut scratch.walk_b,
+                    )?
+                };
+                entry = next;
             }
             libc::S_IFCHR | libc::S_IFBLK => return Ok(CreatingOpen::Device),
             _ => break,
@@ -152,7 +197,7 @@ fn classify_creating_open(
 
 fn create_target(entry: Entry, how: OpenHow, openat2: bool) -> SyscallTarget {
     let check = FilesystemCheck {
-        path: entry.path.clone(),
+        path: entry.as_path().to_path_buf(),
         access: open_flags_to_file_access(how.flags),
     };
     let operation = FilesystemMutation::Create {
@@ -160,17 +205,16 @@ fn create_target(entry: Entry, how: OpenHow, openat2: bool) -> SyscallTarget {
         how,
         openat2,
     };
-    target_with(vec![check], operation)
+    target_with(FilesystemChecks::One([check]), operation)
 }
 
-/// Classify a captured open. Everything the decision and the emulated open
-/// need comes from `capture`; the tracee is not read again.
-pub fn classify_open(
+fn classify_open_with_scratch(
     resolver: &Resolver,
     pid: u32,
     capture: &OpenCapture,
     openat2: bool,
     creation: FileCreation,
+    scratch: &mut PathScratch,
 ) -> Option<SyscallTarget> {
     let how = capture.how;
     let in_root = how.resolve & RESOLVE_IN_ROOT != 0;
@@ -179,7 +223,7 @@ pub fn classify_open(
     if !in_root
         && MOUNTED_UNGATED_DEVICES
             .iter()
-            .any(|entry| capture.path == entry.as_bytes())
+            .any(|entry| capture.path.as_slice() == entry.as_bytes())
     {
         return None;
     }
@@ -187,7 +231,7 @@ pub fn classify_open(
         && how.flags & libc::O_CREAT != 0
         && how.flags & (libc::O_PATH | libc::O_DIRECTORY) == 0
     {
-        match classify_creating_open(resolver, pid, capture, openat2) {
+        match classify_creating_open(resolver, pid, capture, openat2, scratch) {
             Ok(CreatingOpen::Device) => {}
             Ok(CreatingOpen::Settled(target)) => return target,
             // A lookup that fails here fails the kernel's open too.
@@ -205,7 +249,18 @@ pub fn classify_open(
     };
     // stat follows aliases, so definite non-devices (including ENOENT/ENOTDIR)
     // need no pin.
-    match std::fs::metadata(resolver.lookup(pid, base, name, in_root).ok()?) {
+    match resolver
+        .with_lookup(
+            pid,
+            base,
+            name,
+            in_root,
+            &mut scratch.link_buf,
+            &mut scratch.proc_buf,
+            |path| std::fs::metadata(path),
+        )
+        .ok()?
+    {
         Ok(meta) if !meta.file_type().is_block_device() && !meta.file_type().is_char_device() => {
             return None;
         }
@@ -220,14 +275,19 @@ pub fn classify_open(
             resolve: how.resolve,
         })
         .ok()?;
-    let path = resolver.fd_path(pinned.as_fd())?;
-    if !path.starts_with("/dev")
-        || agent_sandbox_syscall::floor::UNGATED_DEVICES
-            .iter()
-            .any(|entry| path == Path::new(entry))
-    {
-        return None;
-    }
+    let path = resolver.with_fd_path(pinned.as_fd(), |resolved| {
+        let resolved = resolved?;
+        if !resolved.starts_with("/dev")
+            || agent_sandbox_syscall::floor::UNGATED_DEVICES
+                .iter()
+                .any(|entry| resolved == Path::new(entry))
+        {
+            return None;
+        }
+        Some(InlineBuf::<256>::from_slice(
+            resolved.as_os_str().as_bytes(),
+        ))
+    })?;
     let file_type = nix::sys::stat::fstat(&pinned).ok()?.st_mode & libc::S_IFMT;
     if file_type != libc::S_IFCHR && file_type != libc::S_IFBLK {
         return None;
@@ -260,12 +320,15 @@ impl DeviceCapture {
     /// Returns the `open` error.
     pub fn open(&self, resolver: &Resolver, extra_flags: i32) -> io::Result<OwnedFd> {
         let flags = (self.flags | extra_flags) & !libc::O_NOFOLLOW;
-        nix::fcntl::open(
-            &resolver.self_fd(self.pinned.as_fd()),
-            nix::fcntl::OFlag::from_bits_truncate(flags),
-            nix::sys::stat::Mode::from_bits_truncate(self.mode),
-        )
-        .map_err(io::Error::from)
+        resolver
+            .with_self_fd(self.pinned.as_fd(), |path| {
+                nix::fcntl::open(
+                    path,
+                    nix::fcntl::OFlag::from_bits_truncate(flags),
+                    nix::sys::stat::Mode::from_bits_truncate(self.mode),
+                )
+            })
+            .map_err(io::Error::from)
     }
 }
 
@@ -318,7 +381,7 @@ pub fn reopen_held_terminal(
     };
     let opened = resolver.tracee_fds(pid).ok()?.find_map(|held| {
         if held.link == path {
-            let meta = std::fs::metadata(resolver.tracee_fd(pid, held.fd)).ok()?;
+            let meta = resolver.tracee_fd_metadata(pid, held.fd).ok()?;
             (FileIdentity::from_meta(&meta) == wanted).then(|| {
                 device
                     .open(resolver, libc::O_NOCTTY)
@@ -328,14 +391,7 @@ pub fn reopen_held_terminal(
         } else if held.link == Path::new("/dev/ptmx") || held.link == Path::new("/dev/pts/ptmx") {
             // Checking the index first keeps TIOCGPTPEER off unrelated
             // controllers, whose terminals would see an extra open and close.
-            let held_index = resolver
-                .tracee_fdinfo(pid, held.fd)
-                .ok()?
-                .lines()
-                .find_map(|line| line.strip_prefix("tty-index:"))?
-                .trim()
-                .parse::<u32>()
-                .ok()?;
+            let held_index = resolver.tracee_tty_index(pid, held.fd).ok()??;
             if held_index != index {
                 return None;
             }

@@ -17,12 +17,12 @@ mod pinning;
 mod policy_client;
 mod socket;
 
-use std::{io, net::SocketAddr, os::fd::OwnedFd, path::PathBuf};
+use std::{io, net::SocketAddr, os::fd::OwnedFd};
 
-use agent_sandbox_core::{FlowProtocol, ResourceAccess, ResourceKind};
+use agent_sandbox_core::{FlowProtocol, InlineBuf, ResourceAccess, ResourceKind};
 use agent_sandbox_syscall::{floor::FileCreation, policy::nr};
 pub use agent_sandbox_sysutil::{
-    read_tracee_bytes,
+    PATH_MAX, StackBuf, read_tracee_bytes,
     remote::{
         SECCOMP_ADDFD_FLAG_SEND, SECCOMP_IOCTL_NOTIF_ADDFD, SECCOMP_IOCTL_NOTIF_ID_VALID,
         SECCOMP_IOCTL_NOTIF_RECV, SECCOMP_IOCTL_NOTIF_SEND, SECCOMP_USER_NOTIF_FLAG_CONTINUE,
@@ -30,10 +30,40 @@ pub use agent_sandbox_sysutil::{
     },
 };
 pub use capture::{Msghdr, OpenHow};
-pub use filesystem::{FilesystemMutation, FilesystemTarget};
+pub use filesystem::{FilesystemChecks, FilesystemMutation, FilesystemTarget};
 pub use open::reopen_held_terminal;
 pub use pinning::{DirBase, Entry, PinScope, Pinned, Resolver, Start, TraceeFd};
 pub use policy_client::PersistentPolicyClient;
+
+/// Reusable per-worker scratch buffers for zero-allocation path resolution and
+/// tracee pathname reads.
+pub struct PathScratch {
+    pub(crate) raw_a: [u8; PATH_MAX],
+    pub(crate) link_buf: [u8; PATH_MAX],
+    pub(crate) walk_a: [u8; PATH_MAX],
+    pub(crate) walk_b: [u8; PATH_MAX],
+    pub(crate) proc_buf: StackBuf<PATH_MAX>,
+}
+
+impl Default for PathScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PathScratch {
+    /// Allocate a zeroed scratch buffer set on the stack or worker frame.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            raw_a: [0_u8; PATH_MAX],
+            link_buf: [0_u8; PATH_MAX],
+            walk_a: [0_u8; PATH_MAX],
+            walk_b: [0_u8; PATH_MAX],
+            proc_buf: StackBuf::new(),
+        }
+    }
+}
 
 /// Classify one seccomp notification for policy dispatch or emulation, with
 /// the filesystem mediated.
@@ -44,7 +74,8 @@ pub fn target_from_notification(
     resolver: &Resolver,
     notif: &SeccompNotif,
 ) -> io::Result<Option<SyscallTarget>> {
-    target_from_notification_with(resolver, notif, true, FileCreation::Broker)
+    let mut scratch = PathScratch::new();
+    target_from_notification_with_scratch(resolver, notif, true, FileCreation::Broker, &mut scratch)
 }
 
 /// [`target_from_notification`] with control over INET URL schemes and over
@@ -64,13 +95,28 @@ pub fn target_from_notification_with(
     resolve_scheme: bool,
     creation: FileCreation,
 ) -> io::Result<Option<SyscallTarget>> {
+    let mut scratch = PathScratch::new();
+    target_from_notification_with_scratch(resolver, notif, resolve_scheme, creation, &mut scratch)
+}
+
+/// [`target_from_notification_with`] reusing a caller-owned [`PathScratch`].
+///
+/// # Errors
+/// Returns tracee memory, descriptor, and path-resolution errors.
+pub fn target_from_notification_with_scratch(
+    resolver: &Resolver,
+    notif: &SeccompNotif,
+    resolve_scheme: bool,
+    creation: FileCreation,
+    scratch: &mut PathScratch,
+) -> io::Result<Option<SyscallTarget>> {
     match i64::from(notif.data.nr) {
         nr::SENDTO => socket::target_from_sendto(resolver, notif, resolve_scheme),
         nr::CONNECT => socket::target_from_connect(resolver, notif, resolve_scheme),
         nr::SENDMSG => socket::target_from_sendmsg(resolver, notif, resolve_scheme),
         nr::SENDMMSG => socket::target_from_sendmmsg(resolver, notif, resolve_scheme),
         nr::OPEN | nr::OPENAT | nr::OPENAT2 | nr::CREAT => {
-            Ok(open::target_from_open(resolver, notif, creation))
+            Ok(open::target_from_open(resolver, notif, creation, scratch))
         }
         // A file handle names a file without a path, so neither the path policy
         // nor the device classification can see the target. Obtaining one also
@@ -81,7 +127,9 @@ pub fn target_from_notification_with(
         | nr::IO_URING_REGISTER
         | nr::NAME_TO_HANDLE_AT
         | nr::OPEN_BY_HANDLE_AT => Ok(Some(SyscallTarget::Errno(libc::ENOSYS))),
-        _ => Ok(filesystem::target_from_filesystem_mutation(resolver, notif)),
+        _ => Ok(filesystem::target_from_filesystem_mutation(
+            resolver, notif, scratch,
+        )),
     }
 }
 
@@ -135,7 +183,7 @@ pub struct NetworkTarget {
 #[derive(Debug)]
 pub struct ResourceTarget {
     /// Canonical path of the pinned inode, or the abstract-name policy key.
-    pub path: PathBuf,
+    pub path: InlineBuf<256>,
     /// Access mode (read/write/etc.) being requested.
     pub access: ResourceAccess,
     /// Captured arguments consumed by emulation.
@@ -143,6 +191,13 @@ pub struct ResourceTarget {
 }
 
 impl ResourceTarget {
+    /// The canonical path or abstract-name key as a [`std::path::Path`].
+    #[must_use]
+    pub fn as_path(&self) -> &std::path::Path {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::path::Path::new(std::ffi::OsStr::from_bytes(self.path.as_slice()))
+    }
+
     /// Whether the target is a Unix socket path or a device node.
     #[must_use]
     pub const fn kind(&self) -> ResourceKind {
@@ -162,13 +217,43 @@ pub enum ResourceCapture {
     Device(DeviceCapture),
 }
 
+/// Inline `AF_UNIX` sockaddr buffer; `sockaddr_un` is 110 bytes and captured
+/// abstract names are at most 128 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnixAddr {
+    /// Captured sockaddr bytes.
+    pub bytes: [u8; 128],
+    /// Number of valid bytes in `bytes`.
+    pub len: usize,
+}
+
+impl UnixAddr {
+    /// The valid sockaddr bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// Number of valid bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no bytes were captured.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Captured `AF_UNIX` destination of a socket syscall.
 #[derive(Debug)]
 pub struct UnixCapture {
     /// The sockaddr the emulated syscall uses. For a filesystem socket: the
     /// captured family followed by the procfs path of `pinned`. For an
     /// abstract name: the captured bytes.
-    pub addr: Vec<u8>,
+    pub addr: UnixAddr,
     /// Socket inode pinned for a filesystem `AF_UNIX` path; `addr` names it,
     /// so it must live until emulation. `None` for abstract sockets.
     pub pinned: Option<OwnedFd>,
@@ -195,6 +280,10 @@ pub struct DeviceCapture {
 /// further work. Filesystem mutations are emulated or fail closed; they never
 /// use `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline Entry::name InlineBuf<256> avoids heap allocation per filesystem syscall"
+)]
 pub enum SyscallTarget {
     /// Network target, dispatched through the `Check` RPC.
     Network(NetworkTarget),

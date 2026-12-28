@@ -9,10 +9,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::{fd::AsFd, unix::ffi::OsStrExt},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-use agent_sandbox_core::{FlowProtocol, ResourceAccess, SocketAccess};
+use agent_sandbox_core::{FlowProtocol, InlineBuf, ResourceAccess, SocketAccess};
 
 use crate::{
     NetworkTarget, ResourceCapture, ResourceTarget, SeccompNotif, SyscallTarget, UnixCapture,
@@ -250,8 +250,8 @@ fn classify(
     access: ResourceAccess,
     msghdr: Option<Msghdr>,
 ) -> Option<SyscallTarget> {
-    let mut sockaddr = sockaddr?;
-    Some(match parse_sockaddr(&sockaddr.bytes, sockaddr.len)? {
+    let sockaddr = sockaddr?;
+    Some(match parse_sockaddr(sockaddr.as_bytes(), sockaddr.len)? {
         // Port 0 means "unspecified": skip gating here; NFQUEUE enforces
         // egress on the real destination port from the packet header.
         SockaddrTarget::Inet { port: 0, .. } => return None,
@@ -263,18 +263,20 @@ fn classify(
             address: UnixAddress::Path(path),
             raw,
         } => pinned_unix_target(resolver, notif.pid, &raw[..2], path, access, msghdr),
-        // Abstract names ride in the same PathBuf field for policyd matching.
+        // Abstract names ride in the same InlineBuf field for policyd matching.
         SockaddrTarget::Unix {
             address: UnixAddress::AbstractHex(name),
             raw,
         } => {
-            let len = raw.len();
-            sockaddr.bytes.truncate(len);
+            let len = raw.len().min(sockaddr.bytes.len());
             SyscallTarget::Resource(ResourceTarget {
-                path: PathBuf::from(name),
+                path: InlineBuf::<256>::from_slice(name.as_bytes()),
                 access,
                 capture: ResourceCapture::Unix(UnixCapture {
-                    addr: sockaddr.bytes,
+                    addr: crate::UnixAddr {
+                        bytes: sockaddr.bytes,
+                        len,
+                    },
                     pinned: None,
                     msghdr,
                 }),
@@ -298,15 +300,30 @@ fn pinned_unix_target(
         Err(err) => return errno_target(&err),
     };
     // Unlinked since the lookup: connecting by name would fail the same way.
-    let Some(path) = resolver.fd_path(pinned.as_fd()) else {
+    let Some(path) = resolver.with_fd_path(pinned.as_fd(), |resolved| {
+        resolved.map(|p| InlineBuf::<256>::from_slice(p.as_os_str().as_bytes()))
+    }) else {
         return SyscallTarget::Errno(libc::ENOENT);
     };
-    let path_fd = resolver.self_fd(pinned.as_fd());
-    let bytes = path_fd.as_os_str().as_bytes();
-    let mut addr = Vec::with_capacity(family.len() + bytes.len() + 1);
-    addr.extend_from_slice(family);
-    addr.extend_from_slice(bytes);
-    addr.push(0);
+    let mut addr = crate::UnixAddr {
+        bytes: [0_u8; 128],
+        len: 0,
+    };
+    let built = resolver.with_self_fd(pinned.as_fd(), |path_fd| {
+        let bytes = path_fd.as_os_str().as_bytes();
+        let total = family.len().saturating_add(bytes.len()).saturating_add(1);
+        if total > addr.bytes.len() {
+            return false;
+        }
+        addr.bytes[..family.len()].copy_from_slice(family);
+        addr.bytes[family.len()..family.len() + bytes.len()].copy_from_slice(bytes);
+        addr.bytes[family.len() + bytes.len()] = 0;
+        addr.len = total;
+        true
+    });
+    if !built {
+        return SyscallTarget::Errno(libc::ENAMETOOLONG);
+    }
     SyscallTarget::Resource(ResourceTarget {
         path,
         access,

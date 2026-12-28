@@ -25,7 +25,7 @@ use agent_sandbox_core::{
 };
 use agent_sandbox_syscall::{floor::FileCreation, policy::nr};
 use agent_sandbox_syscall_broker::{
-    NetworkMode, PersistentPolicyClient, Resolver, ResourceTarget, recv_notification,
+    NetworkMode, PathScratch, PersistentPolicyClient, Resolver, ResourceTarget, recv_notification,
 };
 use agent_sandbox_sysutil::set_raw_fd_nonblocking;
 use clap::Parser;
@@ -289,6 +289,7 @@ fn serve(shared: &Arc<Shared>, extra: bool) -> std::io::Result<()> {
         .enable_all()
         .build()?;
     let mut policy_client = PersistentPolicyClient::new_trusted(shared.policy_socket.clone());
+    let mut scratch = PathScratch::new();
     shared.receiving.fetch_add(1, Ordering::AcqRel);
     loop {
         // Don't SIGCONT the child until the broker is inside its notification
@@ -350,6 +351,7 @@ fn serve(shared: &Arc<Shared>, extra: bool) -> std::io::Result<()> {
         let by_policyd = runtime.block_on(dispatch::dispatch_notification_with_mode(
             shared,
             &mut policy_client,
+            &mut scratch,
             received,
         ));
         STATS.count(nr, by_policyd);
@@ -451,12 +453,13 @@ fn is_policy_socket_bypass(
     if target.kind() != ResourceKind::UnixSocket {
         return false;
     }
+    let path = target.as_path();
     match (
-        InodeIdentity::from_path(&target.path),
+        InodeIdentity::from_path(path),
         InodeIdentity::from_path(policy_socket),
     ) {
         (Some(a), Some(b)) => a == b,
         // Fall back to canonical path comparison if either stat fails.
-        _ => resolver.normalize_path(&target.path) == resolver.normalize_path(policy_socket),
+        _ => resolver.normalize_path(path) == resolver.normalize_path(policy_socket),
     }
 }

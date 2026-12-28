@@ -8,7 +8,7 @@
 
 use std::{
     cell::Cell,
-    ffi::{CString, OsStr},
+    ffi::{CStr, CString, OsStr},
     io,
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
@@ -23,8 +23,8 @@ use agent_sandbox_syscall_broker::{
     read_tracee_bytes,
 };
 use agent_sandbox_sysutil::{
-    connect_raw, ftruncate, is_socket_connected, linkat, mkdirat, mknodat, renameat, sendmsg_raw,
-    sendto_raw, socket_type, symlinkat, unlinkat,
+    StackBuf, connect_raw, ftruncate, is_socket_connected, linkat, mkdirat, mknodat,
+    read_tracee_bytes_into, renameat, sendmsg_raw, sendto_raw, socket_type, symlinkat, unlinkat,
 };
 use nix::{
     errno::Errno,
@@ -140,7 +140,7 @@ fn plan_unix_socket(notif: &SeccompNotif, unix: &UnixCapture) -> io::Result<Comp
         return Ok(Completion::Errno(libc::EACCES));
     }
     let completion = match i64::from(notif.data.nr) {
-        nr::CONNECT => match connect_raw(&dup, &unix.addr) {
+        nr::CONNECT => match connect_raw(&dup, unix.addr.as_bytes()) {
             Ok(()) => Completion::Return(0),
             Err(err) => Completion::Errno(errno_of(&err)),
         },
@@ -164,8 +164,15 @@ fn plan_sendto(notif: &SeccompNotif, dup: &OwnedFd, unix: &UnixCapture) -> io::R
         return Ok(Completion::Errno(libc::E2BIG));
     }
     let flags = i32::try_from(notif.data.args[3]).unwrap_or(0);
-    let payload = read_tracee_bytes(notif.pid, notif.data.args[1], len)?;
-    Ok(match sendto_raw(dup, &payload, flags, &unix.addr) {
+    let mut stack = [0_u8; 4096];
+    let sent = if len <= stack.len() {
+        let filled = read_tracee_bytes_into(notif.pid, notif.data.args[1], &mut stack[..len])?;
+        sendto_raw(dup, &stack[..filled], flags, unix.addr.as_bytes())
+    } else {
+        let payload = read_tracee_bytes(notif.pid, notif.data.args[1], len)?;
+        sendto_raw(dup, &payload, flags, unix.addr.as_bytes())
+    };
+    Ok(match sent {
         Ok(sent) => Completion::Return(i64::try_from(sent).unwrap_or(0)),
         Err(err) => Completion::Errno(errno_of(&err)),
     })
@@ -188,41 +195,76 @@ fn plan_sendmsg(notif: &SeccompNotif, dup: &OwnedFd, unix: &UnixCapture) -> io::
     let iov_count = usize::try_from(msghdr.iov_len)
         .unwrap_or(usize::MAX)
         .min(MAX_IOVECS);
-    let vector = read_tracee_bytes(notif.pid, msghdr.iov, iov_count * IOVEC_LEN)?;
-    if vector.len() < iov_count * IOVEC_LEN {
+    let mut stack_iovs = [0_u8; 16 * IOVEC_LEN];
+    let heap_iovs;
+    let vector_bytes = iov_count * IOVEC_LEN;
+    let vector = if iov_count <= 16 {
+        let filled =
+            read_tracee_bytes_into(notif.pid, msghdr.iov, &mut stack_iovs[..vector_bytes])?;
+        &stack_iovs[..filled]
+    } else {
+        heap_iovs = read_tracee_bytes(notif.pid, msghdr.iov, vector_bytes)?;
+        heap_iovs.as_slice()
+    };
+    if vector.len() < vector_bytes {
         return Ok(Completion::Errno(libc::EINVAL));
     }
-    let mut payloads = Vec::with_capacity(iov_count);
     let mut total: usize = 0;
     for iov in vector.as_chunks::<IOVEC_LEN>().0 {
-        let (base, len) = iov.split_at(IOVEC_LEN / 2);
-        let base = u64::from_ne_bytes(base.try_into().map_err(|_| io::ErrorKind::InvalidData)?);
+        let len_bytes = &iov[IOVEC_LEN / 2..];
         let len = usize::try_from(u64::from_ne_bytes(
-            len.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+            len_bytes
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
         ))
         .unwrap_or(usize::MAX);
         total = total.saturating_add(len);
         if total > MAX_PAYLOAD {
             return Ok(Completion::Errno(libc::E2BIG));
         }
-        payloads.push(if len == 0 {
-            Vec::new()
-        } else {
-            read_tracee_bytes(notif.pid, base, len)?
-        });
     }
-    let mut iovs: Vec<libc::iovec> = payloads
-        .iter_mut()
-        .map(|buf| libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
-        })
-        .collect();
+    let mut stack_payload = [0_u8; 4096];
+    let mut heap_payload;
+    let payload: &mut [u8] = if total <= stack_payload.len() {
+        &mut stack_payload[..total]
+    } else {
+        heap_payload = vec![0_u8; total];
+        &mut heap_payload[..]
+    };
+    let mut written = 0_usize;
+    for iov in vector.as_chunks::<IOVEC_LEN>().0 {
+        let (base_bytes, len_bytes) = iov.split_at(IOVEC_LEN / 2);
+        let base = u64::from_ne_bytes(
+            base_bytes
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
+        let len = usize::try_from(u64::from_ne_bytes(
+            len_bytes
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ))
+        .unwrap_or(usize::MAX);
+        if len == 0 {
+            continue;
+        }
+        let filled = read_tracee_bytes_into(notif.pid, base, &mut payload[written..written + len])?;
+        written += filled;
+    }
+    let mut iov = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: written,
+    };
     let msg = libc::msghdr {
-        msg_name: unix.addr.as_ptr().cast::<libc::c_void>().cast_mut(),
+        msg_name: unix
+            .addr
+            .as_bytes()
+            .as_ptr()
+            .cast::<libc::c_void>()
+            .cast_mut(),
         msg_namelen: u32::try_from(unix.addr.len()).unwrap_or(u32::MAX),
-        msg_iov: iovs.as_mut_ptr(),
-        msg_iovlen: iovs.len(),
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
         msg_control: std::ptr::null_mut(),
         msg_controllen: 0,
         msg_flags: 0,
@@ -262,33 +304,39 @@ fn apply_mutation(
             how,
             openat2,
         } => return create(resolver, notif.pid, entry, *how, *openat2),
-        FilesystemMutation::Rename { old, new, flags } => renameat(
-            &old.dir,
-            &cstr(&old.name)?,
-            &new.dir,
-            &cstr(&new.name)?,
-            *flags,
-        ),
-        FilesystemMutation::Link { old, new, flags } => linkat(
-            &old.dir,
-            &cstr(&old.name)?,
-            &new.dir,
-            &cstr(&new.name)?,
-            flags.cast_signed(),
-        ),
-        FilesystemMutation::LinkFd { fd, new } => linkat(
-            AT_FDCWD,
-            &cstr(resolver.self_fd(fd.as_fd()).as_os_str().as_encoded_bytes())?,
-            &new.dir,
-            &cstr(&new.name)?,
-            libc::AT_SYMLINK_FOLLOW,
-        ),
-        FilesystemMutation::Symlink { target, link } => {
-            symlinkat(&cstr(target)?, &link.dir, &cstr(&link.name)?)
+        FilesystemMutation::Rename { old, new, flags } => with_cstr(&old.name, |old_name| {
+            with_cstr(&new.name, |new_name| {
+                renameat(&old.dir, old_name, &new.dir, new_name, *flags)
+            })
+        })??,
+        FilesystemMutation::Link { old, new, flags } => with_cstr(&old.name, |old_name| {
+            with_cstr(&new.name, |new_name| {
+                linkat(&old.dir, old_name, &new.dir, new_name, flags.cast_signed())
+            })
+        })??,
+        FilesystemMutation::LinkFd { fd, new } => {
+            resolver.with_self_fd(fd.as_fd(), |self_fd| {
+                with_cstr(self_fd.as_os_str().as_encoded_bytes(), |old_name| {
+                    with_cstr(&new.name, |new_name| {
+                        linkat(
+                            AT_FDCWD,
+                            old_name,
+                            &new.dir,
+                            new_name,
+                            libc::AT_SYMLINK_FOLLOW,
+                        )
+                    })
+                })
+            })??
         }
-        FilesystemMutation::Unlink { entry, flags } => {
-            unlinkat(&entry.dir, &cstr(&entry.name)?, flags.cast_signed())
-        }
+        FilesystemMutation::Symlink { target, link } => with_cstr(target, |target_name| {
+            with_cstr(&link.name, |link_name| {
+                symlinkat(target_name, &link.dir, link_name)
+            })
+        })??,
+        FilesystemMutation::Unlink { entry, flags } => Ok(with_cstr(&entry.name, |name| {
+            unlinkat(&entry.dir, name, flags.cast_signed())
+        })??),
         FilesystemMutation::Truncate { file, len } => {
             // Reopen the pinned `O_PATH` handle through procfs so the name is
             // never looked up again. Mirrors `truncate(2)`: regular files only.
@@ -297,35 +345,31 @@ fn apply_mutation(
                 libc::S_IFDIR => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
                 _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
             }
-            let writer = nix::fcntl::open(
-                &resolver.self_fd(file.as_fd()),
-                OFlag::O_WRONLY | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )?;
+            let writer = resolver.with_self_fd(file.as_fd(), |path| {
+                nix::fcntl::open(path, OFlag::O_WRONLY | OFlag::O_CLOEXEC, Mode::empty())
+            })?;
             ftruncate(&writer, *len as libc::off_t)
         }
         FilesystemMutation::Ftruncate { fd, len } => ftruncate(fd, *len as libc::off_t),
-        FilesystemMutation::Mkdir { entry, mode } => {
-            let name = cstr(&entry.name)?;
+        FilesystemMutation::Mkdir { entry, mode } => with_cstr(&entry.name, |name| {
             with_tracee_umask(resolver, notif.pid, || {
-                mkdirat(&entry.dir, &name, *mode as libc::mode_t)
-            })?
-        }
+                mkdirat(&entry.dir, name, *mode as libc::mode_t)
+            })
+        })??,
         FilesystemMutation::Mknod {
             entry,
             mode,
             device,
-        } => {
-            let name = cstr(&entry.name)?;
+        } => with_cstr(&entry.name, |name| {
             with_tracee_umask(resolver, notif.pid, || {
                 mknodat(
                     &entry.dir,
-                    &name,
+                    name,
                     *mode as libc::mode_t,
                     *device as libc::dev_t,
                 )
-            })?
-        }
+            })
+        })??,
     };
     Ok(match result {
         Ok(()) => Completion::Return(0),
@@ -336,8 +380,15 @@ fn apply_mutation(
     })
 }
 
-fn cstr(bytes: &[u8]) -> io::Result<CString> {
-    CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+fn with_cstr<R>(bytes: &[u8], f: impl FnOnce(&CStr) -> R) -> io::Result<R> {
+    let mut stack = StackBuf::<256>::new();
+    if stack.push_bytes(bytes)
+        && let Some(cstr) = stack.to_cstr()
+    {
+        return Ok(f(cstr));
+    }
+    let owned = CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    Ok(f(&owned))
 }
 
 /// Run a creating call under the tracee's umask, so the kernel applies it, or
@@ -404,7 +455,10 @@ fn create(
 fn remove_refused(entry: &Entry) {
     let empty = fstatat(&entry.dir, entry.component(), AtFlags::AT_SYMLINK_NOFOLLOW)
         .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_size == 0);
-    if empty && let Err(error) = cstr(&entry.name).and_then(|name| unlinkat(&entry.dir, &name, 0)) {
-        warn!(%error, path = %entry.path.display(), "removing a refused file failed");
+    if empty
+        && let Err(error) =
+            with_cstr(&entry.name, |name| unlinkat(&entry.dir, name, 0)).and_then(|res| res)
+    {
+        warn!(%error, path = %entry.as_path().display(), "removing a refused file failed");
     }
 }
