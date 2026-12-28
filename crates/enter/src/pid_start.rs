@@ -23,7 +23,7 @@ use std::{
     process,
 };
 
-use agent_sandbox_sysutil::pre_exec_fork;
+use agent_sandbox_sysutil::{StackBuf, pre_exec_fork, read_small_file_into};
 use nix::{
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
     sched::{CloneFlags, setns},
@@ -72,14 +72,27 @@ fn warn(error: &io::Error) {
 /// Put the next process id of the caller's pid namespace at a random point
 /// that leaves at least a quarter of the range before it wraps to the low ids.
 fn set_last_pid() -> io::Result<()> {
-    let max: u32 = fs::read_to_string("/proc/sys/kernel/pid_max")?
-        .trim()
-        .parse()
-        .map_err(io::Error::other)?;
+    let mut max_buf = [0_u8; 32];
+    let max: u32 = match read_small_file_into(
+        std::path::Path::new("/proc/sys/kernel/pid_max"),
+        &mut max_buf,
+    )? {
+        Some(len) => std::str::from_utf8(&max_buf[..len])
+            .map_err(io::Error::other)?
+            .trim()
+            .parse()
+            .map_err(io::Error::other)?,
+        None => fs::read_to_string("/proc/sys/kernel/pid_max")?
+            .trim()
+            .parse()
+            .map_err(io::Error::other)?,
+    };
     let mut random = [0; 4];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let start = max / 4 + u32::from_ne_bytes(random) % (max / 2).max(1);
-    fs::write("/proc/sys/kernel/ns_last_pid", start.to_string())
+    let text = StackBuf::<16>::try_fmt(format_args!("{start}"))
+        .ok_or_else(|| io::Error::other("start pid overflow"))?;
+    fs::write("/proc/sys/kernel/ns_last_pid", text.as_bytes())
 }
 
 /// Read bubblewrap's report and set the last pid of the namespace it names.
@@ -98,7 +111,9 @@ fn start_high(info: OwnedFd) -> io::Result<()> {
     else {
         return Ok(());
     };
-    let pid_namespace = File::open(format!("/proc/{pid}/ns/pid"))?;
+    let ns_path = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/ns/pid"))
+        .ok_or_else(|| io::Error::other("pid namespace path overflow"))?;
+    let pid_namespace = File::open(ns_path.as_path())?;
     let user_namespace = owner::user_namespace(&pid_namespace)?;
     setns(&user_namespace, CloneFlags::CLONE_NEWUSER)?;
     setns(&pid_namespace, CloneFlags::CLONE_NEWPID)?;

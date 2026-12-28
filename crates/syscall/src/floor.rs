@@ -85,30 +85,22 @@ pub fn restrict_self(policy_socket: &Path, creation: FileCreation) -> Result<(),
         handled |= AccessFs::MakeReg;
     }
 
-    // Landlock rules only add access, so "everything but /dev" is every other
-    // top-level entry.
-    let mut file_paths = Vec::new();
-    for entry in std::fs::read_dir("/")? {
-        let entry = entry?;
-        if entry.file_name() != "dev" {
-            file_paths.push(entry.path());
-        }
-    }
-    file_paths.extend(
-        UNGATED_DEVICES
-            .iter()
-            .chain(UNGATED_DEV_DIRS)
-            .map(PathBuf::from),
-    );
-
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(handled)?
         .scope(Scope::AbstractUnixSocket)?
         .create()?;
 
-    for path in &file_paths {
-        ruleset = add_existing(ruleset, path, files)?;
+    // Landlock rules only add access, so "everything but /dev" is every other
+    // top-level entry.
+    for entry in std::fs::read_dir("/")? {
+        let entry = entry?;
+        if entry.file_name() != "dev" {
+            ruleset = add_existing(ruleset, &entry.path(), files)?;
+        }
+    }
+    for path in UNGATED_DEVICES.iter().chain(UNGATED_DEV_DIRS) {
+        ruleset = add_existing(ruleset, Path::new(path), files)?;
     }
     ruleset = add_existing(ruleset, policy_socket, AccessFs::ResolveUnix.into())?;
 

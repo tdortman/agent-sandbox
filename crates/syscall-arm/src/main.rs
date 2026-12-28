@@ -60,8 +60,11 @@ fn cstring(bytes: &[u8]) -> CString {
     CString::new(bytes).unwrap_or_else(|_| fail(format_args!("argument contains interior NUL"), 1))
 }
 
-fn policy_socket() -> String {
-    env::var("AGENT_SANDBOX_POLICY_SOCKET").unwrap_or_else(|_| DEFAULT_POLICY_SOCKET.to_string())
+fn policy_socket() -> std::borrow::Cow<'static, str> {
+    env::var("AGENT_SANDBOX_POLICY_SOCKET").map_or(
+        std::borrow::Cow::Borrowed(DEFAULT_POLICY_SOCKET),
+        std::borrow::Cow::Owned,
+    )
 }
 
 fn install_filter(include_filesystem: bool) -> OwnedFd {
@@ -76,7 +79,7 @@ fn install_filter(include_filesystem: bool) -> OwnedFd {
     } else {
         FileCreation::Tracee
     };
-    if let Err(err) = restrict_self(policy_socket().as_ref(), creation) {
+    if let Err(err) = restrict_self(std::path::Path::new(policy_socket().as_ref()), creation) {
         fail(format_args!("Landlock floor failed: {err}"), 1);
     }
 
@@ -118,34 +121,45 @@ fn exec_command(os_args: &[OsString]) -> ! {
 }
 
 fn exec_broker(listener_fd: &impl AsRawFd, child_pid: Pid, include_filesystem: bool) -> ! {
-    let broker = cstring(b"agent-sandbox-syscall-broker");
-    let fd_arg = listener_fd.as_raw_fd().to_string();
-    let child_arg = child_pid.as_raw().to_string();
+    let broker = c"agent-sandbox-syscall-broker";
+    let fd_arg =
+        agent_sandbox_sysutil::StackBuf::<16>::try_fmt(format_args!("{}", listener_fd.as_raw_fd()))
+            .unwrap_or_else(|| fail(format_args!("listener fd out of range"), 1));
+    let child_arg =
+        agent_sandbox_sysutil::StackBuf::<16>::try_fmt(format_args!("{}", child_pid.as_raw()))
+            .unwrap_or_else(|| fail(format_args!("child pid out of range"), 1));
+    let fd_cstr = cstring(fd_arg.as_bytes());
+    let child_cstr = cstring(child_arg.as_bytes());
 
     let policy_socket = policy_socket();
+    let policy_cstr = cstring(policy_socket.as_bytes());
+    let session_env = env::var("AGENT_SANDBOX_SESSION_ID").ok();
+    let session_cstr = session_env.as_deref().map(|s| cstring(s.as_bytes()));
 
-    let mut broker_args = vec![
-        cstring(b"agent-sandbox-syscall-broker"),
-        cstring(b"--listener-fd"),
-        cstring(fd_arg.as_bytes()),
-        cstring(b"--child-pid"),
-        cstring(child_arg.as_bytes()),
-        cstring(b"--policy-socket"),
-        cstring(policy_socket.as_bytes()),
+    let mut broker_args = [
+        broker,
+        c"--listener-fd",
+        fd_cstr.as_c_str(),
+        c"--child-pid",
+        child_cstr.as_c_str(),
+        c"--policy-socket",
+        policy_cstr.as_c_str(),
+        c"",
+        c"",
+        c"",
     ];
-
-    if let Ok(session) = env::var("AGENT_SANDBOX_SESSION_ID") {
-        broker_args.push(cstring(b"--sandbox-session-id"));
-        broker_args.push(cstring(session.as_bytes()));
+    let mut count = 7_usize;
+    if let Some(ref session) = session_cstr {
+        broker_args[count] = c"--sandbox-session-id";
+        broker_args[count + 1] = session.as_c_str();
+        count += 2;
     }
-
     if include_filesystem {
-        broker_args.push(cstring(b"--filesystem"));
+        broker_args[count] = c"--filesystem";
+        count += 1;
     }
 
-    let cstr_refs: Vec<&CStr> = broker_args.iter().map(CString::as_c_str).collect();
-
-    let _ = execvp(&broker, &cstr_refs)
+    let _ = execvp(broker, &broker_args[..count])
         .map_err(|_| die("execvp broker failed"))
         .map(|never| match never {});
 
@@ -192,7 +206,7 @@ fn main() {
             drop(read_end);
             let listener_fd = install_filter(include_filesystem);
             let mut pipe = std::fs::File::from(write_end);
-            pipe.write_all(format!("{}\n", listener_fd.as_raw_fd()).as_bytes())
+            writeln!(pipe, "{}", listener_fd.as_raw_fd())
                 .unwrap_or_else(|_| die("writing listener fd to handoff pipe failed"));
             raise(Signal::SIGSTOP)
                 .map_err(|_| ())
@@ -203,7 +217,8 @@ fn main() {
         ForkResult::Parent { child } => {
             drop(write_end);
             let mut pipe = std::fs::File::from(read_end);
-            let mut text = Vec::new();
+            let mut text = [0_u8; 12];
+            let mut len = 0_usize;
             let mut byte = [0u8; 1];
             loop {
                 pipe.read_exact(&mut byte)
@@ -211,12 +226,13 @@ fn main() {
                 if byte[0] == b'\n' {
                     break;
                 }
-                text.push(byte[0]);
-                if text.len() > 11 {
+                if len >= 11 {
                     die("listener fd on handoff pipe was not a decimal integer");
                 }
+                text[len] = byte[0];
+                len += 1;
             }
-            let listener_fd_number: i32 = std::str::from_utf8(&text)
+            let listener_fd_number: i32 = std::str::from_utf8(&text[..len])
                 .ok()
                 .and_then(|text| text.parse().ok())
                 .unwrap_or_else(|| die("listener fd on handoff pipe was not a decimal integer"));

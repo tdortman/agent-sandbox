@@ -138,26 +138,32 @@ fn main() -> ExitCode {
     let mut reply_buf = Vec::new();
     let mut chunk = [0_u8; 4096];
     let reply_end = loop {
-        let mut poll_fds = Vec::with_capacity(2);
-        poll_fds.push(PollFd::new(stream.as_fd(), PollFlags::POLLIN));
-        if let Some(ref sfd) = sig_fd {
-            poll_fds.push(PollFd::new(sfd.as_fd(), PollFlags::POLLIN));
-        }
+        let mut poll_fds = match &sig_fd {
+            Some(sfd) => [
+                PollFd::new(stream.as_fd(), PollFlags::POLLIN),
+                PollFd::new(sfd.as_fd(), PollFlags::POLLIN),
+            ],
+            None => [
+                PollFd::new(stream.as_fd(), PollFlags::POLLIN),
+                PollFd::new(stream.as_fd(), PollFlags::empty()),
+            ],
+        };
+        let poll_len = if sig_fd.is_some() { 2 } else { 1 };
+        let active_fds = &mut poll_fds[..poll_len];
 
-        match poll(&mut poll_fds, PollTimeout::NONE) {
+        match poll(active_fds, PollTimeout::NONE) {
             Ok(_) => {}
             Err(nix::errno::Errno::EINTR) => continue,
             Err(_) => break None,
         }
 
-        let stream_ready = poll_fds[0].revents().is_some_and(|rev| {
+        let stream_ready = active_fds[0].revents().is_some_and(|rev| {
             rev.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
         });
-        let sig_ready = poll_fds
+        let sig_ready = active_fds
             .get(1)
             .and_then(PollFd::revents)
             .is_some_and(|rev| rev.contains(PollFlags::POLLIN));
-        drop(poll_fds);
 
         if sig_ready && let Some(ref sfd) = sig_fd {
             while let Ok(Some(info)) = sfd.read_signal() {
