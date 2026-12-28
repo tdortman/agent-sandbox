@@ -219,12 +219,18 @@ pub enum ResourceCapture {
 
 /// Inline `AF_UNIX` sockaddr buffer; `sockaddr_un` is 110 bytes and captured
 /// abstract names are at most 128 bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnixAddr {
     /// Captured sockaddr bytes.
     pub bytes: [u8; 128],
     /// Number of valid bytes in `bytes`.
     pub len: usize,
+}
+
+impl std::fmt::Debug for UnixAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_bytes(), f)
+    }
 }
 
 impl UnixAddr {

@@ -197,7 +197,7 @@ impl OpenArgs {
 }
 
 /// A sockaddr captured from the tracee.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Sockaddr {
     /// Bytes read, at most [`SOCKADDR_CAPTURE`].
     pub bytes: [u8; SOCKADDR_CAPTURE],
@@ -205,6 +205,15 @@ pub struct Sockaddr {
     pub filled: usize,
     /// Length the tracee claimed.
     pub len: usize,
+}
+
+impl std::fmt::Debug for Sockaddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sockaddr")
+            .field("bytes", &self.as_bytes())
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 impl Sockaddr {

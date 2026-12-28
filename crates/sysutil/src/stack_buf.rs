@@ -183,7 +183,7 @@ pub fn read_small_file_into(path: &Path, buf: &mut [u8]) -> io::Result<Option<us
     clippy::large_enum_variant,
     reason = "inline buffer avoids heap allocation for typical paths and names"
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum InlineBuf<const N: usize> {
     /// Bytes stored inline.
     Inline {
@@ -265,6 +265,12 @@ impl<const N: usize> InlineBuf<N> {
     }
 }
 
+impl<const N: usize> fmt::Debug for InlineBuf<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(OsStr::from_bytes(self.as_slice()), f)
+    }
+}
+
 impl<const N: usize> Default for InlineBuf<N> {
     fn default() -> Self {
         Self::new()
@@ -343,11 +349,13 @@ mod tests {
         let fit = InlineBuf::<4>::from_slice(b"abcd");
         assert_eq!(fit.len(), 4);
         assert_eq!(fit.as_slice(), b"abcd");
+        assert_eq!(format!("{fit:?}"), "\"abcd\"");
         assert!(matches!(fit, InlineBuf::Inline { .. }));
         assert_eq!(fit.into_vec(), b"abcd".to_vec());
 
         let spilled = InlineBuf::<4>::from_slice(b"abcde");
         assert_eq!(spilled.len(), 5);
+        assert_eq!(format!("{spilled:?}"), "\"abcde\"");
         assert!(matches!(spilled, InlineBuf::Heap(_)));
         assert_eq!(spilled, InlineBuf::<4>::from_vec(b"abcde".to_vec()));
 
