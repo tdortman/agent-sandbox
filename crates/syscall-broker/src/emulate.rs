@@ -334,9 +334,9 @@ fn apply_mutation(
                 symlinkat(target_name, &link.dir, link_name)
             })
         })??,
-        FilesystemMutation::Unlink { entry, flags } => Ok(with_cstr(&entry.name, |name| {
+        FilesystemMutation::Unlink { entry, flags } => with_cstr(&entry.name, |name| {
             unlinkat(&entry.dir, name, flags.cast_signed())
-        })??),
+        })?,
         FilesystemMutation::Truncate { file, len } => {
             // Reopen the pinned `O_PATH` handle through procfs so the name is
             // never looked up again. Mirrors `truncate(2)`: regular files only.
@@ -460,5 +460,104 @@ fn remove_refused(entry: &Entry) {
             with_cstr(&entry.name, |name| unlinkat(&entry.dir, name, 0)).and_then(|res| res)
     {
         warn!(%error, path = %entry.as_path().display(), "removing a refused file failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use agent_sandbox_syscall_broker::FilesystemChecks;
+    use agent_sandbox_sysutil::InlineBuf;
+
+    use super::*;
+
+    fn entry_for(dir: &std::path::Path, name: &[u8]) -> Entry {
+        let dir_fd = OwnedFd::from(fs::File::open(dir).unwrap());
+        let path = dir.join(OsStr::from_bytes(name));
+        Entry {
+            dir: dir_fd,
+            name: InlineBuf::from_slice(name),
+            path: InlineBuf::from_slice(path.as_os_str().as_bytes()),
+        }
+    }
+
+    fn unlink_target(dir: &std::path::Path, name: &[u8], flags: u32) -> FilesystemTarget {
+        FilesystemTarget {
+            checks: FilesystemChecks::Empty,
+            operation: FilesystemMutation::Unlink {
+                entry: entry_for(dir, name),
+                flags,
+            },
+        }
+    }
+
+    #[test]
+    fn mutation_kernel_errors_return_errno_completion() {
+        let dir =
+            std::env::temp_dir().join(format!("syscall-broker-unlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let resolver = Resolver::default();
+        let notif = SeccompNotif {
+            pid: std::process::id(),
+            ..SeccompNotif::default()
+        };
+
+        let missing = apply_mutation(&resolver, &notif, &unlink_target(&dir, b"missing", 0));
+        assert!(
+            matches!(missing, Ok(Completion::Errno(libc::ENOENT))),
+            "expected Ok(Completion::Errno(ENOENT)), got {missing:?}"
+        );
+
+        let missing_dir = apply_mutation(
+            &resolver,
+            &notif,
+            &unlink_target(&dir, b"missing", libc::AT_REMOVEDIR.cast_unsigned()),
+        );
+        assert!(
+            matches!(missing_dir, Ok(Completion::Errno(libc::ENOENT))),
+            "expected Ok(Completion::Errno(ENOENT)) for AT_REMOVEDIR, got {missing_dir:?}"
+        );
+
+        let present_path = dir.join("present");
+        fs::write(&present_path, b"data").unwrap();
+        let removed = apply_mutation(&resolver, &notif, &unlink_target(&dir, b"present", 0));
+        assert!(
+            matches!(removed, Ok(Completion::Return(0))),
+            "expected Ok(Completion::Return(0)), got {removed:?}"
+        );
+        assert!(!present_path.exists());
+
+        let rename_target = FilesystemTarget {
+            checks: FilesystemChecks::Empty,
+            operation: FilesystemMutation::Rename {
+                old: entry_for(&dir, b"missing_src"),
+                new: entry_for(&dir, b"dst"),
+                flags: 0,
+            },
+        };
+        let renamed = apply_mutation(&resolver, &notif, &rename_target);
+        assert!(
+            matches!(renamed, Ok(Completion::Errno(libc::ENOENT))),
+            "expected Ok(Completion::Errno(ENOENT)) for Rename, got {renamed:?}"
+        );
+
+        fs::create_dir(dir.join("existing_dir")).unwrap();
+        let mkdir_target = FilesystemTarget {
+            checks: FilesystemChecks::Empty,
+            operation: FilesystemMutation::Mkdir {
+                entry: entry_for(&dir, b"existing_dir"),
+                mode: 0o755,
+            },
+        };
+        let mkdir_res = apply_mutation(&resolver, &notif, &mkdir_target);
+        assert!(
+            matches!(mkdir_res, Ok(Completion::Errno(libc::EEXIST))),
+            "expected Ok(Completion::Errno(EEXIST)) for Mkdir, got {mkdir_res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
