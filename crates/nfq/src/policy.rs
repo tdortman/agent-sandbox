@@ -4,7 +4,6 @@
 use std::{
     borrow::Cow,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -22,7 +21,7 @@ use tracing::{debug, info, warn};
 use crate::{
     flow::NfqState,
     packet,
-    verdict_cache::{cgroup_dir_id, dest_key, owner_cgroup_path},
+    verdict_cache::{cgroup_dir_id, dest_key, with_owner_cgroup_path},
 };
 
 /// Verdict that fails one packet fast: the kernel re-runs the queueing chain,
@@ -144,12 +143,12 @@ pub fn transport_check(
     timeout: Duration,
     runtime: &tokio::runtime::Handle,
 ) -> bool {
-    // One cgroup read per packet; the scope string is only borrowed from it.
-    let cgroup_path = owner
+    // One cgroup read per packet; the scope string is only computed after a
+    // verdict-cache miss.
+    let cgroup_info = owner
         .map(OwnerSnapshot::identity)
-        .and_then(owner_cgroup_path);
-    let cgroup_id = cgroup_path.as_deref().and_then(cgroup_dir_id);
-    let scope = cgroup_path.as_deref().map(Path::to_string_lossy);
+        .and_then(|id| with_owner_cgroup_path(id, cgroup_dir_id));
+    let cgroup_id = cgroup_info.flatten();
     let src_pid = owner.map(OwnerSnapshot::pid_value);
     let epoch = state.decision_epoch();
     let dst_ip = policy_destination(meta.dst_ip);
@@ -180,6 +179,9 @@ pub fn transport_check(
         return true;
     }
 
+    let scope = owner
+        .map(OwnerSnapshot::identity)
+        .and_then(|id| with_owner_cgroup_path(id, |path| path.to_string_lossy().into_owned()));
     let destination = SocketAddr::new(dst_ip, meta.dst_port);
     let dst_ip_buf = agent_sandbox_core::StackBuf::<46>::try_fmt(format_args!("{dst_ip}"));
     let owned_ip;

@@ -14,7 +14,7 @@ use agent_sandbox_core::{FlowProtocol, PersistentRpcClient};
 use nfq_updated::{Message, Queue, Verdict};
 use tokio::{
     io::{Interest, unix::AsyncFd},
-    task::JoinSet,
+    sync::mpsc,
 };
 
 use crate::{
@@ -82,61 +82,123 @@ struct Parked {
     order: Order,
 }
 
-struct Finished {
+struct WorkItem {
     packet: Message,
-    client: PersistentRpcClient,
     order: Order,
 }
 
-/// Dispatch state: at most one handler per client runs at a time, and a
-/// handler blocked on a policy prompt occupies only its own client.
+struct Finished {
+    worker_id: usize,
+    packet: Message,
+    order: Order,
+}
+
+/// Dispatch state: at most one handler per persistent worker runs at a time,
+/// and a worker blocked on a policy prompt occupies only its own client.
 struct Scheduler {
-    clients: Vec<PersistentRpcClient>,
-    running: JoinSet<Finished>,
+    policy_socket: String,
+    idle_workers: Vec<usize>,
+    workers: Vec<std::sync::mpsc::SyncSender<WorkItem>>,
+    done_tx: mpsc::UnboundedSender<Finished>,
     running_flows: Vec<FlowKey>,
+    skipped: Vec<FlowKey>,
     barrier_running: bool,
     parked: VecDeque<Parked>,
 }
 
 impl Scheduler {
+    fn spawn_worker(
+        &mut self,
+        state: &Arc<NfqState>,
+        timeout: Duration,
+        runtime: &tokio::runtime::Handle,
+    ) -> usize {
+        let worker_id = self.workers.len();
+        let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<WorkItem>(1);
+        let done_tx = self.done_tx.clone();
+        let state = Arc::clone(state);
+        let runtime = runtime.clone();
+        let mut client = PersistentRpcClient::new(self.policy_socket.clone());
+        let _ = std::thread::Builder::new()
+            .name(format!("nfq-worker-{worker_id}"))
+            .spawn(move || {
+                while let Ok(mut work) = work_rx.recv() {
+                    handle_packet(&state, &mut client, timeout, &mut work.packet, &runtime);
+                    if done_tx
+                        .send(Finished {
+                            worker_id,
+                            packet: work.packet,
+                            order: work.order,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        self.workers.push(work_tx);
+        worker_id
+    }
+
     /// Start every parked packet that may run now, in arrival order.
-    fn dispatch<H>(&mut self, handle: &H)
-    where
-        H: Fn(&mut PersistentRpcClient, &mut Message) + Clone + Send + 'static,
-    {
-        let mut skipped: Vec<FlowKey> = Vec::new();
+    fn dispatch(
+        &mut self,
+        state: &Arc<NfqState>,
+        timeout: Duration,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        self.skipped.clear();
         let mut index = 0;
-        while !self.barrier_running && !self.clients.is_empty() && index < self.parked.len() {
+        while !self.barrier_running
+            && (!self.idle_workers.is_empty() || self.workers.len() < HANDLERS)
+            && index < self.parked.len()
+        {
             let order = &self.parked[index].order;
             if let Some(flow) = order
                 .flow
-                .filter(|flow| self.running_flows.contains(flow) || skipped.contains(flow))
+                .filter(|flow| self.running_flows.contains(flow) || self.skipped.contains(flow))
             {
                 if order.barrier {
                     break;
                 }
-                skipped.push(flow);
+                self.skipped.push(flow);
                 index += 1;
                 continue;
             }
-            let mut parked = self.parked.remove(index).expect("index is in bounds");
-            let mut client = self.clients.pop().expect("checked non-empty");
+            let parked = self.parked.remove(index).expect("index is in bounds");
+            let worker_id = self
+                .idle_workers
+                .pop()
+                .unwrap_or_else(|| self.spawn_worker(state, timeout, runtime));
             self.running_flows.extend(parked.order.flow);
             self.barrier_running = parked.order.barrier;
-            let handle = handle.clone();
-            self.running.spawn_blocking(move || {
-                handle(&mut client, &mut parked.packet);
-                Finished {
-                    packet: parked.packet,
-                    client,
-                    order: parked.order,
+            if let Err(err) = self.workers[worker_id].send(WorkItem {
+                packet: parked.packet,
+                order: parked.order,
+            }) {
+                let mut packet = err.0.packet;
+                let order = err.0.order;
+                tracing::warn!("nfq worker channel closed; dropping packet");
+                packet.set_verdict(Verdict::Drop);
+                if let Some(flow) = order.flow
+                    && let Some(pos) = self.running_flows.iter().position(|key| *key == flow)
+                {
+                    self.running_flows.swap_remove(pos);
                 }
-            });
+                if order.barrier {
+                    self.barrier_running = false;
+                }
+                let _ = self.done_tx.send(Finished {
+                    worker_id,
+                    packet,
+                    order,
+                });
+            }
         }
     }
 
     fn finish(&mut self, finished: Finished) -> Message {
-        self.clients.push(finished.client);
+        self.idle_workers.push(finished.worker_id);
         if let Some(flow) = finished.order.flow
             && let Some(pos) = self.running_flows.iter().position(|key| *key == flow)
         {
@@ -168,23 +230,21 @@ pub async fn run_queue(
         crate::verdict_cache::follow_decision_generation(followed, socket).await
     });
 
-    let clients: Vec<_> = (0..HANDLERS)
-        .map(|_| PersistentRpcClient::new(policy_socket.clone()))
-        .collect();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
     let runtime = tokio::runtime::Handle::current();
-    let handle = move |client: &mut PersistentRpcClient, message: &mut Message| {
-        handle_packet(&state, client, timeout, message, &runtime);
-    };
     let mut scheduler = Scheduler {
-        clients,
-        running: JoinSet::new(),
-        running_flows: Vec::new(),
+        policy_socket,
+        idle_workers: Vec::with_capacity(HANDLERS),
+        workers: Vec::with_capacity(HANDLERS),
+        done_tx,
+        running_flows: Vec::with_capacity(HANDLERS),
+        skipped: Vec::with_capacity(MAX_PARKED),
         barrier_running: false,
-        parked: VecDeque::new(),
+        parked: VecDeque::with_capacity(MAX_PARKED),
     };
 
     loop {
-        scheduler.dispatch(&handle);
+        scheduler.dispatch(&state, timeout, &runtime);
         // With nothing parked past the bound, every client is free or a
         // handler is running, so at least one branch is always enabled.
         tokio::select! {
@@ -223,8 +283,8 @@ pub async fn run_queue(
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             },
-            Some(joined) = scheduler.running.join_next() => {
-                let packet = scheduler.finish(joined.map_err(std::io::Error::other)?);
+            Some(finished) = done_rx.recv() => {
+                let packet = scheduler.finish(finished);
                 if let Err(error) = queue.get_mut().verdict(packet) {
                     tracing::warn!(%error, "nfqueue verdict error");
                 }

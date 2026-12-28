@@ -61,14 +61,53 @@ fn unix_now() -> f64 {
 
 /// Session-scoped retention of hostname mappings attributed to sandbox
 /// connections. Each mapping expires with the DNS record it came from.
+struct AttributionWriter {
+    path: PathBuf,
+    tmp_path: PathBuf,
+    buf: Vec<u8>,
+}
+
+struct StreamingEntries<'a>(&'a Sessions);
+
+impl Serialize for StreamingEntries<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(None)?;
+        for (session_id, session) in self.0 {
+            for (ip, host) in session {
+                seq.serialize_element(&AttributionEntry {
+                    session_id,
+                    ip,
+                    hostname: &host.hostname,
+                    expires: host.expires,
+                })?;
+            }
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct StreamingAttributionFile<'a> {
+    version: u32,
+    entries: StreamingEntries<'a>,
+}
+
 #[derive(Debug)]
 pub struct SessionAttribution {
     entries: Sessions,
     /// A change is not yet on disk; the next remember retries the write.
     dirty: bool,
-    /// The file the map persists to. Its lock orders writes made outside the
-    /// map's own lock, so an older snapshot never replaces a newer one.
-    file: Arc<Mutex<PathBuf>>,
+    /// The file the map persists to, its temp sibling, and a reusable JSON
+    /// buffer. Its lock orders writes made outside the map's own lock, so an
+    /// older snapshot never replaces a newer one.
+    file: Arc<Mutex<AttributionWriter>>,
+}
+
+impl std::fmt::Debug for AttributionWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.path.fmt(f)
+    }
 }
 
 impl SessionAttribution {
@@ -105,10 +144,15 @@ impl SessionAttribution {
                 Some(entries)
             })
             .unwrap_or_default();
+        let tmp_path = path.with_extension("tmp");
         Self {
             entries,
             dirty: false,
-            file: Arc::new(Mutex::new(path)),
+            file: Arc::new(Mutex::new(AttributionWriter {
+                path,
+                tmp_path,
+                buf: Vec::new(),
+            })),
         }
     }
 
@@ -158,32 +202,21 @@ impl SessionAttribution {
             .map(|host| host.hostname.as_str())
     }
 
-    /// Serialize the map when it has unwritten changes, marking it clean: the
-    /// caller must write the result, and mark the map dirty again if that
-    /// fails.
-    fn take_snapshot(&mut self) -> io::Result<Option<Vec<u8>>> {
+    /// Serialize the map into `buf` when it has unwritten changes, marking it
+    /// clean: the caller must write the result, and mark the map dirty again
+    /// if that fails.
+    fn write_snapshot(&mut self, buf: &mut Vec<u8>) -> io::Result<bool> {
         if !self.dirty {
-            return Ok(None);
+            return Ok(false);
         }
-        let entries = self
-            .entries
-            .iter()
-            .flat_map(|(session_id, session)| {
-                session.iter().map(move |(ip, host)| AttributionEntry {
-                    session_id,
-                    ip,
-                    hostname: &host.hostname,
-                    expires: host.expires,
-                })
-            })
-            .collect();
-        let data = serde_json::to_vec(&AttributionFile {
+        buf.clear();
+        serde_json::to_writer(buf, &StreamingAttributionFile {
             version: FILE_VERSION,
-            entries,
+            entries: StreamingEntries(&self.entries),
         })
         .map_err(io::Error::other)?;
         self.dirty = false;
-        Ok(Some(data))
+        Ok(true)
     }
 }
 
@@ -223,24 +256,27 @@ pub fn remember_shared(
         }
         Arc::clone(&map.file)
     };
-    let path = file
+    let mut writer = file
         .lock()
         .map_err(|_| io::Error::other("attribution writer lock poisoned"))?;
-    let Some(data) = attribution
+    let wrote = attribution
         .lock()
         .map_err(|_| poisoned())?
-        .take_snapshot()?
-    else {
+        .write_snapshot(&mut writer.buf)?;
+    if !wrote {
         return Ok(());
-    };
+    }
     let result = (|| {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = writer.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, &*path)
+        std::fs::write(&writer.tmp_path, &writer.buf)?;
+        std::fs::rename(&writer.tmp_path, &writer.path)
     })();
+    if writer.buf.capacity() > 64 * 1024 {
+        writer.buf.shrink_to(64 * 1024);
+    }
+    drop(writer);
     result.inspect_err(|_| {
         if let Ok(mut map) = attribution.lock() {
             map.dirty = true;

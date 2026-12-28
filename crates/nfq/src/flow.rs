@@ -17,8 +17,8 @@ use agent_sandbox_core::{
     APPROVED_BINDINGS_PATH, ApprovedBindings, DEFAULT_CACHE_PATH, DEFAULT_MAX_TTL, DnsCache,
     FlowContext, FlowOwner, FlowRegistration, NetworkFlowKey, NetworkOwnership,
     NormalizedPolicyHost, OwnerResolution, OwnerSnapshot, PersistentRpcClient, SandboxPaths,
-    SocketIdentity, SocketProtocol, SocketTuple, VerdictSource, is_quic_initial, lookup_dns_names,
-    mappings_from_response,
+    SocketIdentity, SocketProtocol, SocketTuple, VerdictSource, for_each_mapping_in_response,
+    is_quic_initial, lookup_dns_names,
     network_revocation::NetworkPolicyRevocation,
     replayable_destination_verdict, resolve_owner_snapshot,
     socket_owner::KernelOwnerResolver,
@@ -30,7 +30,7 @@ use tracing::{debug, info, warn};
 use crate::{
     args::Cli,
     attribution, packet, policy,
-    verdict_cache::{MapVerdictCache, open_verdict_cache, owner_cgroup_path},
+    verdict_cache::{MapVerdictCache, open_verdict_cache, with_owner_cgroup_path},
 };
 
 /// Packet mark used by the transparent proxy's local routing table.
@@ -541,9 +541,19 @@ fn register_proxy_flow(
         warn!(src = %meta.src_ip, port = meta.src_port, protocol = meta.protocol.as_str(), "proxy flow has no unique socket owner");
         return Verdict::Drop;
     };
-    let cgroup_path = owner_cgroup_path(owner.identity());
-    let scope = cgroup_path.as_deref().map(Path::to_string_lossy);
-    let hostname = state.resolve_host_for_session(&meta.dst_ip.to_string(), scope.as_deref());
+    let scope =
+        with_owner_cgroup_path(owner.identity(), |path| path.to_string_lossy().into_owned());
+    let dst_ip_buf = agent_sandbox_core::StackBuf::<46>::try_fmt(format_args!("{}", meta.dst_ip));
+    let owned_ip;
+    let dst_ip = if let Some(buf) = &dst_ip_buf
+        && let Ok(s) = buf.as_str()
+    {
+        s
+    } else {
+        owned_ip = meta.dst_ip.to_string();
+        owned_ip.as_str()
+    };
+    let hostname = state.resolve_host_for_session(dst_ip, scope.as_deref());
     let Ok(policy_host) = NormalizedPolicyHost::parse(&hostname) else {
         warn!(host = %hostname, "dropping proxy flow with invalid policy host");
         return Verdict::Drop;
@@ -617,8 +627,9 @@ pub fn handle_packet(
             && meta.src_ip == state.dns_server_ip
             && let Some(udp_data) = packet::udp_payload(payload, &meta)
         {
-            let mappings = mappings_from_response(udp_data);
-            if !mappings.is_empty() {
+            let mut mapping_count = 0usize;
+            for_each_mapping_in_response(udp_data, |_, _, _| mapping_count += 1);
+            if mapping_count > 0 {
                 // The cache lock spans retirement and insertion so a concurrent
                 // decision cannot publish a verdict for the old mapping.
                 let Ok(mut cache) = state.dns_cache.lock() else {
@@ -629,10 +640,10 @@ pub fn handle_packet(
                     warn!(%error, "cannot retire network grants and cached verdicts before DNS reply");
                     break 'verdict Verdict::Drop;
                 }
-                for m in &mappings {
-                    cache.remember_ephemeral(&m.ip, &m.hostname, m.ttl.min(DEFAULT_MAX_TTL));
-                }
-                debug!(count = mappings.len(), "cached DNS response mappings");
+                for_each_mapping_in_response(udp_data, |ip, hostname, ttl| {
+                    cache.remember_ephemeral_ip(ip, hostname, ttl.min(DEFAULT_MAX_TTL));
+                });
+                debug!(count = mapping_count, "cached DNS response mappings");
             }
             break 'verdict Verdict::Accept;
         }

@@ -24,9 +24,10 @@ use std::{
 };
 
 use agent_sandbox_core::{
-    RpcConnection, RpcMessage, RpcReply, RpcRequest, SocketIdentity, process_cgroup_path,
+    RpcConnection, RpcMessage, RpcReply, RpcRequest, SocketIdentity,
     socket_owner::process_start_time_ticks,
     verdict_map::{DestKey, NamespaceState, VERDICT_PROTO_TCP, VERDICT_PROTO_UDP, VerdictMap},
+    with_process_cgroup_path,
 };
 use tracing::{debug, info, warn};
 
@@ -132,22 +133,20 @@ impl MapVerdictCache {
     }
 }
 
-/// Cgroup of the process that owns a flow, read from `/proc/<pid>/cgroup`.
-///
-/// The read is only trusted when the process still carries the start time the
-/// owner snapshot captured: once the pid is reused, the path would name an
-/// unrelated process's cgroup. The check runs after the read so a reuse in
-/// between cannot slip through. `None` when the owner has no readable cgroup
-/// or is no longer the process the snapshot saw.
-#[must_use]
-pub fn owner_cgroup_path(owner: SocketIdentity) -> Option<PathBuf> {
+/// Invoke `f` with the cgroup path of the process that owns a flow, read from
+/// `/proc/<pid>/cgroup`, only when the process still carries the start time
+/// the owner snapshot captured.
+pub fn with_owner_cgroup_path<R>(owner: SocketIdentity, f: impl FnOnce(&Path) -> R) -> Option<R> {
     let pid = owner.pid().get();
-    let path = process_cgroup_path(pid)?;
-    (process_start_time_ticks(pid) == Some(owner.process_start_time_ticks().get())).then_some(path)
+    with_process_cgroup_path(pid, |path| {
+        (process_start_time_ticks(pid) == Some(owner.process_start_time_ticks().get()))
+            .then(|| f(path))
+    })
+    .flatten()
 }
 
 /// Cgroup id of the sandbox whose cgroup directory is `path` (from
-/// [`owner_cgroup_path`]): the directory's inode number, which is what
+/// [`with_owner_cgroup_path`]): the directory's inode number, which is what
 /// `bpf_get_current_cgroup_id` reports in the kernel gate. The kernel reports
 /// the cgroup, so a sandboxed process cannot choose another sandbox's id.
 /// `None` when the directory cannot be read.

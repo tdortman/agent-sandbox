@@ -15,9 +15,7 @@ use std::{
 };
 
 use agent_sandbox_core::{
-    DEFAULT_MAX_TTL, DnsCache,
-    hosts::{is_displayable_hostname, normalize_host},
-    log_pace::LogPace,
+    DEFAULT_MAX_TTL, DnsCache, hosts::is_displayable_hostname, log_pace::LogPace,
     network_revocation::NetworkPolicyRevocation,
 };
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt::PassCred};
@@ -98,22 +96,12 @@ pub fn spawn_push_socket_listener(push_socket: &Path, trusted_uid: u32, state: &
                         continue;
                     }
                 };
-                let mut entries = Vec::new();
-                for line in frame
-                    .split(['\n', '\r', '\0'])
-                    .filter(|line| !line.is_empty())
-                {
-                    match serde_json::from_str::<PushMapping>(line) {
-                        Ok(entry) => entries.push(entry),
-                        Err(_) if warnings.due() => warn!(line, "push socket malformed JSON"),
-                        Err(_) => {}
-                    }
-                }
                 if let Err(error) = apply_push_mappings(
                     &cache,
                     revocation.as_deref(),
                     verdicts.as_deref(),
-                    &entries,
+                    frame,
+                    &warnings,
                 ) && warnings.due()
                 {
                     warn!(%error, "DNS push mappings not applied");
@@ -157,44 +145,80 @@ fn recv_datagram_with_creds(sock: &UnixDatagram, buf: &mut [u8]) -> io::Result<D
         })
 }
 
-/// Apply the validated mappings of one frame to the in-memory DNS cache.
+/// Apply the validated mappings of one frame to the in-memory DNS cache
+/// using two borrowing passes so no `Vec` or `String` is allocated per frame.
 fn apply_push_mappings(
     cache: &Arc<Mutex<DnsCache>>,
     revocation: Option<&NetworkPolicyRevocation>,
     verdicts: Option<&MapVerdictCache>,
-    entries: &[PushMapping],
+    frame: &str,
+    warnings: &LogPace,
 ) -> io::Result<()> {
-    // Reject a malformed mapping before it retires verdicts: only a real
-    // address and a plain hostname can change what a flow is judged as.
-    let valid: Vec<_> = entries
-        .iter()
-        .filter(|entry| {
-            entry.ip.parse::<IpAddr>().is_ok()
-                && is_displayable_hostname(&normalize_host(&entry.host))
-        })
-        .collect();
     let mut cache = cache
         .lock()
         .map_err(|_| io::Error::other("DNS cache lock poisoned"))?;
-    // A mapping whose name is already the newest live one for its address
-    // moves no approval and leaves the chosen name alone: it only refreshes
-    // the expiry, so the cached verdicts stay.
-    if valid.iter().any(|entry| {
-        cache.lookup(&entry.ip).as_deref() != Some(normalize_host(&entry.host).as_str())
-    }) {
+    let mut any_changed = false;
+    let mut any_valid = false;
+
+    for line in frame
+        .split(['\n', '\r', '\0'])
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(entry) = serde_json::from_str::<PushMapping<'_>>(line) else {
+            if warnings.due() {
+                warn!(line, "push socket malformed JSON");
+            }
+            continue;
+        };
+        if entry.ip.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        let host = agent_sandbox_core::normalize_host_cow(&entry.host);
+        if !is_displayable_hostname(&host) {
+            continue;
+        }
+        any_valid = true;
+        // A mapping whose name is already the newest live one for its address
+        // moves no approval and leaves the chosen name alone: it only refreshes
+        // the expiry, so the cached verdicts stay.
+        if cache.live_names(&entry.ip).next().map(|n| n.host) != Some(host.as_ref()) {
+            any_changed = true;
+        }
+    }
+
+    if !any_valid {
+        return Ok(());
+    }
+    if any_changed {
         retire_network_grants(revocation, verdicts)?;
     }
-    for entry in valid {
-        cache.remember_ephemeral(&entry.ip, &entry.host, entry.ttl.min(DEFAULT_MAX_TTL));
+
+    for line in frame
+        .split(['\n', '\r', '\0'])
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(entry) = serde_json::from_str::<PushMapping<'_>>(line) else {
+            continue;
+        };
+        if entry.ip.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        let host = agent_sandbox_core::normalize_host_cow(&entry.host);
+        if !is_displayable_hostname(&host) {
+            continue;
+        }
+        cache.remember_ephemeral(&entry.ip, &host, entry.ttl.min(DEFAULT_MAX_TTL));
     }
     drop(cache);
     Ok(())
 }
 
 #[derive(serde::Deserialize)]
-struct PushMapping {
-    ip: String,
-    host: String,
+struct PushMapping<'a> {
+    #[serde(borrow)]
+    ip: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    host: std::borrow::Cow<'a, str>,
     #[serde(default)]
     ttl: u32,
 }
