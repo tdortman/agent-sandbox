@@ -9,6 +9,7 @@
 //! `unsafe` syscall code.
 
 pub mod remote;
+pub mod stack_buf;
 
 use std::{
     cell::RefCell,
@@ -26,6 +27,7 @@ use nix::{
     },
     unistd::Pid,
 };
+pub use stack_buf::{InlineBuf, StackBuf, read_small_file_into};
 
 /// Whether a live kernel lookup proves an absolute path is already canonical.
 ///
@@ -291,7 +293,28 @@ fn syscall_ok(result: libc::c_long) -> io::Result<()> {
 }
 
 fn tracee_process_id(thread_id: u32) -> io::Result<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{thread_id}/status"))?;
+    let mut path_buf = StackBuf::<32>::new();
+    let status_path =
+        if std::fmt::Write::write_fmt(&mut path_buf, format_args!("/proc/{thread_id}/status"))
+            .is_ok()
+        {
+            path_buf.as_path()
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "thread status path overflow",
+            ));
+        };
+
+    let mut raw = [0_u8; 2048];
+    let owned;
+    let status = if let Some(len) = read_small_file_into(status_path, &mut raw)? {
+        std::str::from_utf8(&raw[..len])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+    } else {
+        owned = std::fs::read_to_string(status_path)?;
+        owned.as_str()
+    };
 
     status
         .lines()
@@ -421,6 +444,55 @@ pub fn ioctl<T>(fd: std::os::fd::RawFd, request: libc::c_ulong, arg: &mut T) -> 
 ///
 /// # Errors
 /// Returns the `fallback` error when `process_vm_readv` fails.
+/// Read up to `buf.len()` bytes from `pid`'s address space at `addr` into
+/// `buf` via `process_vm_readv`, calling `fallback` when the syscall is
+/// unavailable.
+///
+/// Returns the byte count written into `buf`.
+///
+/// # Errors
+/// Returns the `fallback` error when `process_vm_readv` fails.
+pub fn read_tracee_bytes_into_with<F>(
+    pid: u32,
+    addr: u64,
+    buf: &mut [u8],
+    fallback: F,
+) -> io::Result<usize>
+where
+    F: FnOnce(u64, &mut [u8]) -> io::Result<()>,
+{
+    if let Some(n) = process_vm_readv_into(pid, addr, buf) {
+        return Ok(n);
+    }
+
+    fallback(addr, buf)?;
+    Ok(buf.len())
+}
+
+/// Read up to `buf.len()` bytes from `pid`'s address space at `addr` into
+/// `buf` via `process_vm_readv`, falling back to `/proc/<pid>/mem` when the
+/// syscall is unavailable.
+///
+/// # Errors
+/// Returns an error when both paths fail (process gone, address invalid, or
+/// `/proc/<pid>/mem` unreadable).
+pub fn read_tracee_bytes_into(pid: u32, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
+    read_tracee_bytes_into_with(pid, addr, buf, |addr, dst| {
+        let path_buf = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/mem"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proc mem path overflow"))?;
+        read_proc_mem(path_buf.as_path(), addr, dst)
+    })
+}
+
+/// Read `len` bytes from `pid`'s address space at `addr` via
+/// `process_vm_readv`, calling `fallback` when the syscall is unavailable.
+///
+/// `fallback` receives the address and output buffer. Callers with a
+/// non-default `/proc` mount (e.g. fsmon after `setns`) pass their own
+/// `/proc/<pid>/mem` path.
+///
+/// # Errors
+/// Returns the `fallback` error when `process_vm_readv` fails.
 pub fn read_tracee_bytes_with<F>(
     pid: u32,
     addr: u64,
@@ -431,13 +503,8 @@ where
     F: FnOnce(u64, &mut [u8]) -> io::Result<()>,
 {
     let mut buf = vec![0u8; len];
-
-    if let Some(n) = process_vm_readv_into(pid, addr, &mut buf) {
-        buf.truncate(n);
-        return Ok(buf);
-    }
-
-    fallback(addr, &mut buf)?;
+    let n = read_tracee_bytes_into_with(pid, addr, &mut buf, fallback)?;
+    buf.truncate(n);
     Ok(buf)
 }
 
@@ -449,10 +516,10 @@ where
 /// Returns an error when both paths fail (process gone, address invalid, or
 /// `/proc/<pid>/mem` unreadable).
 pub fn read_tracee_bytes(pid: u32, addr: u64, len: usize) -> io::Result<Vec<u8>> {
-    read_tracee_bytes_with(pid, addr, len, |addr, buf| {
-        let mem_path = format!("/proc/{pid}/mem");
-        read_proc_mem(Path::new(&mem_path), addr, buf)
-    })
+    let mut buf = vec![0u8; len];
+    let n = read_tracee_bytes_into(pid, addr, &mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
 }
 
 /// Attempt `process_vm_readv` into `buf`. Returns the byte count read, or
@@ -536,12 +603,83 @@ where
     Ok(bytes)
 }
 
+/// Read the NUL-terminated pathname at `addr` into `buf`, returning the
+/// slice before the terminator.
+///
+/// Reads a short prefix first and only reads the remaining bytes up to
+/// [`PATH_MAX`] when that prefix has no terminator.
+///
+/// # Errors
+/// `EFAULT` for a null pointer or unreadable memory, `ENAMETOOLONG` for an
+/// unterminated name, or the error from `read_bytes`.
+pub fn read_tracee_path_into_with<R>(
+    mut read_bytes: R,
+    addr: u64,
+    buf: &mut [u8; PATH_MAX],
+) -> io::Result<&[u8]>
+where
+    R: FnMut(u64, &mut [u8]) -> io::Result<usize>,
+{
+    if addr == 0 {
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+
+    let mut asked = SHORT_PATH;
+    let mut filled = read_bytes(addr, &mut buf[..SHORT_PATH])?;
+
+    if filled == SHORT_PATH && !buf[..filled].contains(&0) {
+        let tail_addr = addr
+            .checked_add(SHORT_PATH as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EFAULT))?;
+        asked = PATH_MAX;
+        filled += read_bytes(tail_addr, &mut buf[SHORT_PATH..])?;
+    }
+
+    let Some(end) = buf[..filled].iter().position(|&byte| byte == 0) else {
+        let errno = if filled == asked && asked == PATH_MAX {
+            libc::ENAMETOOLONG
+        } else {
+            libc::EFAULT
+        };
+        return Err(io::Error::from_raw_os_error(errno));
+    };
+
+    Ok(&buf[..end])
+}
+
 /// [`read_tracee_path_with`] over the default tracee memory readers.
 ///
 /// # Errors
 /// See [`read_tracee_path_with`].
 pub fn read_tracee_path(pid: u32, addr: u64) -> io::Result<Vec<u8>> {
-    read_tracee_path_with(|addr, len| read_tracee_bytes(pid, addr, len), addr)
+    let mut buf = [0_u8; PATH_MAX];
+    let bytes = read_tracee_path_into_with(
+        |addr, dst| read_tracee_bytes_into(pid, addr, dst),
+        addr,
+        &mut buf,
+    )?;
+    Ok(bytes.to_vec())
+}
+
+/// [`read_tracee_path_into_with`] for a caller that treats a null pointer or a
+/// non-UTF-8 name as "no path".
+///
+/// # Errors
+/// See [`read_tracee_path_into_with`]; a null pointer is `Ok(None)`.
+pub fn read_tracee_path_ptr_into_with<R>(
+    read_bytes: R,
+    path_ptr: u64,
+) -> io::Result<Option<PathBuf>>
+where
+    R: FnMut(u64, &mut [u8]) -> io::Result<usize>,
+{
+    if path_ptr == 0 {
+        return Ok(None);
+    }
+
+    let mut buf = [0_u8; PATH_MAX];
+    let bytes = read_tracee_path_into_with(read_bytes, path_ptr, &mut buf)?;
+    Ok(std::str::from_utf8(bytes).ok().map(PathBuf::from))
 }
 
 /// [`read_tracee_path_with`] for a caller that treats a null pointer or a
@@ -588,10 +726,11 @@ pub fn is_socket_connected(fd: impl AsFd) -> bool {
 /// # Errors
 /// Returns an error if the namespace fd cannot be opened or `setns` fails.
 pub fn join_mount_namespace(target_pid: u32) -> io::Result<()> {
-    let ns_path = format!("/proc/{target_pid}/ns/mnt");
+    let ns_path = StackBuf::<32>::try_fmt(format_args!("/proc/{target_pid}/ns/mnt"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proc ns path overflow"))?;
 
     let ns_fd = nix::fcntl::open(
-        ns_path.as_str(),
+        ns_path.as_path(),
         nix::fcntl::OFlag::O_RDONLY,
         nix::sys::stat::Mode::empty(),
     )?;
@@ -1313,17 +1452,9 @@ pub fn take_inherited_socket(fd: i32) -> io::Result<OwnedFd> {
 /// # Errors
 /// Returns the kernel error when the message cannot be sent.
 pub fn send_fd(sock: impl AsFd, payload: &[u8], fd: BorrowedFd<'_>) -> io::Result<()> {
-    send_fds(sock, payload, &[fd])
-}
-
-/// Send `payload` on a Unix socket with `fds` attached as `SCM_RIGHTS`.
-///
-/// # Errors
-/// Returns the kernel error when the message cannot be sent.
-pub fn send_fds(sock: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 
-    let raw_fds: Vec<std::os::fd::RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
+    let raw_fds = [fd.as_raw_fd()];
     let iov = [io::IoSlice::new(payload)];
 
     sendmsg::<()>(
@@ -1335,6 +1466,64 @@ pub fn send_fds(sock: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::
     )
     .map(drop)
     .map_err(io::Error::from)
+}
+
+/// Send `payload` on a Unix socket with `fds` attached as `SCM_RIGHTS`.
+///
+/// # Errors
+/// Returns the kernel error when the message cannot be sent.
+/// Send vectored `iov` buffers on a Unix socket, optionally attaching `fds` as
+/// `SCM_RIGHTS`. Returns the number of payload bytes accepted by the kernel.
+///
+/// # Errors
+/// Returns the kernel error when the message cannot be sent.
+pub fn send_iov_with_fds(
+    sock: impl AsFd,
+    iov: &[io::IoSlice<'_>],
+    fds: &[BorrowedFd<'_>],
+) -> io::Result<usize> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+
+    if fds.is_empty() {
+        return sendmsg::<()>(
+            sock.as_fd().as_raw_fd(),
+            iov,
+            &[],
+            MsgFlags::MSG_NOSIGNAL,
+            None,
+        )
+        .map_err(io::Error::from);
+    }
+
+    let mut inline = [0; 16];
+    let heap: Vec<std::os::fd::RawFd>;
+    let raw_fds = if fds.len() <= inline.len() {
+        for (dst, src) in inline.iter_mut().zip(fds) {
+            *dst = src.as_raw_fd();
+        }
+        &inline[..fds.len()]
+    } else {
+        heap = fds.iter().map(AsRawFd::as_raw_fd).collect();
+        &heap
+    };
+
+    sendmsg::<()>(
+        sock.as_fd().as_raw_fd(),
+        iov,
+        &[ControlMessage::ScmRights(raw_fds)],
+        MsgFlags::MSG_NOSIGNAL,
+        None,
+    )
+    .map_err(io::Error::from)
+}
+
+/// Send `payload` on a Unix socket with `fds` attached as `SCM_RIGHTS`.
+///
+/// # Errors
+/// Returns the kernel error when the message cannot be sent.
+pub fn send_fds(sock: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+    let iov = [io::IoSlice::new(payload)];
+    send_iov_with_fds(sock, &iov, fds).map(drop)
 }
 
 /// What one [`recv_with_fds`] call read.
@@ -1363,8 +1552,8 @@ pub fn recv_with_fds(sock: impl AsFd, buf: &mut [u8]) -> io::Result<ReceivedFds>
 
     // Room for SCM_RIGHTS plus any kernel-attached SCM_CREDENTIALS / SCM_PIDFD
     // ancillary headers when the socket has SO_PASSCRED enabled.
-    let mut space =
-        [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8), ScmCredentials(1), ScmRights(1))];
+    let mut space = [MaybeUninit::uninit();
+        rustix::cmsg_space!(ScmRights(64), ScmCredentials(1), ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut iov = [io::IoSliceMut::new(buf)];
 
@@ -1385,6 +1574,8 @@ pub fn recv_with_fds(sock: impl AsFd, buf: &mut [u8]) -> io::Result<ReceivedFds>
     let mut fds = Vec::new();
     for cmsg in control.drain() {
         if let RecvAncillaryMessage::ScmRights(received) = cmsg {
+            let (low, high) = received.size_hint();
+            fds.reserve(high.unwrap_or(low));
             fds.extend(received);
         }
     }
@@ -1398,4 +1589,85 @@ pub fn recv_with_fds(sock: impl AsFd, buf: &mut [u8]) -> io::Result<ReceivedFds>
         len: message.bytes,
         fds,
     })
+}
+
+fn with_path_cstr<R>(path: &Path, f: impl FnOnce(&CStr) -> R) -> io::Result<R> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut stack = StackBuf::<256>::new();
+    if stack.push_bytes(bytes)
+        && let Some(cstr) = stack.to_cstr()
+    {
+        return Ok(f(cstr));
+    }
+    let owned =
+        std::ffi::CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    Ok(f(&owned))
+}
+
+/// Read the target of symbolic link `path` into `buf` without allocating.
+///
+/// Returns `Ok(Some(len))` when the entire target fit strictly inside `buf`,
+/// or `Ok(None)` when the output filled `buf` (indicating possible truncation)
+/// so the caller can fall back to `std::fs::read_link`.
+///
+/// # Errors
+/// Returns any OS error reported by `readlink(2)`, or `EINVAL` if `path`
+/// contains an interior NUL byte.
+pub fn readlink_into(path: &Path, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    with_path_cstr(path, |c_path| {
+        // SAFETY: `c_path` is NUL-terminated and `buf` is a live writable
+        // slice.
+        let n = unsafe {
+            libc::readlink(
+                c_path.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = n.cast_unsigned();
+        Ok((len < buf.len()).then_some(len))
+    })?
+}
+
+/// Read the target of symbolic link `path` relative to `dirfd` into `buf`
+/// without allocating.
+///
+/// Returns `Ok(Some(len))` when the entire target fit strictly inside `buf`,
+/// or `Ok(None)` when the output filled `buf` (indicating possible truncation)
+/// so the caller can fall back to `nix::fcntl::readlinkat`.
+///
+/// # Errors
+/// Returns any OS error reported by `readlinkat(2)`, or `EINVAL` if `path`
+/// contains an interior NUL byte.
+pub fn readlinkat_into(
+    dirfd: BorrowedFd<'_>,
+    path: &Path,
+    buf: &mut [u8],
+) -> io::Result<Option<usize>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    with_path_cstr(path, |c_path| {
+        // SAFETY: `dirfd` is borrowed live, `c_path` is NUL-terminated, and
+        // `buf` is a live writable slice.
+        let n = unsafe {
+            libc::readlinkat(
+                dirfd.as_raw_fd(),
+                c_path.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = n.cast_unsigned();
+        Ok((len < buf.len()).then_some(len))
+    })?
 }

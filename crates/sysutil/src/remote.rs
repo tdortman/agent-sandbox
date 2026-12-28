@@ -200,8 +200,12 @@ pub fn fchmodat2_empty(pin: BorrowedFd<'_>, mode: libc::mode_t) -> io::Result<()
     }
     let err = io::Error::last_os_error();
     if err.raw_os_error() == Some(libc::ENOSYS) {
-        let link = std::ffi::CString::new(format!("/proc/self/fd/{}", pin.as_raw_fd()))
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let mut buf =
+            crate::StackBuf::<32>::try_fmt(format_args!("/proc/self/fd/{}", pin.as_raw_fd()))
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let link = buf
+            .to_cstr()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         // SAFETY: `link` is NUL-terminated.
         if unsafe { libc::chmod(link.as_ptr(), mode) } != 0 {
             return Err(io::Error::last_os_error());
