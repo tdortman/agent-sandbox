@@ -316,41 +316,41 @@ fn is_synthetic_fs(fstype: &str) -> bool {
 /// Parse mountinfo text and return all mount entries with their fstype.
 fn parse_mountinfo_content(content: &str) -> Vec<MountRecord<'_>> {
     let mut mounts = Vec::new();
-    let mut fields = Vec::new();
 
     for line in content.lines() {
         // Format: id parent_id major:minor root mount_point options ... -
         // fstype source super_options
-        fields.clear();
-        fields.extend(line.split(' '));
-
-        if fields.len() < 9 {
+        let mut iter = line.split(' ');
+        let Some(mount_point) = iter.nth(4) else {
+            continue;
+        };
+        if iter.next().is_none() {
             continue;
         }
-
-        // Fields: 0=id, 1=parent, 2=dev, 3=root, 4=mount_point, ...
-        // The separator `-` is at position fields.len()-4.
-        let mount_point = fields[4];
-
-        let sep_idx = fields.iter().position(|&f| f == "-");
-
-        let fstype = sep_idx
-            .and_then(|i| fields.get(i + 1))
-            .copied()
-            .unwrap_or("");
-        let super_options = sep_idx
-            .and_then(|i| fields.get(i + 3))
-            .copied()
-            .unwrap_or("");
+        let mut propagated = false;
+        let mut found_sep = false;
+        for field in &mut iter {
+            if field == "-" {
+                found_sep = true;
+                break;
+            }
+            if field.starts_with("master:") {
+                propagated = true;
+            }
+        }
+        if !found_sep {
+            continue;
+        }
+        let fstype = iter.next().unwrap_or("");
+        let _source = iter.next();
+        let super_options = iter.next().unwrap_or("");
 
         mounts.push(MountRecord {
             mount_point: Path::new(mount_point),
             fstype,
             readonly_filesystem: super_options.split(',').any(|option| option == "ro"),
             fuse_owner: FuseOwner::parse(fstype, super_options),
-            propagated: sep_idx
-                .and_then(|i| fields.get(6..i))
-                .is_some_and(|optional| optional.iter().any(|field| field.starts_with("master:"))),
+            propagated,
         });
     }
 
@@ -470,6 +470,7 @@ fn mark_mountpoints(
 struct MountWatch {
     mountinfo: File,
     home: Option<PathBuf>,
+    content: String,
 }
 
 impl MountWatch {
@@ -479,14 +480,19 @@ impl MountWatch {
         Ok(Self {
             mountinfo: host_proc.open_entry(pid, "mountinfo")?,
             home,
+            content: String::new(),
         })
     }
 
-    fn read(&mut self) -> io::Result<String> {
-        let mut content = String::new();
+    fn read(&mut self) -> io::Result<()> {
+        self.content.clear();
         self.mountinfo.seek(SeekFrom::Start(0))?;
-        self.mountinfo.read_to_string(&mut content)?;
-        Ok(content)
+        self.mountinfo.read_to_string(&mut self.content)?;
+        Ok(())
+    }
+
+    fn content(&self) -> &str {
+        &self.content
     }
 }
 
@@ -498,8 +504,8 @@ fn remark_mounts(shared: &Shared, watch: &mut MountWatch) {
     let result = watch
         .read()
         .map_err(|error| format!("cannot read target mountinfo: {error}"))
-        .and_then(|content| {
-            let mut mounts = parse_mountinfo_content(&content);
+        .and_then(|()| {
+            let mut mounts = parse_mountinfo_content(watch.content());
             drop_sandbox_fuse_mounts(&mut mounts);
             mark_mountpoints(&shared.gate.fan_fd, &mounts, watch.home.as_deref())
         });
@@ -738,7 +744,7 @@ fn main() {
         MountWatch::open(&host_proc, target_pid, cli.home),
         "failed to open target mountinfo",
     );
-    let mountinfo = unwrap_or_die(mount_watch.read(), "failed to parse target mountinfo");
+    unwrap_or_die(mount_watch.read(), "failed to parse target mountinfo");
     let sandbox_cgroup = CgroupPath::read(&host_proc, target_pid)
         .unwrap_or_else(|| die("cannot read target cgroup membership"));
     // Open the process pidfds before setns.
@@ -756,7 +762,7 @@ fn main() {
     // setns into the target mount namespace before marking its mounts.
     join_target_mount_namespace(cli.pid);
 
-    let mounts = parse_mountinfo_content(&mountinfo);
+    let mounts = parse_mountinfo_content(mount_watch.content());
     let readonly_devices = mounts
         .iter()
         .filter(|mount| mount.readonly_filesystem)
@@ -782,7 +788,6 @@ fn main() {
     }
 
     drop(mounts);
-    drop(mountinfo);
 
     // Signal readiness.
     println!("ready");

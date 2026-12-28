@@ -57,8 +57,14 @@ impl HostProc {
         })
     }
 
-    fn relative_path(pid: i32, leaf: &str) -> PathBuf {
-        PathBuf::from(format!("{pid}/{leaf}"))
+    fn with_relative_path<R>(pid: i32, leaf: &str, f: impl FnOnce(&Path) -> R) -> R {
+        if let Some(buf) = agent_sandbox_core::StackBuf::<64>::try_fmt(format_args!("{pid}/{leaf}"))
+        {
+            f(buf.as_path())
+        } else {
+            let owned = PathBuf::from(format!("{pid}/{leaf}"));
+            f(&owned)
+        }
     }
 
     /// Open `/proc/<pid>/<leaf>` read-only.
@@ -66,12 +72,14 @@ impl HostProc {
     /// # Errors
     /// Returns the error from opening the entry.
     pub fn open_entry(&self, pid: i32, leaf: &str) -> io::Result<File> {
-        let fd = openat(
-            &self.dir,
-            &Self::relative_path(pid, leaf),
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?;
+        let fd = Self::with_relative_path(pid, leaf, |rel| {
+            openat(
+                &self.dir,
+                rel,
+                OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+        })?;
         Ok(File::from(fd))
     }
 
@@ -86,17 +94,29 @@ impl HostProc {
     /// # Errors
     /// Returns the error from reading the link.
     pub fn read_link(&self, pid: i32, leaf: &str) -> io::Result<PathBuf> {
-        Ok(PathBuf::from(readlinkat(
-            &self.dir,
-            &Self::relative_path(pid, leaf),
-        )?))
+        Self::with_relative_path(pid, leaf, |rel| {
+            readlinkat(&self.dir, rel).map(PathBuf::from)
+        })
+        .map_err(io::Error::from)
     }
 
-    fn read_self_fd_link(&self, fd: i32) -> io::Result<PathBuf> {
-        Ok(PathBuf::from(readlinkat(
-            &self.dir,
-            Path::new(&format!("self/fd/{fd}")),
-        )?))
+    fn read_self_fd_link_into<'a>(
+        &self,
+        fd: i32,
+        buf: &'a mut [u8],
+    ) -> io::Result<std::borrow::Cow<'a, Path>> {
+        use std::os::unix::ffi::OsStrExt;
+        let rel = agent_sandbox_core::StackBuf::<24>::try_fmt(format_args!("self/fd/{fd}"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "fd path overflow"))?;
+        match agent_sandbox_sysutil::readlinkat_into(self.dir.as_fd(), rel.as_path(), buf)? {
+            Some(len) => Ok(std::borrow::Cow::Borrowed(Path::new(
+                std::ffi::OsStr::from_bytes(&buf[..len]),
+            ))),
+            None => Ok(std::borrow::Cow::Owned(PathBuf::from(readlinkat(
+                &self.dir,
+                rel.as_path(),
+            )?))),
+        }
     }
 
     fn read_memory(&self, pid: i32, addr: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -118,11 +138,43 @@ impl HostProc {
         if pid <= 0 {
             return None;
         }
-        self.read_to_string(pid, "status")
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix(field))
-            .and_then(|rest| rest.trim().parse().ok())
+        let mut file = self.open_entry(pid, "status").ok()?;
+        let mut buf = [0_u8; 512];
+        let mut filled = 0_usize;
+        let field_bytes = field.as_bytes();
+
+        loop {
+            let n = match file.read(&mut buf[filled..]) {
+                Ok(0) => return parse_status_pid_line(&buf[..filled], field_bytes),
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            };
+            filled += n;
+            let slice = &buf[..filled];
+            let mut start = 0;
+            while let Some(rel_nl) = slice[start..].iter().position(|&b| b == b'\n') {
+                let line = &slice[start..start + rel_nl];
+                if let Some(val) = parse_status_pid_line(line, field_bytes) {
+                    return Some(val);
+                }
+                start += rel_nl + 1;
+            }
+            if start > 0 {
+                buf.copy_within(start..filled, 0);
+                filled -= start;
+            } else if filled == buf.len() {
+                // Single line longer than 512 bytes: fall back to full string
+                // read.
+                drop(file);
+                return self
+                    .read_to_string(pid, "status")
+                    .ok()?
+                    .lines()
+                    .find_map(|line| line.strip_prefix(field))
+                    .and_then(|rest| rest.trim().parse().ok());
+            }
+        }
     }
 }
 
@@ -151,13 +203,41 @@ impl CgroupPath {
     }
 
     fn contains(&self, host_proc: &HostProc, pid: i32) -> Option<bool> {
+        let mut file = host_proc.open_entry(pid, "cgroup").ok()?;
+        let mut raw = [0_u8; 512];
+        let mut filled = 0_usize;
+        let overflowed = loop {
+            if filled == raw.len() {
+                let mut extra = [0_u8; 1];
+                match file.read(&mut extra) {
+                    Ok(0) => break false,
+                    Ok(_) => break true,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            }
+            match file.read(&mut raw[filled..]) {
+                Ok(0) => break false,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        };
+        if !overflowed {
+            let text = std::str::from_utf8(&raw[..filled]).ok()?;
+            let found = text.lines().find_map(|line| {
+                let (hierarchy, path) = line.split_once("::")?;
+                (hierarchy == "0" && !path.is_empty()).then_some(path)
+            })?;
+            return Some(found == self.path);
+        }
         Some(Self::read(host_proc, pid)?.path == self.path)
     }
 }
 
 /// Path of a fanotify permission event and how far it is resolved.
-struct EventPath {
-    path: String,
+struct EventPath<'a> {
+    path: std::borrow::Cow<'a, str>,
     resolution: PathResolution,
 }
 
@@ -193,20 +273,21 @@ fn parse_open_syscall_path(host_proc: &HostProc, trace_pid: i32, content: &str) 
         _ => return None,
     };
     let path_ptr = parse_proc_syscall_arg(path_arg)?;
-    let path = agent_sandbox_sysutil::read_tracee_path_ptr_with(
-        |addr, len| read_tracee_bytes(host_proc, trace_pid, addr, len),
+    let path = agent_sandbox_sysutil::read_tracee_path_ptr_into_with(
+        |addr, buf| read_tracee_bytes_into(host_proc, trace_pid, addr, buf),
         path_ptr,
     )
     .ok()??;
     if path.is_absolute() {
         return Some(path);
     }
-    let leaf = if dirfd == i64::from(libc::AT_FDCWD) {
-        "cwd".to_owned()
+    let link = if dirfd == i64::from(libc::AT_FDCWD) {
+        host_proc.read_link(trace_pid, "cwd")
     } else {
-        format!("fd/{dirfd}")
+        let leaf = agent_sandbox_core::StackBuf::<24>::try_fmt(format_args!("fd/{dirfd}"))?;
+        host_proc.read_link(trace_pid, leaf.as_str().ok()?)
     };
-    Some(host_proc.read_link(trace_pid, &leaf).ok()?.join(path))
+    Some(link.ok()?.join(path))
 }
 
 /// Read the blocked tracee's open syscall args from `/proc/{pid}/syscall`.
@@ -257,35 +338,59 @@ fn syscall_lookup<T>(
 /// kernel reports it canonical), then the blocked tracee's open syscall args.
 /// An open follows a final symlink and policy matching does not, so the
 /// latter is resolved here.
-fn resolve_blocked_open_path(
+fn resolve_blocked_open_path<'a>(
     host_proc: &HostProc,
     trace_pid: i32,
     event_fd: &OwnedFd,
-) -> Option<EventPath> {
-    if let Ok(path) = host_proc.read_self_fd_link(event_fd.as_fd().as_raw_fd()) {
+    scratch: &'a mut [u8; 4096],
+) -> Option<EventPath<'a>> {
+    if let Ok(path) = host_proc.read_self_fd_link_into(event_fd.as_fd().as_raw_fd(), scratch) {
+        let path_str = match path {
+            std::borrow::Cow::Borrowed(p) => match p.to_str() {
+                Some(s) => std::borrow::Cow::Borrowed(s),
+                None => std::borrow::Cow::Owned(p.to_string_lossy().into_owned()),
+            },
+            std::borrow::Cow::Owned(p) => std::borrow::Cow::Owned(
+                p.into_os_string()
+                    .into_string()
+                    .unwrap_or_else(|path| path.to_string_lossy().into_owned()),
+            ),
+        };
         return Some(EventPath {
-            path: path
-                .into_os_string()
-                .into_string()
-                .unwrap_or_else(|path| path.to_string_lossy().into_owned()),
+            path: path_str,
             resolution: PathResolution::Canonical,
         });
     }
     syscall_lookup(host_proc, trace_pid, parse_open_syscall_path).map(|path| EventPath {
-        path: std::fs::canonicalize(&path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned(),
+        path: std::borrow::Cow::Owned(
+            std::fs::canonicalize(&path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned(),
+        ),
         resolution: PathResolution::Unresolved,
     })
 }
 
-/// Read bytes from a tracee's address space via `process_vm_readv`, falling
-/// back to `/proc/<pid>/mem` when the syscall is unavailable.
-fn read_tracee_bytes(host_proc: &HostProc, pid: i32, addr: u64, len: usize) -> io::Result<Vec<u8>> {
-    agent_sandbox_sysutil::read_tracee_bytes_with(pid.cast_unsigned(), addr, len, |addr, buf| {
-        host_proc.read_memory(pid, addr, buf)
-    })
+/// Read bytes from a tracee's address space into `buf` via `process_vm_readv`,
+/// falling back to `/proc/<pid>/mem` when the syscall is unavailable.
+fn read_tracee_bytes_into(
+    host_proc: &HostProc,
+    pid: i32,
+    addr: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    agent_sandbox_sysutil::read_tracee_bytes_into_with(
+        pid.cast_unsigned(),
+        addr,
+        buf,
+        |addr, dst| host_proc.read_memory(pid, addr, dst),
+    )
+}
+
+fn parse_status_pid_line(line: &[u8], field: &[u8]) -> Option<i32> {
+    let rest = line.strip_prefix(field)?;
+    std::str::from_utf8(rest).ok()?.trim().parse().ok()
 }
 
 /// Parse one hex argument from `/proc/<pid>/syscall` (`proc_pid_syscall(5)`).
@@ -333,9 +438,11 @@ fn parse_open_syscall_access(
             if how_ptr == 0 {
                 return None;
             }
-            let bytes = read_tracee_bytes(host_proc, trace_pid, how_ptr, 24).ok()?;
+            let mut bytes = [0_u8; 24];
+            let n = read_tracee_bytes_into(host_proc, trace_pid, how_ptr, &mut bytes).ok()?;
             // First eight bytes of `struct open_how`: `__u64 flags`.
-            let flags = u64_to_open_flags(u64::from_ne_bytes(bytes.get(..8)?.try_into().ok()?))?;
+            let flags =
+                u64_to_open_flags(u64::from_ne_bytes(bytes.get(..n.min(8))?.try_into().ok()?))?;
             Some(open_flags_to_file_access(flags))
         }
         // creat(const char *pathname, mode_t mode) — open(2) with
@@ -397,7 +504,7 @@ pub const IGNORE_MARK_CAP: usize = 65536;
 /// Ignore marks for statically allowed files the sandbox can never write.
 pub struct IgnoreMarks {
     readonly_devices: HashSet<u64>,
-    marked: Mutex<HashSet<PathBuf>>,
+    marked: Mutex<HashSet<InodeIdentity>>,
     cap_warned: AtomicBool,
 }
 
@@ -466,7 +573,7 @@ enum Opener {
 /// An open the local policy allows, with what its answer and mark need.
 struct StaticOpen<'a> {
     policy: &'a LocalFilesystem,
-    path: &'a EventPath,
+    path: &'a EventPath<'a>,
     event_fd: &'a OwnedFd,
     mask: u64,
     stat: Option<&'a FileStat>,
@@ -552,6 +659,7 @@ impl PermissionGate {
                 .enable_all()
                 .build()?,
             rpc: MonitorClient::new(self.socket_path.clone()),
+            path_scratch: Box::new([0_u8; 4096]),
         })
     }
 
@@ -680,7 +788,7 @@ impl PermissionGate {
             return;
         }
         let static_allow = open.policy.allow();
-        let fs_path = Path::new(&open.path.path);
+        let fs_path = Path::new(open.path.path.as_ref());
         let allowed = |access| {
             granted == Some(access) || static_allow.allows(fs_path, access, open.path.resolution)
         };
@@ -695,11 +803,15 @@ impl PermissionGate {
             return;
         }
 
+        let inode = InodeIdentity {
+            inode: stat.st_ino,
+            device: stat.st_dev,
+        };
         let mut marked = ignore
             .marked
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let known = marked.contains(fs_path);
+        let known = marked.contains(&inode);
         if !known && marked.len() >= IGNORE_MARK_CAP {
             if !ignore.cap_warned.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -714,7 +826,7 @@ impl PermissionGate {
         match fanotify_mark_ignore(&self.fan_fd, open.event_fd, ignored) {
             Ok(()) => {
                 if !known {
-                    marked.insert(fs_path.to_path_buf());
+                    marked.insert(inode);
                 }
                 drop(marked);
                 self.stats.marks_added.fetch_add(1, Ordering::Relaxed);
@@ -779,6 +891,7 @@ pub struct Worker<'gate> {
     gate: &'gate PermissionGate,
     runtime: tokio::runtime::Runtime,
     rpc: MonitorClient,
+    path_scratch: Box<[u8; 4096]>,
 }
 
 impl Worker<'_> {
@@ -803,7 +916,9 @@ impl Worker<'_> {
             return;
         }
 
-        let Some(path) = resolve_blocked_open_path(&gate.host_proc, pid, &event_fd) else {
+        let Some(path) =
+            resolve_blocked_open_path(&gate.host_proc, pid, &event_fd, &mut self.path_scratch)
+        else {
             let answer = match gate.opener(pid) {
                 Opener::Outsider => Answer::Allow,
                 Opener::Unreadable => Answer::Deny,
@@ -830,7 +945,7 @@ impl Worker<'_> {
                 stat: stat.as_ref(),
             };
             let static_allow = policy.allow();
-            let fs_path = Path::new(&path.path);
+            let fs_path = Path::new(path.path.as_ref());
             if !inode_check {
                 if !open_needs_access_lookup(mask, &path, static_allow) {
                     gate.allow_statically(&open, None);
@@ -883,7 +998,7 @@ impl Worker<'_> {
 
         tracing::debug!(path = %path.path, ?access, pid, "filesystem check");
         let reply = self.runtime.block_on(self.rpc.check_filesystem(
-            Path::new(&path.path),
+            Path::new(path.path.as_ref()),
             access,
             RequestContext {
                 pid: u32::try_from(pid).ok(),
@@ -910,13 +1025,17 @@ impl Worker<'_> {
 /// non-exec open can request, so the verdict is already known and
 /// `/proc/<pid>/syscall` need not be read. Execute events and narrower grants
 /// still need the real flags: a read-only grant must not admit a write.
-fn open_needs_access_lookup(mask: u64, path: &EventPath, static_allow: &StaticPolicyAllow) -> bool {
+fn open_needs_access_lookup(
+    mask: u64,
+    path: &EventPath<'_>,
+    static_allow: &StaticPolicyAllow,
+) -> bool {
     if mask & FAN_OPEN_EXEC_PERM != 0 {
         return true;
     }
 
     !static_allow.allows_literal(
-        Path::new(&path.path),
+        Path::new(path.path.as_ref()),
         FileAccess::ReadWrite,
         path.resolution,
     )
