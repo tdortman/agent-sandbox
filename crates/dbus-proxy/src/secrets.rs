@@ -28,14 +28,13 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tracing::debug;
 use zbus::{
-    Connection, MatchRule, MessageStream, ObjectPath, Str, Type as ZType, Variant,
+    Connection, Dict, MatchRule, MessageStream, ObjectPath, Str, Type as ZType, Variant,
     connection::Builder,
     message::{Body, Builder as MessageBuilder, Header, Message, Type},
 };
 
 use crate::{
     DBUS_IFACE, DBUS_PATH, ERROR_ACCESS_DENIED, POLICY_TIMEOUT, PROPERTIES_IFACE, RelayError,
-    with_destination,
 };
 
 const SECRETS_NAME: &str = "org.freedesktop.secrets";
@@ -129,8 +128,16 @@ dbus_structs! {
 pub enum ClientAction {
     /// Message does not target Secret Service; continue normal D-Bus relay.
     NotSecrets,
-    /// Forward this message upstream without invoking `CheckDbus`.
-    Forward(Message),
+    /// Forward the client's original message with rewritten destination and
+    /// serial without copying its body or duplicating file descriptors.
+    ForwardWithDestination {
+        /// Unique bus name of the current Secret Service owner.
+        destination: Arc<str>,
+        /// Relay-assigned serial number.
+        serial: NonZeroU32,
+    },
+    /// Forward a rebuilt message whose body was filtered by the mediator.
+    ForwardRebuilt(Message),
     /// Reject the message with a D-Bus error reply to the client.
     ReplyError {
         /// D-Bus error name (e.g. `org.freedesktop.DBus.Error.AccessDenied`).
@@ -419,7 +426,7 @@ impl SecretsMediator {
             return Ok(ClientAction::NotSecrets);
         };
         match active.handle_client_message(msg, serial, policy, ctx).await {
-            Ok(Some(fwd)) => Ok(ClientAction::Forward(fwd)),
+            Ok(Some(fwd)) => Ok(fwd),
             Ok(None) => Ok(ClientAction::NotSecrets),
             Err(CallError::Reply { name, detail }) => Ok(ClientAction::ReplyError { name, detail }),
             Err(CallError::Fatal(e)) => Err(e),
@@ -531,7 +538,7 @@ impl ActiveMediator {
         serial: NonZeroU32,
         policy: &mut PersistentRpcClient,
         ctx: &RequestContext<'_>,
-    ) -> Result<Option<Message>, CallError> {
+    ) -> Result<Option<ClientAction>, CallError> {
         let current_owner = self.sync_owner_generation();
         let h = msg.header();
         let Some(dest) = h.destination().map(|d| d.as_str()) else {
@@ -661,9 +668,21 @@ impl ActiveMediator {
 
         let serial = c.serial;
         let (fwd, reply) = match plan {
-            Plan::Pass => (with_destination(msg, &owner)?, None),
-            Plan::Track(k) => (with_destination(msg, &owner)?, Some(k)),
-            Plan::Rebuilt(m, k) => (m, k),
+            Plan::Pass => (
+                ClientAction::ForwardWithDestination {
+                    destination: Arc::clone(&owner),
+                    serial,
+                },
+                None,
+            ),
+            Plan::Track(k) => (
+                ClientAction::ForwardWithDestination {
+                    destination: Arc::clone(&owner),
+                    serial,
+                },
+                Some(k),
+            ),
+            Plan::Rebuilt(m, k) => (ClientAction::ForwardRebuilt(m), k),
         };
         if let Some(kind) = reply {
             self.in_flight.insert(serial, PendingReply { owner, kind });
@@ -852,11 +871,9 @@ impl ActiveMediator {
         const MALFORMED: &str = "malformed Collection.CreateItem body";
         let body = c.msg.body();
         let mut args: CreateItemArgs<'_> = decode_arg(&body, MALFORMED)?;
-        // A second view of the properties, consumed by the identity check, so
-        // that `args` keeps the values that get forwarded.
-        let mut properties = decode_arg::<CreateItemArgs<'_>>(&body, MALFORMED)?.properties;
+        let had_attrs = args.properties.contains_key(ITEM_ATTRS_KEY);
         let mut attrs: HashMap<Str<'_>, Str<'_>> = take_prop(
-            &mut properties,
+            &mut args.properties,
             ITEM_ATTRS_KEY,
             "Item.Attributes in CreateItem",
             "a{ss}",
@@ -866,12 +883,11 @@ impl ActiveMediator {
                 "CreateItem attributes must not use reserved `agent-sandbox:` prefix",
             ));
         }
-        let label: Str<'_> = take_prop(
-            &mut properties,
-            ITEM_LABEL_KEY,
-            "Item.Label in CreateItem",
-            "a string",
-        )?;
+        let label = match args.properties.get(ITEM_LABEL_KEY) {
+            None => "",
+            Some(Variant::Str(s)) => s.as_str(),
+            Some(_) => return Err(deny("Item.Label in CreateItem must be a string")),
+        };
         let resolved = self
             .resolve_collection(c.owner, c.path)
             .await
@@ -886,7 +902,7 @@ impl ActiveMediator {
             collection: resolved.segment,
             is_default_collection: resolved.is_default,
             attributes: normalize_attributes(&attrs),
-            label: label.into(),
+            label: label.to_owned(),
             access: SecretAccess::Write,
             operation: SecretOperation::CreateItem,
             replace: args.replace,
@@ -897,6 +913,8 @@ impl ActiveMediator {
         self.check_owner_and_record(c.owner, [])?;
         if let Some(pkg) = self.package.name() {
             attrs.insert(Str::from(OWNERSHIP_ATTR), Str::from(pkg));
+            args.properties.insert(ITEM_ATTRS_KEY, Variant::from(attrs));
+        } else if had_attrs {
             args.properties.insert(ITEM_ATTRS_KEY, Variant::from(attrs));
         }
         Ok(Plan::Rebuilt(
@@ -963,10 +981,19 @@ impl ActiveMediator {
         // The proposed identity needs its own check only when it differs.
         let changed = match &update {
             Update::Attrs(attrs) => {
-                let attributes = normalize_attributes(attrs);
-                let changed = attributes != request.attributes;
-                request.attributes = attributes;
-                changed
+                let matches_existing = attrs.iter().filter(|(k, _)| is_rule_attribute(k)).try_fold(
+                    0_usize,
+                    |count, (k, v)| {
+                        (request.attributes.get(k.as_str()).map(String::as_str) == Some(v.as_str()))
+                            .then_some(count + 1)
+                    },
+                ) == Some(request.attributes.len());
+                if matches_existing {
+                    false
+                } else {
+                    request.attributes = normalize_attributes(attrs);
+                    true
+                }
             }
             Update::Label(label) => {
                 let changed = request.label != label.as_str();
@@ -1218,7 +1245,10 @@ impl ActiveMediator {
         owner: &str,
         items: Vec<ObjectPath<'p>>,
     ) -> Vec<ObjectPath<'p>> {
-        let (mut own, mut host) = (Vec::new(), Vec::new());
+        let (mut own, mut host) = (
+            Vec::with_capacity(items.len().min(MAX_DISCOVERY_ITEMS)),
+            Vec::new(),
+        );
         for item in items.into_iter().take(MAX_DISCOVERY_ITEMS) {
             let bucket = match self.lookup_item_ownership(owner, item.as_str()).await {
                 Ok(ItemOwnership::OwnPackage) => &mut own,
@@ -1316,8 +1346,33 @@ impl ActiveMediator {
     ) -> Result<ItemOwnership, LookupError> {
         let reply = self.get_item_prop(owner, path, "Attributes").await?;
         let body = reply.body();
-        let attrs: HashMap<Str<'_>, Str<'_>> = property_value(&body, "Attributes")?;
-        Ok(classify_ownership(&attrs, self.package.name()))
+        let raw: Variant<'_> = body
+            .deserialize()
+            .map_err(|e| LookupError::Other(format!("invalid Attributes property reply: {e}")))?;
+        let dict = Dict::try_from(raw)
+            .map_err(|e| LookupError::Other(format!("unexpected Attributes property type: {e}")))?;
+        let caller_package = self.package.name();
+        let mut saw_reserved = false;
+        let mut owner_tag: Option<&str> = None;
+        for (k, v) in dict.iter() {
+            let (Variant::Str(key), Variant::Str(val)) = (k, v) else {
+                return Err(LookupError::Other(
+                    "unexpected Attributes property type: expected a{ss}".to_owned(),
+                ));
+            };
+            let key = key.as_str();
+            if key == OWNERSHIP_ATTR {
+                owner_tag = Some(val.as_str());
+            } else if key.starts_with(RESERVED_SECRET_ATTRIBUTE_PREFIX) {
+                saw_reserved = true;
+            }
+        }
+        Ok(match owner_tag {
+            None if saw_reserved => ItemOwnership::OtherPackage,
+            None => ItemOwnership::Host,
+            Some(tag) if caller_package == Some(tag) => ItemOwnership::OwnPackage,
+            Some(_) => ItemOwnership::OtherPackage,
+        })
     }
 
     /// The `Properties.Get` reply for an item property.

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 agent-sandbox-core.workspace = true
+agent-sandbox-sysutil.workspace = true
 
 clap.workspace = true
 futures-util.workspace = true

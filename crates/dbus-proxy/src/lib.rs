@@ -16,6 +16,7 @@ macro_rules! rpc_call {
     };
 }
 
+mod raw_socket;
 mod secrets;
 
 use std::{
@@ -23,7 +24,7 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     fs, io,
-    io::IoSliceMut,
+    io::{IoSlice, IoSliceMut},
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
     os::{
@@ -56,10 +57,7 @@ use zbus::{
     Connection, Guid, MatchRule, MessageStream,
     connection::Builder,
     message::{Flags, Message, Type},
-    wire::{
-        Endian, Structure, Variant,
-        serialized::{Context, Data},
-    },
+    wire::{Endian, Structure, Variant, serialized::Context},
 };
 
 pub(crate) const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -296,29 +294,30 @@ fn naming_arguments(message: &Message, count: usize) -> Vec<String> {
     let Ok(args) = body.deserialize::<Structure<'_>>() else {
         return Vec::new();
     };
-    let names: Vec<String> = args
-        .fields()
-        .iter()
-        .take(count)
-        .map_while(|a| match a {
-            // Whether `text` is made of the characters of bus, interface and
-            // member names.
-            Variant::Str(n)
-                if (1..=NAME_BYTES).contains(&n.len())
-                    && n.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':')
-                    }) =>
-            {
-                Some(n.to_string())
-            }
-            _ => None,
-        })
-        .collect();
-    if names.len() == count {
-        names
-    } else {
-        Vec::new()
+    let fields = args.fields();
+    if fields.len() < count {
+        return Vec::new();
     }
+    let valid = fields.iter().take(count).all(|a| match a {
+        // Whether `text` is made of the characters of bus, interface and
+        // member names.
+        Variant::Str(n) => {
+            (1..=NAME_BYTES).contains(&n.len())
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
+        }
+        _ => false,
+    });
+    if !valid {
+        return Vec::new();
+    }
+    let mut names = Vec::with_capacity(count);
+    for a in fields.iter().take(count) {
+        if let Variant::Str(n) = a {
+            names.push(n.to_string());
+        }
+    }
+    names
 }
 
 /// Start accepting relay clients until the listener fails.
@@ -408,18 +407,28 @@ async fn handle_client(client_socket: UnixStream, config: &RelayConfig) -> Resul
         ..config.context.borrowed()
     };
 
-    let client_stream = Builder::unix_stream(client_socket.into_std()?)
+    let client_raw = raw_socket::RawUnixSocket::connected(client_socket);
+    let client_writer = client_raw.writer;
+    let client_stream = Builder::socket(client_raw.socket)
         .p2p()
         .server(Guid::generate())
         .build_message_stream()
         .await?;
-    let upstream_stream = Builder::address(config.upstream_address.as_str())
+    let upstream_raw = raw_socket::RawUnixSocket::connect_address(&config.upstream_address)
+        .await?
+        .ok_or_else(|| {
+            RelayError::Message("upstream D-Bus address must be a Unix socket".to_owned())
+        })?;
+    let upstream_writer = upstream_raw.writer;
+    let upstream_stream = Builder::socket(upstream_raw.socket)
         .build_message_stream()
         .await?;
     let mut policy = PersistentRpcClient::new_trusted(config.policy_socket.clone());
     relay_loop(
         client_stream,
+        client_writer,
         upstream_stream,
+        upstream_writer,
         &mut policy,
         config,
         &context,
@@ -429,7 +438,9 @@ async fn handle_client(client_socket: UnixStream, config: &RelayConfig) -> Resul
 
 async fn relay_loop(
     mut client_stream: MessageStream,
+    client_writer: raw_socket::SharedUnixWriter,
     mut upstream_stream: MessageStream,
+    upstream_writer: raw_socket::SharedUnixWriter,
     policy: &mut PersistentRpcClient,
     config: &RelayConfig,
     context: &RequestContext<'_>,
@@ -464,9 +475,14 @@ async fn relay_loop(
                 } else {
                     let serial = calls.next_serial();
                     match secrets.handle_client_message(&msg, serial, policy, context).await? {
-                        secrets::ClientAction::Forward(fwd) => {
+                        secrets::ClientAction::ForwardWithDestination { destination, serial } => {
                             calls.forwarded(&msg, serial);
-                            upstream_conn.send(&with_serial(&fwd, serial)?).await?;
+                            send_with_destination(&upstream_writer, &msg, &destination, serial).await?;
+                            continue;
+                        }
+                        secrets::ClientAction::ForwardRebuilt(fwd) => {
+                            calls.forwarded(&msg, serial);
+                            upstream_writer.send_message_raw(&fwd).await?;
                             continue;
                         }
                         secrets::ClientAction::ReplyError { name, detail } => { send_dbus_error(&client_conn, &msg, name, &detail).await?; continue; }
@@ -487,7 +503,7 @@ async fn relay_loop(
                         info!(port, "bridged OAuth redirect port from host loopback");
                     }
                     calls.forwarded(&msg, serial);
-                    upstream_conn.send(&with_serial(&msg, serial)?).await?;
+                    send_with_serial(&upstream_writer, &msg, serial).await?;
                 }
             }
             // Do not forward upstream messages (including the bus's initial
@@ -520,12 +536,11 @@ async fn relay_loop(
                         Cow::Borrowed(&msg)
                     }
                 };
-                // Signals are forwarded verbatim: a message rebuilt from its
-                // parsed header can change its signature (see
-                // `with_destination`).
+                // Forward raw bytes verbatim via vectored writes: rebuilding a
+                // header from parsed types can alter its signature.
                 match answered {
-                    Some(client_serial) => client_conn.send(&with_reply_serial(&forward, client_serial)?).await?,
-                    None => client_conn.send(&forward).await?,
+                    Some(client_serial) => send_with_reply_serial(&client_writer, &forward, client_serial).await?,
+                    None => client_writer.send_message_raw(&forward).await?,
                 }
             }
         }
@@ -712,16 +727,16 @@ fn child_pids(pid: u32) -> io::Result<Vec<u32>> {
 /// still be running after its `/proc` entries were read, so a recycled pid
 /// is not mistaken for it.
 fn is_unsandboxed_relay_binary(socket: &UnixStream, pid: u32) -> bool {
-    let same = |entry: &str| {
-        let (Ok(a), Ok(b)) = (
-            fs::metadata(format!("/proc/self/{entry}")),
-            fs::metadata(format!("/proc/{pid}/{entry}")),
-        ) else {
+    let same = |self_path: &str, entry: &str| {
+        let Some(peer_path) = StackBuf::<32>::try_fmt(format_args!("/proc/{pid}/{entry}")) else {
+            return false;
+        };
+        let (Ok(a), Ok(b)) = (fs::metadata(self_path), fs::metadata(peer_path.as_path())) else {
             return false;
         };
         a.dev() == b.dev() && a.ino() == b.ino()
     };
-    same("exe") && same("ns/mnt") && !peer_exited(socket)
+    same("/proc/self/exe", "exe") && same("/proc/self/ns/mnt", "ns/mnt") && !peer_exited(socket)
 }
 
 fn session_relay_path(cmdline: &[u8]) -> Option<&Path> {
@@ -881,71 +896,119 @@ fn header_fields(bytes: &[u8], context: Context) -> impl Iterator<Item = HeaderF
     })
 }
 
-/// Address `message` to `destination`, keeping the bytes of every other header
-/// field and of the body.
-pub(crate) fn with_destination(
+/// Forward `message` addressed to `destination` and numbered `serial` using
+/// vectored writes so neither the body nor its file descriptors are copied.
+async fn send_with_destination(
+    writer: &raw_socket::SharedUnixWriter,
     message: &Message,
     destination: &str,
-) -> Result<Message, RelayError> {
+    serial: NonZeroU32,
+) -> Result<(), RelayError> {
     let data = message.data();
     let context = data.context();
     let bytes = data.bytes();
-    let mut out = Vec::with_capacity(bytes.len() + destination.len() + 16);
-    out.extend_from_slice(&bytes[..FIELDS_START]);
-    for field in header_fields(bytes, context) {
-        if bytes[field.start] != DESTINATION_FIELD {
-            out.resize(out.len().next_multiple_of(8), 0);
-            out.extend_from_slice(&bytes[field.start..field.end]);
+    let body_offset = fields_end(bytes, context).next_multiple_of(8);
+    let mut stack_buf = [0_u8; 512];
+    let mut stack_len = 0_usize;
+    let mut heap_header = Vec::new();
+    let need = body_offset + destination.len() + 24;
+    let use_stack = need <= stack_buf.len();
+
+    if use_stack {
+        stack_buf[..FIELDS_START].copy_from_slice(&bytes[..FIELDS_START]);
+        stack_buf[SERIAL_START..SERIAL_START + 4].copy_from_slice(&word(serial.get(), context));
+        stack_len = FIELDS_START;
+        for field in header_fields(bytes, context) {
+            if bytes[field.start] != DESTINATION_FIELD {
+                stack_len = stack_len.next_multiple_of(8);
+                let src = &bytes[field.start..field.end];
+                let end = stack_len + src.len();
+                stack_buf[stack_len..end].copy_from_slice(src);
+                stack_len = end;
+            }
         }
+        stack_len = stack_len.next_multiple_of(8);
+        let len_word = length_word(destination.len(), context)?;
+        let prefix = [DESTINATION_FIELD, 1, b's', 0];
+        stack_buf[stack_len..stack_len + 4].copy_from_slice(&prefix);
+        stack_len += 4;
+        stack_buf[stack_len..stack_len + 4].copy_from_slice(&len_word);
+        stack_len += 4;
+        stack_buf[stack_len..stack_len + destination.len()].copy_from_slice(destination.as_bytes());
+        stack_len += destination.len();
+        stack_buf[stack_len] = 0;
+        stack_len += 1;
+        let fields_len = length_word(stack_len - FIELDS_START, context)?;
+        stack_buf[12..FIELDS_START].copy_from_slice(&fields_len);
+        stack_len = stack_len.next_multiple_of(8);
+    } else {
+        heap_header.reserve(need);
+        heap_header.extend_from_slice(&bytes[..FIELDS_START]);
+        heap_header[SERIAL_START..SERIAL_START + 4].copy_from_slice(&word(serial.get(), context));
+        for field in header_fields(bytes, context) {
+            if bytes[field.start] != DESTINATION_FIELD {
+                heap_header.resize(heap_header.len().next_multiple_of(8), 0);
+                heap_header.extend_from_slice(&bytes[field.start..field.end]);
+            }
+        }
+        heap_header.resize(heap_header.len().next_multiple_of(8), 0);
+        heap_header.extend_from_slice(&[DESTINATION_FIELD, 1, b's', 0]);
+        heap_header.extend_from_slice(&length_word(destination.len(), context)?);
+        heap_header.extend_from_slice(destination.as_bytes());
+        heap_header.push(0);
+        let fields_len = length_word(heap_header.len() - FIELDS_START, context)?;
+        heap_header[12..FIELDS_START].copy_from_slice(&fields_len);
+        heap_header.resize(heap_header.len().next_multiple_of(8), 0);
     }
-    out.resize(out.len().next_multiple_of(8), 0);
-    out.extend_from_slice(&[DESTINATION_FIELD, 1, b's', 0]);
-    out.extend_from_slice(&length_word(destination.len(), context)?);
-    out.extend_from_slice(destination.as_bytes());
-    out.push(0);
-    let fields_len = length_word(out.len() - FIELDS_START, context)?;
-    out[12..FIELDS_START].copy_from_slice(&fields_len);
-    out.resize(out.len().next_multiple_of(8), 0);
-    out.extend_from_slice(&bytes[fields_end(bytes, context).next_multiple_of(8)..]);
-    reparsed(message, out)
+
+    let header = if use_stack {
+        &stack_buf[..stack_len]
+    } else {
+        heap_header.as_slice()
+    };
+    let iov = [IoSlice::new(header), IoSlice::new(&bytes[body_offset..])];
+    writer.send_message_iov(&iov, data.fds()).await?;
+    Ok(())
 }
 
-/// `message` numbered `serial`.
-fn with_serial(message: &Message, serial: NonZeroU32) -> Result<Message, RelayError> {
+/// Forward `message` numbered `serial` without copying bytes or duplicating
+/// fds.
+async fn send_with_serial(
+    writer: &raw_socket::SharedUnixWriter,
+    message: &Message,
+    serial: NonZeroU32,
+) -> Result<(), RelayError> {
     let data = message.data();
-    let mut out = data.bytes().to_vec();
-    out[SERIAL_START..SERIAL_START + 4].copy_from_slice(&word(serial.get(), data.context()));
-    reparsed(message, out)
+    let bytes = data.bytes();
+    let patched = word(serial.get(), data.context());
+    let iov = [
+        IoSlice::new(&bytes[..SERIAL_START]),
+        IoSlice::new(&patched),
+        IoSlice::new(&bytes[SERIAL_START + 4..]),
+    ];
+    writer.send_message_iov(&iov, data.fds()).await?;
+    Ok(())
 }
 
-/// The reply `message` as an answer to the call numbered `reply_serial`.
-fn with_reply_serial(message: &Message, reply_serial: NonZeroU32) -> Result<Message, RelayError> {
+/// Forward `message` with its `REPLY_SERIAL` field rewritten to `reply_serial`
+/// without copying bytes or duplicating fds.
+async fn send_with_reply_serial(
+    writer: &raw_socket::SharedUnixWriter,
+    message: &Message,
+    reply_serial: NonZeroU32,
+) -> Result<(), RelayError> {
     let data = message.data();
     let context = data.context();
-    let mut out = data.bytes().to_vec();
-    let field = header_fields(&out, context)
-        .find(|field| out[field.start] == REPLY_SERIAL_FIELD)
+    let bytes = data.bytes();
+    let field = header_fields(bytes, context)
+        .find(|field| bytes[field.start] == REPLY_SERIAL_FIELD)
         .ok_or_else(|| RelayError::Message("reply without a reply serial".to_owned()))?;
-    out[field.start + 4..field.end].copy_from_slice(&word(reply_serial.get(), context));
-    reparsed(message, out)
-}
-
-/// Parse `bytes`, a rewritten header of `original`, with its descriptors.
-fn reparsed(original: &Message, bytes: Vec<u8>) -> Result<Message, RelayError> {
-    let data = original.data();
-    let fds = data
-        .fds()
-        .iter()
-        .map(|fd| fd.try_to_owned().map(Into::into))
-        .collect::<Result<Vec<zbus::OwnedFd>, _>>()
-        .map_err(|e| RelayError::Message(format!("duplicating D-Bus fd: {e}")))?;
-    Ok(parse_message(Data::new_fds(bytes, data.context(), fds))?)
-}
-
-#[allow(unsafe_code, reason = "zbus parses a message from bytes only unsafely")]
-fn parse_message(data: Data<'static, 'static>) -> Result<Message, zbus::Error> {
-    // SAFETY: the bytes are those of a message zbus parsed with fixed-width
-    // header values or one whole field replaced, and the descriptors are
-    // duplicates in the same order.
-    unsafe { Message::from_bytes(data) }
+    let patched = word(reply_serial.get(), context);
+    let iov = [
+        IoSlice::new(&bytes[..field.start + 4]),
+        IoSlice::new(&patched),
+        IoSlice::new(&bytes[field.end..]),
+    ];
+    writer.send_message_iov(&iov, data.fds()).await?;
+    Ok(())
 }
