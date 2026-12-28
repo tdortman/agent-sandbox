@@ -34,7 +34,7 @@ use agent_sandbox_proxy::{
     },
 };
 use agent_sandbox_sysutil::remote::{MAX_RUNTIME_FRAME, MAX_SAFE_PREFIXES};
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{BufMut, Bytes};
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, PollTimeout, poll},
@@ -104,10 +104,43 @@ fn mint_session_ca() -> io::Result<EphemeralCa> {
     Ok(EphemeralCa { cert_pem, issuer })
 }
 
+/// Payload bytes of a supervisor frame; small control frames stay inline.
+enum FramePayload {
+    Inline { bytes: [u8; 8], len: u8 },
+    Heap(Bytes),
+}
+
+impl FramePayload {
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { bytes, len } => bytes[..usize::from(len)].to_vec(),
+            Self::Heap(bytes) => bytes.to_vec(),
+        }
+    }
+
+    fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Inline { bytes, len } => Bytes::copy_from_slice(&bytes[..usize::from(len)]),
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for FramePayload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Heap(bytes) => bytes.as_ref(),
+        }
+    }
+}
+
 /// Framed message received from the remote supervisor.
 struct Frame {
     kind: u8,
-    payload: Vec<u8>,
+    payload: FramePayload,
 }
 
 /// Frame queued for the remote supervisor. Fixed-size fields sit inline in
@@ -117,7 +150,7 @@ struct Outbound {
     kind: u8,
     head: [u8; 6],
     head_len: usize,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 impl Outbound {
@@ -126,7 +159,7 @@ impl Outbound {
             kind,
             head: [0; 6],
             head_len: 0,
-            body: Vec::new(),
+            body: Bytes::new(),
         }
     }
 
@@ -143,7 +176,7 @@ impl Outbound {
     }
 
     /// Set the payload bytes that follow the fixed-size fields.
-    fn body(mut self, body: Vec<u8>) -> Self {
+    fn body(mut self, body: Bytes) -> Self {
         self.body = body;
         self
     }
@@ -163,7 +196,10 @@ async fn write_frame(stdin: &mut (impl AsyncWrite + Unpin), frame: &Outbound) ->
     stdin.flush().await
 }
 
-async fn read_frame(stdout: &mut ChildStdout) -> io::Result<Option<Frame>> {
+async fn read_frame(
+    stdout: &mut ChildStdout,
+    slab: &mut bytes::BytesMut,
+) -> io::Result<Option<Frame>> {
     let mut header = [0_u8; 5];
     match stdout.read_exact(&mut header).await {
         Ok(_) => {}
@@ -177,10 +213,23 @@ async fn read_frame(stdout: &mut ChildStdout) -> io::Result<Option<Frame>> {
     if len > 256 * 1024 {
         return Err(invalid_data("oversize supervisor frame"));
     }
-    let mut payload = vec![0_u8; len];
-    if len > 0 {
-        stdout.read_exact(&mut payload).await?;
-    }
+    let payload = if len <= 8 {
+        let mut bytes = [0_u8; 8];
+        if len > 0 {
+            stdout.read_exact(&mut bytes[..len]).await?;
+        }
+        FramePayload::Inline {
+            bytes,
+            len: u8::try_from(len).expect("len <= 8"),
+        }
+    } else {
+        if slab.capacity() < len {
+            slab.reserve(len.max(64 * 1024));
+        }
+        slab.resize(len, 0);
+        stdout.read_exact(&mut slab[..len]).await?;
+        FramePayload::Heap(slab.split_to(len).freeze())
+    };
     Ok(Some(Frame {
         kind: header[0],
         payload,
@@ -340,14 +389,16 @@ async fn bootstrap_and_spawn(
     )
     .await?;
 
-    let ready = read_frame(&mut stdout)
+    let mut boot_slab = bytes::BytesMut::with_capacity(1024);
+    let ready = read_frame(&mut stdout, &mut boot_slab)
         .await?
         .ok_or_else(|| eof("supervisor closed early"))?;
     if ready.kind != b'R' {
         return Err(invalid_data("expected supervisor ready frame"));
     }
     let remote_home = PathBuf::from(
-        String::from_utf8(ready.payload).map_err(|_| invalid_data("non-UTF-8 remote HOME"))?,
+        String::from_utf8(ready.payload.into_vec())
+            .map_err(|_| invalid_data("non-UTF-8 remote HOME"))?,
     );
     if !remote_home.is_absolute() {
         return Err(invalid_data("remote HOME is not absolute"));
@@ -631,7 +682,7 @@ enum StreamInbound {
 
 /// A supervisor `'x'` payload, kept in the received frame's buffer: the
 /// two-byte stream id followed by the data.
-struct StreamData(Vec<u8>);
+struct StreamData(Bytes);
 
 impl StreamData {
     fn bytes(&self) -> &[u8] {
@@ -639,15 +690,12 @@ impl StreamData {
     }
 
     fn into_bytes(self) -> Bytes {
-        let mut data = Bytes::from(self.0);
-        data.advance(2);
-        data
+        self.0.slice(2..)
     }
 
     /// The same data as an `'x'` frame for stream `id`.
-    fn forward_to(mut self, id: u16) -> Outbound {
-        self.0[..2].copy_from_slice(&id.to_be_bytes());
-        Outbound::tag(b'x').body(self.0)
+    fn forward_to(self, id: u16) -> Outbound {
+        Outbound::stream(b'x', id).body(self.0.slice(2..))
     }
 }
 
@@ -706,8 +754,8 @@ struct AddressNames {
 }
 
 impl AddressNames {
-    fn all(&self) -> Vec<String> {
-        self.presented.iter().chain(&self.older).cloned().collect()
+    fn all_iter(&self) -> impl Iterator<Item = &str> + Clone {
+        self.presented.iter().chain(&self.older).map(String::as_str)
     }
 }
 
@@ -825,7 +873,10 @@ impl SessionShared {
             }
         };
         if let Some(prefixes) = push {
-            let update = [Outbound::tag(b'I'), Outbound::tag(b'K').body(prefixes)];
+            let update = [
+                Outbound::tag(b'I'),
+                Outbound::tag(b'K').body(Bytes::from(prefixes)),
+            ];
             frames
                 .zip(update)
                 .for_each(|(slot, frame)| slot.send(frame));
@@ -1093,7 +1144,15 @@ impl SessionShared {
             let mut dns = lock(&self.dns);
             for m in mappings {
                 if let Ok(ip) = m.ip.parse::<IpAddr>() {
-                    dns.remember_ephemeral(&canonicalize_ip(ip).to_string(), &m.hostname, m.ttl);
+                    let canon = canonicalize_ip(ip);
+                    if let Some(buf) =
+                        agent_sandbox_core::StackBuf::<45>::try_fmt(format_args!("{canon}"))
+                        && let Ok(key) = buf.as_str()
+                    {
+                        dns.remember_ephemeral(key, &m.hostname, m.ttl);
+                    } else {
+                        dns.remember_ephemeral(&canon.to_string(), &m.hostname, m.ttl);
+                    }
                 }
             }
         }
@@ -1101,10 +1160,18 @@ impl SessionShared {
 
     /// The names observed for `ip`. `required` is presented however old.
     fn address_names(&self, ip: IpAddr, required: Option<&str>) -> AddressNames {
-        let ip = canonicalize_ip(ip).to_string();
+        let canon = canonicalize_ip(ip);
+        let ip_stack = agent_sandbox_core::StackBuf::<45>::try_fmt(format_args!("{canon}"));
+        let ip_heap;
+        let ip = if let Some(s) = ip_stack.as_ref().and_then(|b| b.as_str().ok()) {
+            s
+        } else {
+            ip_heap = canon.to_string();
+            ip_heap.as_str()
+        };
         // Most recently remembered first.
         let mut presented: Vec<String> = lock(&self.dns)
-            .live_names(&ip)
+            .live_names(ip)
             .map(|name| name.host.to_owned())
             .collect();
         let required_at = required.and_then(|host| presented.iter().position(|name| name == host));
@@ -1193,13 +1260,23 @@ impl RemoteFlowHandler for BrokerFlowHandler {
             };
 
             // 1. Check remote administrator group_deny locally.
-            if s.policy
-                .lock()
-                .await
-                .group_deny
-                .denies_access(&access_with(names.all()))
             {
-                return Ok(false);
+                let policy = s.policy.lock().await;
+                let denied = match &review {
+                    RemoteReview::RawTcp => policy.group_deny.denies_direct_iter(
+                        ip,
+                        self.destination.port(),
+                        &names.all_iter(),
+                    ),
+                    RemoteReview::Http(request) => {
+                        policy
+                            .group_deny
+                            .denies_http_iter(request, ip, &names.all_iter())
+                    }
+                };
+                if denied {
+                    return Ok(false);
+                }
             }
 
             // 2. Local policyd probe FIRST: 0 SSH round trips and 0 supervisor
@@ -1332,11 +1409,13 @@ fn spawn_tcp_stream_bridge(
 
     // Proxy -> Supervisor direction (honoring supervisor send_credit)
     tokio::spawn(async move {
+        let mut slab = bytes::BytesMut::with_capacity(64 * 1024);
         while let Some(granted) = session.wait_send_credit(id, 1, STREAM_CHUNK_U32).await {
             let limit = usize::try_from(granted).unwrap_or(STREAM_CHUNK);
-            // Each read fills its own buffer, which the frame then takes.
-            let mut chunk = Vec::with_capacity(limit);
-            let read = read_half.read_buf(&mut (&mut chunk).limit(limit)).await;
+            if slab.capacity() < limit {
+                slab.reserve(limit.max(64 * 1024));
+            }
+            let read = read_half.read_buf(&mut (&mut slab).limit(limit)).await;
             // Return what was reserved and not read.
             let used = read
                 .as_ref()
@@ -1351,9 +1430,8 @@ fn spawn_tcp_stream_bridge(
                     let _ = session.send(Outbound::stream(b'x', id)).await;
                     break;
                 }
-                Ok(_) => {
-                    // A short read must not queue a whole chunk's capacity.
-                    chunk.shrink_to_fit();
+                Ok(n) => {
+                    let chunk = slab.split_to(n).freeze();
                     let data = Outbound::stream(b'x', id).body(chunk);
                     if !session.send(data).await {
                         break;
@@ -1379,7 +1457,7 @@ fn spawn_udp_stream_bridge(
     session: Arc<SessionShared>,
     id: u16,
     inbound_tx: mpsc::Sender<Bytes>,
-    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+    mut outbound_rx: mpsc::Receiver<Bytes>,
     write_ready: Arc<Notify>,
     in_rx: mpsc::Receiver<StreamInbound>,
 ) {
@@ -1501,8 +1579,12 @@ fn spawn_stdin_reader(
     let (stopped, stop) = io::pipe()?;
     let thread = std::thread::spawn(move || {
         let file = std::fs::File::from(fd);
-        let mut buf = [0_u8; 4096];
+        let mut slab = bytes::BytesMut::with_capacity(64 * 1024);
         while credit_rx.blocking_recv().is_some() {
+            if slab.capacity() < 4096 {
+                slab.reserve(64 * 1024);
+            }
+            slab.resize(4096, 0);
             let len = loop {
                 let mut fds = [
                     PollFd::new(file.as_fd(), PollFlags::POLLIN),
@@ -1521,7 +1603,7 @@ fn spawn_stdin_reader(
                 if fds[1].any().unwrap_or(true) {
                     return;
                 }
-                match (&file).read(&mut buf) {
+                match (&file).read(&mut slab[..4096]) {
                     Ok(len) => break len,
                     Err(err)
                         if matches!(
@@ -1535,7 +1617,15 @@ fn spawn_stdin_reader(
                 }
             };
             // An empty frame is end of input.
-            let data = Outbound::tag(b'd').body(buf[..len].to_vec());
+            let body = if len == 0 {
+                slab.clear();
+                Bytes::new()
+            } else {
+                let frozen = slab.split_to(len).freeze();
+                slab.clear();
+                frozen
+            };
+            let data = Outbound::tag(b'd').body(body);
             if frame_tx.blocking_send(data).is_err() || len == 0 {
                 return;
             }
@@ -1544,10 +1634,7 @@ fn spawn_stdin_reader(
     Ok(StdinReader { stop, thread })
 }
 
-fn spawn_stdout_writer(
-    fd: OwnedFd,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-) -> std::thread::JoinHandle<()> {
+fn spawn_stdout_writer(fd: OwnedFd, mut rx: mpsc::Receiver<Bytes>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let file = std::fs::File::from(fd);
         while let Some(chunk) = rx.blocking_recv() {
@@ -1642,7 +1729,7 @@ pub async fn run_remote_session(request: RemoteSession) -> io::Result<i32> {
 
     // Configure supervisor: CA cert ('T'), optional clock pause ('P'), initial
     // safe read prefixes ('K'), then start command ('C') or SFTP ('S').
-    let trust = Outbound::tag(b'T').body(ca.cert_pem.into_bytes());
+    let trust = Outbound::tag(b'T').body(Bytes::from(ca.cert_pem));
     write_frame(&mut stdin, &trust).await?;
     if std::env::var_os("AGENT_SANDBOX_REMOTE_PAUSE_CLOCK").is_some_and(|v| v == "1") {
         write_frame(&mut stdin, &Outbound::tag(b'P')).await?;
@@ -1654,11 +1741,11 @@ pub async fn run_remote_session(request: RemoteSession) -> io::Result<i32> {
         initial_snapshot.nix_store_read_allowed,
     );
     if !prefixes.is_empty() {
-        write_frame(&mut stdin, &Outbound::tag(b'K').body(prefixes)).await?;
+        write_frame(&mut stdin, &Outbound::tag(b'K').body(Bytes::from(prefixes))).await?;
     }
     let start = match parsed.operation {
         Operation::Sftp => Outbound::tag(b'S'),
-        Operation::Exec => Outbound::tag(b'C').body(parsed.command),
+        Operation::Exec => Outbound::tag(b'C').body(Bytes::from(parsed.command)),
     };
     write_frame(&mut stdin, &start).await?;
 
@@ -1702,7 +1789,7 @@ pub async fn run_remote_session(request: RemoteSession) -> io::Result<i32> {
 
     let (stdin_credit_tx, stdin_credit_rx) = mpsc::channel::<()>(16);
     let stdin_reader = spawn_stdin_reader(stdin_fd, stdin_credit_rx, session.frame_tx.clone())?;
-    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Bytes>(64);
     let stdout_writer = spawn_stdout_writer(stdout_fd, stdout_rx);
 
     // Forward signals from ssh-front (SIGINT/SIGTERM/SIGHUP), and end the
@@ -1762,6 +1849,7 @@ pub async fn run_remote_session(request: RemoteSession) -> io::Result<i32> {
         session: &session,
         proxy_ctx: &proxy_ctx,
         stdout: &mut stdout,
+        read_slab: bytes::BytesMut::with_capacity(64 * 1024),
         stdout_tx: &stdout_tx,
         stdin_credit_tx: &stdin_credit_tx,
     };
@@ -1824,20 +1912,22 @@ struct FrameLoop<'a> {
     session: &'a Arc<SessionShared>,
     proxy_ctx: &'a Arc<RemoteSessionContext>,
     stdout: &'a mut ChildStdout,
-    stdout_tx: &'a mpsc::Sender<Vec<u8>>,
+    read_slab: bytes::BytesMut,
+    stdout_tx: &'a mpsc::Sender<Bytes>,
     stdin_credit_tx: &'a mpsc::Sender<()>,
 }
 
 impl FrameLoop<'_> {
     async fn run(&mut self) -> io::Result<()> {
-        while let Some(frame) = read_frame(self.stdout).await? {
+        while let Some(frame) = read_frame(self.stdout, &mut self.read_slab).await? {
             let Some(frame) = self.dispatch_bg(frame).await else {
                 continue;
             };
             match frame.kind {
                 b'q' => self.handle_proxy_freeze_review(&frame.payload).await?,
                 b'r' | b'w' | b'b' | b'l' | b'R' | b'W' | b'B' => {
-                    self.handle_path_decision(frame.kind, frame.payload).await?;
+                    self.handle_path_decision(frame.kind, frame.payload.into_vec())
+                        .await?;
                 }
                 b'c' | b'u' | b't' => {
                     self.handle_connect_decision(frame.kind, &frame.payload)
@@ -1856,7 +1946,12 @@ impl FrameLoop<'_> {
         let p = &frame.payload;
         match frame.kind {
             b'o' => {
-                if self.stdout_tx.send(frame.payload).await.is_err() {
+                if self
+                    .stdout_tx
+                    .send(frame.payload.into_bytes())
+                    .await
+                    .is_err()
+                {
                     // The caller closed its stdout: nothing can reach it.
                     self.session.end(SessionEnd::Abandoned);
                 }
@@ -1898,7 +1993,7 @@ impl FrameLoop<'_> {
                     let msg = if is_eof {
                         StreamInbound::Eof
                     } else {
-                        StreamInbound::Data(StreamData(frame.payload))
+                        StreamInbound::Data(StreamData(frame.payload.into_bytes()))
                     };
                     let _ = tx.send(msg).await;
                 }
@@ -1919,7 +2014,7 @@ impl FrameLoop<'_> {
             ));
         }
         loop {
-            let frame = read_frame(self.stdout)
+            let frame = read_frame(self.stdout, &mut self.read_slab)
                 .await?
                 .ok_or_else(|| eof("supervisor closed while freezing"))?;
             if frame.kind == b'f' {
@@ -2073,10 +2168,11 @@ impl FrameLoop<'_> {
             review: None,
         };
         let policy = session.policy.lock().await;
-        if policy
-            .group_deny
-            .denies_direct(destination.ip(), destination.port(), &names.all())
-        {
+        if policy.group_deny.denies_direct_iter(
+            destination.ip(),
+            destination.port(),
+            &names.all_iter(),
+        ) {
             drop(policy);
             self.session.reply_bool(false).await;
             return Ok(());

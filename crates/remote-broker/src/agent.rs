@@ -177,24 +177,28 @@ pub fn parse_signature_purpose(
     Ok(SignaturePurpose::UserAuth)
 }
 
-async fn read_packet(stream: &mut UnixStream, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+async fn read_packet_into(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    buf: &mut Vec<u8>,
+) -> io::Result<bool> {
     let mut header = [0_u8; 4];
     match tokio::time::timeout(timeout, stream.read_exact(&mut header)).await {
         Ok(Ok(_)) => {}
-        Ok(Err(err)) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Ok(Err(err)) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
         Ok(Err(err)) => return Err(err),
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(false),
     }
     let len = usize::try_from(u32::from_be_bytes(header))
         .map_err(|_| invalid_data("invalid agent packet length"))?;
     if len == 0 || len > MAX_AGENT_PACKET {
         return Err(invalid_data("agent packet out of bounds"));
     }
-    let mut body = vec![0_u8; len];
-    tokio::time::timeout(timeout, stream.read_exact(&mut body))
+    buf.resize(len, 0);
+    tokio::time::timeout(timeout, stream.read_exact(buf))
         .await
         .map_err(|_| timed_out("agent packet read timed out"))??;
-    Ok(Some(body))
+    Ok(true)
 }
 
 async fn write_packet(stream: &mut UnixStream, body: &[u8]) -> io::Result<()> {
@@ -210,15 +214,16 @@ async fn upstream_exchange(agent_sock: &str, request: &[u8]) -> io::Result<Vec<u
     tokio::time::timeout(UPSTREAM_IO_TIMEOUT, write_packet(&mut upstream, request))
         .await
         .map_err(|_| timed_out("upstream ssh-agent write timed out"))??;
-    read_packet(&mut upstream, UPSTREAM_IO_TIMEOUT)
-        .await?
-        .ok_or_else(|| eof("upstream ssh-agent closed"))
+    let mut body = Vec::new();
+    if !read_packet_into(&mut upstream, UPSTREAM_IO_TIMEOUT, &mut body).await? {
+        return Err(eof("upstream ssh-agent closed"));
+    }
+    Ok(body)
 }
 
 struct VisibleIdentity<'a> {
     blob: &'a [u8],
     comment: &'a [u8],
-    fingerprint: String,
 }
 
 /// The upstream agent's identities answer, empty when it cannot be listed.
@@ -244,7 +249,7 @@ fn visible_identities<'a>(
     let Some(count) = r.read_u32() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(count.min(64) as usize);
     for _ in 0..count.min(4096) {
         let (Some(blob), Some(comment)) = (r.read_string(), r.read_string()) else {
             break;
@@ -252,13 +257,8 @@ fn visible_identities<'a>(
         if key_algorithm(blob).is_none_or(|alg| alg.contains("-cert-")) {
             continue;
         }
-        let fingerprint = key_fingerprint(blob);
-        if !custody.contains(&fingerprint) {
-            out.push(VisibleIdentity {
-                blob,
-                comment,
-                fingerprint,
-            });
+        if !custody.contains(&key_fingerprint(blob)) {
+            out.push(VisibleIdentity { blob, comment });
         }
     }
     out
@@ -270,7 +270,14 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn encode_identities_answer(identities: &[VisibleIdentity<'_>]) -> Vec<u8> {
-    let mut out = vec![SSH_AGENT_IDENTITIES_ANSWER];
+    let size = 1
+        + 4
+        + identities
+            .iter()
+            .map(|id| 4 + id.blob.len() + 4 + id.comment.len())
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(size);
+    out.push(SSH_AGENT_IDENTITIES_ANSWER);
     out.extend_from_slice(
         &u32::try_from(identities.len())
             .unwrap_or(u32::MAX)
@@ -294,6 +301,32 @@ async fn resolve_caller_inventory(
     cache.resolve(env, groups).await
 }
 
+fn find_visible_identity(
+    answer: &[u8],
+    custody: &BTreeSet<String>,
+    target_blob: &[u8],
+) -> Option<String> {
+    let mut r = WireReader::new(answer);
+    if r.read_u8() != Some(SSH_AGENT_IDENTITIES_ANSWER) {
+        return None;
+    }
+    let count = r.read_u32()?;
+    for _ in 0..count.min(4096) {
+        let (Some(blob), Some(_comment)) = (r.read_string(), r.read_string()) else {
+            break;
+        };
+        if blob != target_blob {
+            continue;
+        }
+        if key_algorithm(blob).is_none_or(|alg| alg.contains("-cert-")) {
+            return None;
+        }
+        let fingerprint = key_fingerprint(blob);
+        return (!custody.contains(&fingerprint)).then_some(fingerprint);
+    }
+    None
+}
+
 /// Serve one sandboxed client connection on `agent.sock`.
 pub async fn serve_agent_connection(
     mut stream: UnixStream,
@@ -302,34 +335,40 @@ pub async fn serve_agent_connection(
     policyd: &PolicydClient,
     inventory_cache: &InventoryCache,
 ) {
+    let mut packet = Vec::new();
     loop {
-        let packet = match read_packet(&mut stream, AGENT_IDLE_TIMEOUT).await {
-            Ok(Some(packet)) => packet,
-            Ok(None) => return,
+        if packet.capacity() > 64 * 1024 {
+            packet.shrink_to(64 * 1024);
+        }
+        match read_packet_into(&mut stream, AGENT_IDLE_TIMEOUT, &mut packet).await {
+            Ok(true) => {}
+            Ok(false) => return,
             Err(err) => {
                 debug!(%err, pid = caller.pid, "agent client read error");
                 return;
             }
-        };
+        }
         if !caller.is_alive() {
             return;
         }
-        let reply = match packet[0] {
+        let reply: Cow<'static, [u8]> = match packet[0] {
             SSH_AGENTC_REQUEST_IDENTITIES if packet.len() == 1 => {
                 match resolve_caller_inventory(env, policyd, inventory_cache, &caller).await {
                     Ok(inv) => {
                         let answer = list_identities(&inv).await;
-                        encode_identities_answer(&visible_identities(&answer, &inv.keys))
+                        Cow::Owned(encode_identities_answer(&visible_identities(
+                            &answer, &inv.keys,
+                        )))
                     }
-                    Err(_) => vec![SSH_AGENT_FAILURE],
+                    Err(_) => Cow::Borrowed(&[SSH_AGENT_FAILURE]),
                 }
             }
             SSH_AGENTC_SIGN_REQUEST => {
                 try_sign_request(&packet, &caller, env, policyd, inventory_cache)
                     .await
-                    .unwrap_or_else(|| vec![SSH_AGENT_FAILURE])
+                    .map_or(Cow::Borrowed(&[SSH_AGENT_FAILURE]), Cow::Owned)
             }
-            _ => vec![SSH_AGENT_FAILURE],
+            _ => Cow::Borrowed(&[SSH_AGENT_FAILURE]),
         };
         if write_packet(&mut stream, &reply).await.is_err() {
             return;
@@ -358,9 +397,7 @@ async fn try_sign_request(
         .await
         .ok()?;
     let answer = list_identities(&inv_before).await;
-    let identity = visible_identities(&answer, &inv_before.keys)
-        .into_iter()
-        .find(|id| id.blob == key_blob)?;
+    let fingerprint = find_visible_identity(&answer, &inv_before.keys, key_blob)?;
 
     let namespace = match purpose {
         SignaturePurpose::UserAuth => None,
@@ -371,7 +408,7 @@ async fn try_sign_request(
         operation: None,
         access: Some(Access::Key {
             key: KeyUse {
-                fingerprint: identity.fingerprint.clone(),
+                fingerprint: fingerprint.clone(),
                 namespace,
             },
         }),
@@ -387,7 +424,7 @@ async fn try_sign_request(
     let inv_after = resolve_caller_inventory(env, policyd, inventory_cache, caller)
         .await
         .ok()?;
-    if inv_after.keys.contains(&identity.fingerprint) {
+    if inv_after.keys.contains(&fingerprint) {
         return None;
     }
     upstream_exchange(inv_after.filter_agent.as_deref()?, packet)

@@ -188,9 +188,27 @@ impl GroupDenySet {
         self.rules.denies_access(access)
     }
 
-    /// Whether a direct TCP/UDP endpoint is denied by `group_deny`.
+    /// Whether a direct TCP/UDP endpoint is denied by `group_deny`, given an
+    /// iterator of DNS names.
     #[must_use]
-    pub fn denies_direct(&self, ip: std::net::IpAddr, port: u16, names: &[String]) -> bool {
-        self.rules.denies_direct(ip, port, names)
+    pub fn denies_direct_iter<'a>(
+        &self,
+        ip: std::net::IpAddr,
+        port: u16,
+        names: &(impl Iterator<Item = &'a str> + Clone),
+    ) -> bool {
+        self.rules.denies_direct_iter(ip, port, names)
+    }
+
+    /// Whether an HTTP request is denied by `group_deny`, given an iterator of
+    /// DNS names.
+    #[must_use]
+    pub fn denies_http_iter<'a>(
+        &self,
+        request: &agent_sandbox_core::HttpRequest,
+        ip: std::net::IpAddr,
+        names: &(impl Iterator<Item = &'a str> + Clone),
+    ) -> bool {
+        self.rules.denies_http_iter(request, ip, names)
     }
 }

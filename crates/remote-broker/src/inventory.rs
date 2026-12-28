@@ -578,15 +578,30 @@ pub async fn resolve_ssh_config(
         })
         .collect();
 
-    cfg.settings = stdout
-        .lines()
+    let mut settings = String::with_capacity(stdout.len());
+    for line in stdout.lines() {
         // The alias itself, and the socket path the broker overrides.
-        .filter(|line| !line.starts_with("host ") && !line.starts_with("controlpath "))
-        .collect::<Vec<_>>()
-        .join("\n");
+        if line.starts_with("host ") || line.starts_with("controlpath ") {
+            continue;
+        }
+        if !settings.is_empty() {
+            settings.push('\n');
+        }
+        settings.push_str(line);
+    }
+    cfg.settings = settings;
     // As long as OpenSSH's `%C`, and like it short enough for a socket path.
-    cfg.master = sha256_hex(format!("{alias}\n{stdout}").as_bytes());
-    cfg.master.truncate(40);
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(alias.as_bytes());
+    ctx.update(b"\n");
+    ctx.update(stdout.as_bytes());
+    let digest = ctx.finish();
+    let mut master = String::with_capacity(40);
+    for byte in &digest.as_ref()[..20] {
+        use std::fmt::Write as _;
+        let _ = write!(master, "{byte:02x}");
+    }
+    cfg.master = master;
 
     if cfg.target.hostname.is_empty() {
         return Err(io::Error::other("ssh -G missing hostname"));
