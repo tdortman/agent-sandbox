@@ -1,8 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
-  ...
+  self,
 }:
 let
   boot = ''
@@ -26,7 +25,7 @@ let
           environment.AGENT_SANDBOX_TEST_GENERATION = "changed";
         });
   };
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   helpers = ''
     import shlex
 
@@ -93,6 +92,39 @@ let
     curl_exec("--fail", "--silent", "--show-error", "--max-time", "15", "http://169.254.100.1:8008/unlisted", expect_success=False)
 
   '';
+  # One VM check running the named parts' scenarios in order on one boot.
+  # Parts must agree on `plain`, which changes the node; `requests` adds the
+  # origins and rules of proxy-requests.nix on top of it. `switch` only adds
+  # a specialisation that the keepalive part switches to at runtime, so a
+  # part that needs it goes last.
+  mkCheck =
+    name: partNames:
+    let
+      has = flag: lib.any (p: p.${flag} or false) selected;
+      plain = has "plain";
+      selected = map (n: (requestParts // parts).${n}) partNames;
+    in
+    assert lib.assertMsg (lib.all (
+      p: (p.plain or false) == plain
+    ) selected) "e2e-proxy-http-${name}: parts have different node configs";
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-proxy-http-${name}";
+
+      nodes.proxy.imports = [
+        e2e.proxyNode
+      ]
+      ++ lib.optional plain plainOrigins
+      ++ lib.optional (has "requests") (requests.nodeModule e2e.tlsFixture)
+      ++ lib.optional (has "switch") changedProxy
+      ++ lib.concatMap (p: lib.optional (p ? nodeModule) p.nodeModule) selected;
+
+      testScript = lib.concatStringsSep "\n" (
+        [ ready ]
+        ++ lib.optional plain readyPlain
+        ++ lib.optional (has "requests") requests.ready
+        ++ map (p: p.script) selected
+      );
+    });
   parts = {
     conncap = {
       plain = true;
@@ -524,7 +556,7 @@ let
       requests = true;
     }
   ) requests.parts;
-  requests = import ./proxy-requests.nix { inherit lib pkgs; };
+  requests = import ./_proxy-requests.nix { inherit lib pkgs; };
   startupScenarios = ''
     # Transparent HTTP(S) policy: exercise the allow, deny, TLS, and
     # streaming contracts through the transparent proxy.
@@ -646,40 +678,37 @@ let
     proxy.succeed(command("rm", "-f", user_policy))
     proxy.wait_until_succeeds(curl_allowed, timeout=30)
   '';
+
 in
 {
-  # One VM check running the named parts' scenarios in order on one boot.
-  # Parts must agree on `plain`, which changes the node; `requests` adds the
-  # origins and rules of proxy-requests.nix on top of it. `switch` only adds
-  # a specialisation that the keepalive part switches to at runtime, so a
-  # part that needs it goes last.
-  mkCheck =
-    name: partNames:
-    let
-      has = flag: lib.any (p: p.${flag} or false) selected;
-      plain = has "plain";
-      selected = map (n: (requestParts // parts).${n}) partNames;
-    in
-    assert lib.assertMsg (lib.all (
-      p: (p.plain or false) == plain
-    ) selected) "e2e-proxy-http-${name}: parts have different node configs";
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-proxy-http-${name}";
-      node.specialArgs = { inherit inputs; };
+  e2e-proxy-http-plain = mkCheck "plain" [
+    "conncap"
+    "dial"
+    "dns-churn"
+    "halfclose"
+    "leading-crlf"
+    "methods"
+    "reused-port"
+  ];
 
-      nodes.proxy.imports = [
-        e2e.proxyNode
-      ]
-      ++ lib.optional plain plainOrigins
-      ++ lib.optional (has "requests") (requests.nodeModule e2e.tlsFixture)
-      ++ lib.optional (has "switch") changedProxy
-      ++ lib.concatMap (p: lib.optional (p ? nodeModule) p.nodeModule) selected;
+  e2e-proxy-http-policy = mkCheck "policy" [
+    "policy"
+    "startup"
+    "verdictcache"
+    "keepalive"
+  ];
 
-      testScript = lib.concatStringsSep "\n" (
-        [ ready ]
-        ++ lib.optional plain readyPlain
-        ++ lib.optional (has "requests") requests.ready
-        ++ map (p: p.script) selected
-      );
-    });
+  e2e-proxy-http-prompts = mkCheck "prompts" [
+    "promptshare"
+  ];
+
+  e2e-proxy-http-requests = mkCheck "requests" [
+    "authority"
+    "garbage"
+    "mtls"
+    "paths"
+    "reuse"
+    "tunnels"
+    "websocket"
+  ];
 }

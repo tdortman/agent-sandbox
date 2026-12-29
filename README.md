@@ -55,7 +55,7 @@ A pre-push hook checks, builds, and publishes the package to Cachix on pushes to
 }
 ```
 
-To gate sudo, set `agent-sandbox.sudoPolicy = "approve"`. On headless systems, set `agent-sandbox.policy.uiBackend = "none"`. The full option reference lives in `nix/modules/nixos/agent-sandbox/agent-sandbox.nix`.
+To gate sudo, set `agent-sandbox.sudoPolicy = "approve"`. On headless systems, set `agent-sandbox.policy.uiBackend = "none"`. The full option reference lives in `nix/nixos/agent-sandbox.nix`.
 
 ## Packages with several executables
 

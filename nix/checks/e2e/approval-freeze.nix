@@ -1,10 +1,10 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   # Sandboxed client for the freeze scenarios. Every mode triggers one
   # approval prompt from inside its own sandbox (curl to an unlisted URL),
   # which freezes the whole scope until the host approves it.
@@ -155,6 +155,15 @@ let
     inherit url;
     methods = [ "GET" ];
   };
+  # The check `name` boots one VM, runs setup once, then each part's
+  # scenario in the order given.
+  mkCheck =
+    name: parts:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-approval-freeze-${name}";
+      nodes.approval = node;
+      testScript = setup + lib.concatMapStrings (part: scenarios.${part}) parts;
+    });
   node =
     _:
     lib.recursiveUpdate e2e.baseNode (
@@ -537,16 +546,22 @@ let
 
     wantedBy = [ "multi-user.target" ];
   };
+
 in
 {
-  # The check `name` boots one VM, runs setup once, then each part's
-  # scenario in the order given.
-  mkCheck =
-    name: parts:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-approval-freeze-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.approval = node;
-      testScript = setup + lib.concatMapStrings (part: scenarios.${part}) parts;
-    });
+  e2e-approval-freeze-keepalive = mkCheck "keepalive" [
+    "keepalive"
+    "idle"
+  ];
+
+  e2e-approval-freeze-prompt = mkCheck "prompt" [
+    "prompt"
+    "tls"
+  ];
+
+  e2e-approval-freeze-readahead = mkCheck "readahead" [
+    "many"
+    "crowd"
+    "download"
+  ];
 }

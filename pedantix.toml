@@ -1,12 +1,6 @@
 [attrs]
-first = ["description", "outputs", "inputs", "snowfall", "src"]
-last = ["outputs-builder"]
-
-[[overrides]]
-path = "**.permittedInsecurePackages"
-lists.sort = true
+first = ["description", "outputs", "inputs"]
 
 [[overrides]]
 path = "**.modules.**"
 lists.sort = true
-

@@ -3,7 +3,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   inherit (e2e)
@@ -69,8 +69,8 @@ let
   '';
   dnsTcpQuery = pkgs.writeShellScriptBin "dns-tcp-query" "exec ${pkgs.python3}/bin/python3 ${dnsQueryPy} tcp \"$@\"";
   dnsUdpQuery = pkgs.writeShellScriptBin "dns-udp-query" "exec ${pkgs.python3}/bin/python3 ${dnsQueryPy} udp \"$@\"";
-  e2e = import ./common.nix {
-    inherit inputs lib pkgs;
+  e2e = import ./_common.nix {
+    inherit lib pkgs self;
   };
   echoService = socatAddress: {
     serviceConfig = {
@@ -128,6 +128,14 @@ let
         reply = sock.makefile("rb").read(6)
         print(f"tcp-after-junk rcode={reply[5] & 0xF}")
   '';
+  # `parts` run one after another on one VM boot, in the order given.
+  mkCheck =
+    name: parts:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-dns-attribution-${name}";
+      nodes.attribution = _: node;
+      testScript = preamble + lib.concatMapStrings (part: scenarios.${part} + "\n") parts;
+    });
   node = lib.recursiveUpdate baseNode {
     imports = [
       module
@@ -1018,15 +1026,30 @@ let
             udp.sendto(message, peer)
             time.sleep(0.05)
   '';
+
 in
 {
-  # `parts` run one after another on one VM boot, in the order given.
-  mkCheck =
-    name: parts:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-dns-attribution-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.attribution = _: node;
-      testScript = preamble + lib.concatMapStrings (part: scenarios.${part} + "\n") parts;
-    });
+  e2e-dns-attribution-bounds = mkCheck "bounds" [
+    "expiry"
+    "bypass"
+    "wire"
+    "outage"
+  ];
+
+  e2e-dns-attribution-flows = mkCheck "flows" [
+    "cross"
+    "verdict"
+    "sched"
+    "ambiguous"
+  ];
+
+  e2e-dns-attribution-names = mkCheck "names" [
+    "forged"
+    "forged-tcp"
+    "shared"
+    "hostile"
+    "many"
+    "multi"
+    "rawtcp"
+  ];
 }

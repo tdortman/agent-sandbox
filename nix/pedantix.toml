@@ -8,7 +8,6 @@ first = [
   "version",
   "src",
   "type",
-  "device",
   "imports",
   "options",
   "config",
@@ -17,24 +16,8 @@ first = [
   "example",
   "default",
   "defaultText",
-  "size",
-  "content",
-  "input",
-  "inputChannels",
-  "output",
-  "mutedInputs",
-  "appCategories",
-  "fallbackCategory",
 ]
 last = ["meta"]
-
-[[overrides]]
-path = "**.disko.**"
-attrs.first = ["device", "size"]
-
-[[overrides]]
-path = "**.fileSystems.**"
-attrs.first = ["fsType", "device", "options"]
 
 [[overrides]]
 path = "**.options.**"
@@ -57,10 +40,6 @@ attrs.first = [
 ]
 
 [[overrides]]
-path = "**.pipewire.**"
-attrs.first = ["name"]
-
-[[overrides]]
 path = "environment.systemPackages"
 lists.sort = true
 
@@ -78,18 +57,6 @@ lists.sort = true
 
 [[overrides]]
 path = "**.kernelModules"
-lists.sort = true
-
-[[overrides]]
-path = "**.networking.firewall.allowedTCPPorts"
-lists.sort = true
-
-[[overrides]]
-path = "**.networking.firewall.allowedUDPPorts"
-lists.sort = true
-
-[[overrides]]
-path = "**.allowedIPs"
 lists.sort = true
 
 [[overrides]]
@@ -117,27 +84,7 @@ path = "imports"
 lists.sort = true
 
 [[overrides]]
-path = "**.availableKernelModules"
-lists.sort = true
-
-[[overrides]]
-path = "**.blacklistedKernelModules"
-lists.sort = true
-
-[[overrides]]
-path = "**.audio.appCategories.**"
-lists.sort = true
-
-[[overrides]]
 path = "**.packages"
-lists.sort = true
-
-[[overrides]]
-path = "**.users.**.extraGroups"
-lists.sort = true
-
-[[overrides]]
-path = "**.programs.steam.extraCompatPackages"
 lists.sort = true
 
 [[overrides]]
@@ -145,23 +92,7 @@ path = "**.extraPackages"
 lists.sort = true
 
 [[overrides]]
-path = "**.spicetify.*"
-lists.sort = true
-
-[[overrides]]
-path = "**.drivers"
-lists.sort = true
-
-[[overrides]]
-path = "**.hardware.firmware"
-lists.sort = true
-
-[[overrides]]
 path = "**.paths"
-lists.sort = true
-
-[[overrides]]
-path = "**.extensions"
 lists.sort = true
 
 [[overrides]]

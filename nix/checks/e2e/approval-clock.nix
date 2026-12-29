@@ -12,13 +12,12 @@
 {
   lib,
   pkgs,
-  inputs,
-  ...
+  self,
 }:
 let
   inherit (e2e) proxyNode sandboxPkg;
-  e2e = import ./common.nix {
-    inherit inputs lib pkgs;
+  e2e = import ./_common.nix {
+    inherit lib pkgs self;
   };
   ioctlScript = ''
     # Host-side ioctl probes of the module's refusal rules. Each exits
@@ -196,7 +195,6 @@ let
     }:
     pkgs.testers.runNixOSTest (_: {
       inherit name;
-      node.specialArgs = { inherit inputs; };
 
       nodes.clock = lib.recursiveUpdate proxyNode {
         agent-sandbox.policy = {
@@ -460,7 +458,7 @@ in
 {
   # The ioctl probes rewind only namespaces they create themselves, so the
   # sandbox in the pause scenario keeps a fresh, unrewound time namespace.
-  pause = mkCheck {
+  e2e-approval-clock-pause = mkCheck {
     name = "e2e-approval-clock-pause";
     testScript = ioctlScript + pauseScript + wtCloseScript;
   };

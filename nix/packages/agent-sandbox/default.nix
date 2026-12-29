@@ -1,10 +1,9 @@
 {
   lib,
   cmake,
-  inputs,
   makeWrapper,
   pkgs,
-  ...
+  self,
 }:
 let
   buildInputPaths = [
@@ -76,7 +75,7 @@ let
 
     name = "agent-sandbox-qt-dialog";
   };
-  rust = (import "${inputs.self}/nix/lib/rust-toolchain.nix") { inherit pkgs; };
+  rust = import ../../lib/rust-toolchain.nix { inherit pkgs; };
   rustPkg = rust.rustPlatform.buildRustPackage {
     inherit (workspacePackage) version;
     inherit cargoLock postPatch src;
@@ -106,10 +105,10 @@ let
   src = builtins.path {
     filter =
       path: _type:
-      builtins.elem (builtins.head (lib.splitString "/" (lib.removePrefix "${toString inputs.self}/" (toString path)))) buildInputPaths;
+      builtins.elem (builtins.head (lib.splitString "/" (lib.removePrefix "${toString self}/" (toString path)))) buildInputPaths;
 
     name = "agent-sandbox-source";
-    path = inputs.self;
+    path = self;
   };
   supervisor =
     arch: cross:

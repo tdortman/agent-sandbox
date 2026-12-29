@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   inherit (e2e)
@@ -191,7 +191,7 @@ let
   # Every entry is owned by the sandbox user, so only the policy separates
   # them.
   dir = path: "d ${path} 0755 sandbox users -";
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   emptySection = {
     allow = [ ];
     deny = [ ];
@@ -442,6 +442,29 @@ let
     os.unlink(f"{RO}/memfd:probe (deleted)")
   '';
   link = path: target: "L ${path} - sandbox users - ${target}";
+  mkCheck =
+    name: parts:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-filesystem-${name}";
+      nodes.vm = node;
+
+      testScript = ''
+        import json
+        import shlex
+
+        def command(*args):
+            return shlex.join(str(arg) for arg in args)
+
+        def sh(script, *, expect_success=True):
+            check = vm.succeed if expect_success else vm.fail
+            return check(command("runuser", "-u", "sandbox", "--", "sandbox-mutation-bash", "-c", script), timeout=120)
+
+        start_all()
+        vm.wait_for_unit("multi-user.target")
+        vm.wait_for_unit("agent-sandbox-policy.service")
+        ${lib.concatMapStringsSep "\n" (part: scenarios.${part}.script) parts}
+      '';
+    });
   # Asks the fusermount3 shim to mount argv[1] and prints what it said.
   mountProbe = pkgs.writeText "mutation-mount-probe.py" ''
     import os
@@ -922,30 +945,18 @@ let
         thread.join()
     print(json.dumps(outcomes))
   '';
+
 in
 {
-  mkCheck =
-    name: parts:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-filesystem-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.vm = node;
-
-      testScript = ''
-        import json
-        import shlex
-
-        def command(*args):
-            return shlex.join(str(arg) for arg in args)
-
-        def sh(script, *, expect_success=True):
-            check = vm.succeed if expect_success else vm.fail
-            return check(command("runuser", "-u", "sandbox", "--", "sandbox-mutation-bash", "-c", script), timeout=120)
-
-        start_all()
-        vm.wait_for_unit("multi-user.target")
-        vm.wait_for_unit("agent-sandbox-policy.service")
-        ${lib.concatMapStringsSep "\n" (part: scenarios.${part}.script) parts}
-      '';
-    });
+  e2e-filesystem-mutation = mkCheck "mutation" [
+    "ends"
+    "aliases"
+    "races"
+    "mountpoints"
+    "descriptors"
+    "entries"
+    "selves"
+    "creates"
+    "swap"
+  ];
 }

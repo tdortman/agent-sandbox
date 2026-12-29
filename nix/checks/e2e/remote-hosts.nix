@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   benchmark = pkgs.writeText "benchmark.c" ''
@@ -300,7 +300,7 @@ let
     (devRule "open_read_write" "/dev/full")
   ];
   directRule = host: port: { inherit host port; };
-  e2e = import ../e2e/common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   fsRule = access: path: { inherit access path; };
   h3Origin =
     address: port: log:
@@ -326,6 +326,22 @@ let
         pass
     assert sent < 1 << 24, ("request line read without bound", sent)
   '';
+  mkCheck =
+    group: names:
+    let
+      node = builtins.head used;
+      used = lib.unique (map (name: parts.${name}.node) names);
+    in
+    assert lib.length used == 1;
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-remote-${group}";
+      nodes.machine = nodes.${node};
+
+      testScript = lib.concatStrings (
+        [ (preamble (if node == "hosts" then hostsHome else probeHome)) ]
+        ++ map (name: parts.${name}.script) names
+      );
+    });
   mkNode =
     {
       home,
@@ -1366,23 +1382,40 @@ let
          ControlPath ~/.ssh/mux-%C
       ''
     );
+
 in
 {
-  mkCheck =
-    group: names:
-    let
-      node = builtins.head used;
-      used = lib.unique (map (name: parts.${name}.node) names);
-    in
-    assert lib.length used == 1;
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-remote-${group}";
-      node.specialArgs = { inherit inputs; };
-      nodes.machine = nodes.${node};
+  e2e-remote-destinations = mkCheck "destinations" [
+    "arguments"
+    "keys"
+    "hung"
+    "aliases"
+    "denies"
+  ];
 
-      testScript = lib.concatStrings (
-        [ (preamble (if node == "hosts" then hostsHome else probeHome)) ]
-        ++ map (name: parts.${name}.script) names
-      );
-    });
+  e2e-remote-hosts = mkCheck "hosts" [
+    "custody"
+    "gitconfig"
+    "sleeper"
+  ];
+
+  e2e-remote-session = mkCheck "session" [
+    "prompts"
+    "transfer"
+    "teardown"
+    "names"
+    "custodyRequests"
+    "policies"
+    "quic"
+  ];
+
+  e2e-remote-supervisor = mkCheck "supervisor" [
+    "guards"
+    "kernel"
+    "blocking"
+    "signals"
+    "naming"
+    "lifetime"
+    "descriptors"
+  ];
 }

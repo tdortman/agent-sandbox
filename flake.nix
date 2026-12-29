@@ -1,70 +1,156 @@
 {
-
   description = "Policy stack and NixOS module for sandboxing programs";
 
   outputs =
-    inputs:
-    inputs.snowfall-lib.mkFlake {
-      inherit inputs;
-
-      snowfall = {
-        namespace = "agent-sandbox";
-        root = ./nix;
-      };
-
-      src = ./.;
-      alias.packages.default = "agent-sandbox";
-
-      overlays = [
-        inputs.rust-overlay.overlays.default
-      ];
-
-      supportedSystems = [
+    {
+      nixpkgs,
+      pedantix,
+      rust-overlay,
+      self,
+      treefmt-nix,
+    }:
+    let
+      inherit (nixpkgs) lib;
+      forAllSystems = lib.genAttrs [
         "x86_64-linux"
         "aarch64-linux"
       ];
-
-      outputs-builder =
-        channels:
+      homeModule = ./nix/home.nix;
+      mkChecks =
+        pkgs:
         let
-          treefmt = inputs.treefmt-nix.lib.evalModule channels.nixpkgs {
-            imports = [ inputs.pedantix.treefmtModules.default ];
+          checkArgs = {
+            inherit lib pkgs self;
+          };
+          e2eChecks = lib.concatMapAttrs (
+            name: type:
+            let
+              sub = ./nix/checks/e2e + "/${name}";
+            in
+            if lib.hasPrefix "_" name then
+              { }
+            else if
+              (type == "regular" && lib.hasSuffix ".nix" name)
+              || (type == "directory" && builtins.pathExists (sub + "/default.nix"))
+            then
+              import sub checkArgs
+            else
+              { }
+          ) (builtins.readDir ./nix/checks/e2e);
+          unitChecks = lib.concatMapAttrs (
+            name: type:
+            let
+              sub = ./nix/checks + "/${name}";
+            in
+            if lib.hasPrefix "_" name then
+              { }
+            else if type == "regular" && lib.hasSuffix ".nix" name then
+              { ${lib.removeSuffix ".nix" name} = import sub checkArgs; }
+            else if type == "directory" && builtins.pathExists (sub + "/default.nix") then
+              { ${name} = import sub checkArgs; }
+            else
+              { }
+          ) (builtins.readDir ./nix/checks);
+        in
+        unitChecks
+        // e2eChecks
+        // {
+          formatting = (mkTreefmt pkgs).config.build.check self;
+        };
+      mkPackages =
+        pkgs:
+        let
+          agent-sandbox = pkgs.callPackage ./nix/packages/agent-sandbox { inherit self; };
+          agent-sandbox-timens = pkgs.callPackage ./nix/packages/agent-sandbox-timens { };
+        in
+        {
+          inherit agent-sandbox agent-sandbox-timens;
+          default = agent-sandbox;
+        };
+      mkTreefmt =
+        pkgs:
+        treefmt-nix.lib.evalModule pkgs {
+          imports = [ pedantix.treefmtModules.default ];
 
-            programs = {
-              pedantix = {
-                enable = true;
+          programs = {
+            pedantix = {
+              enable = true;
 
-                settings = {
-                  attrs = {
-                    blank-lines = 1;
-                    blank-lines-mode = "multiline";
-                    flatten = true;
-                    merge = true;
-                    name-style = "identifier";
-                  };
-
-                  formatter = "nixfmt";
-                  inherit-placement = "front";
-                  inherits.name-style = "identifier";
-                  lets.name-style = "identifier";
-                  lists.sort = false;
+              settings = {
+                attrs = {
+                  blank-lines = 1;
+                  blank-lines-mode = "multiline";
+                  flatten = true;
+                  merge = true;
+                  name-style = "identifier";
                 };
-              };
 
-              # rustfmt.toml uses unstable options, so format with the nightly toolchain the build uses.
-              rustfmt = {
-                enable = true;
-                package = (import ./nix/lib/rust-toolchain.nix { pkgs = channels.nixpkgs; }).toolchain;
+                formatter = "nixfmt";
+                inherit-placement = "front";
+                inherits.name-style = "identifier";
+                lets.name-style = "identifier";
+                lists.sort = false;
               };
             };
 
-            projectRootFile = "flake.nix";
+            # rustfmt.toml uses unstable options, so format with the nightly toolchain the build uses.
+            rustfmt = {
+              enable = true;
+              package = (import ./nix/lib/rust-toolchain.nix { inherit pkgs; }).toolchain;
+            };
           };
-        in
-        {
-          checks.formatting = treefmt.config.build.check inputs.self;
-          formatter = treefmt.config.build.wrapper;
+
+          projectRootFile = "flake.nix";
         };
+      nixosModule = {
+        imports = [
+          ./nix/nixos
+          (
+            { pkgs, ... }:
+            {
+              _module.args.agentSandboxPkg =
+                lib.mkDefault
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.agent-sandbox;
+            }
+          )
+        ];
+
+        key = "agent-sandbox";
+      };
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ rust-overlay.overlays.default ];
+        };
+    in
+    {
+      checks = forAllSystems (system: mkChecks (pkgsFor system));
+
+      devShells = forAllSystems (system: {
+        default = import ./nix/shell.nix {
+          inherit lib;
+          pkgs = pkgsFor system;
+        };
+      });
+
+      formatter = forAllSystems (system: (mkTreefmt (pkgsFor system)).config.build.wrapper);
+
+      homeModules = {
+        agent-sandbox = homeModule;
+        default = homeModule;
+      };
+
+      nixosModules = {
+        agent-sandbox = nixosModule;
+        default = nixosModule;
+      };
+
+      overlays.default = final: _: {
+        inherit (self.packages.${final.stdenv.hostPlatform.system}) agent-sandbox agent-sandbox-timens;
+      };
+
+      packages = forAllSystems (system: mkPackages (pkgsFor system));
     };
 
   inputs = {
@@ -82,11 +168,6 @@
     rust-overlay = {
       inputs.nixpkgs.follows = "nixpkgs";
       url = "github:oxalica/rust-overlay";
-    };
-
-    snowfall-lib = {
-      inputs.nixpkgs.follows = "nixpkgs";
-      url = "github:anntnzrb/snowfall-lib";
     };
 
     treefmt-nix = {

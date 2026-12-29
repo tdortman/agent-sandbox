@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   inherit (e2e)
@@ -95,9 +95,9 @@ let
   # Short window: the derived client policy timeout is
   # approvalTimeout + min(approvalTimeout, 60) + 5 = 45 s.
   approvalTimeout = 20.0;
-  dialog = import ./dialog-answer.nix { inherit pkgs; };
-  e2e = import ./common.nix {
-    inherit inputs lib pkgs;
+  dialog = import ./_dialog-answer.nix { inherit pkgs; };
+  e2e = import ./_common.nix {
+    inherit lib pkgs self;
   };
   exactScript = ''
     # A path is saved exactly as offered or typed, spaces included: a typed
@@ -217,6 +217,20 @@ let
         );
       }
     );
+  mkCheck =
+    name: partNames:
+    let
+      node = parts.${builtins.head partNames}.node;
+      sameNode = builtins.all (part: parts.${part}.node == node) partNames;
+    in
+    assert lib.assertMsg sameNode "approval-queue group ${name} mixes nodes";
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-approval-queue-${name}";
+      nodes.${node} = nodeConfigs.${node};
+
+      testScript =
+        prelude + setups.${node} + lib.concatMapStringsSep "\n" (part: parts.${part}.body) partNames;
+    });
   nodeConfigs = {
     answers = resourceNode answeringConfig;
     heartbeat = heartbeatNode;
@@ -637,17 +651,20 @@ let
     "q4second"
   ];
 in
-name: partNames:
-let
-  node = parts.${builtins.head partNames}.node;
-  sameNode = builtins.all (part: parts.${part}.node == node) partNames;
-in
-assert lib.assertMsg sameNode "approval-queue group ${name} mixes nodes";
-pkgs.testers.runNixOSTest (_: {
-  name = "e2e-approval-queue-${name}";
-  node.specialArgs = { inherit inputs; };
-  nodes.${node} = nodeConfigs.${node};
+{
+  e2e-approval-queue-answers = mkCheck "answers" [
+    "answers"
+    "exact"
+    "ui-death"
+  ];
 
-  testScript =
-    prelude + setups.${node} + lib.concatMapStringsSep "\n" (part: parts.${part}.body) partNames;
-})
+  e2e-approval-queue-heartbeat = mkCheck "heartbeat" [ "heartbeat" ];
+
+  # coalesce runs last: it leaves the second sandbox's prompt pending, and the
+  # CLI cannot settle another sandbox's prompt.
+  e2e-approval-queue-queued = mkCheck "queued" [
+    "window"
+    "dialog"
+    "coalesce"
+  ];
+}

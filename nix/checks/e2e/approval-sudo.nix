@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   inherit (e2e)
@@ -12,7 +12,7 @@ let
     sudoDenyPackages
     sudoPolicy
     ;
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   # The sandbox side of the fuse scenario. Each phase holds its mount open
   # until the host has looked for it.
   fuseScript = ''
@@ -53,6 +53,38 @@ let
     test "$(cat "$D/fuse-bind-src/new")" = written
     finish_mount bind "$pid"
   '';
+  # Boots one VM for the group's parts, which must share a node, and runs
+  # their scripts in order.
+  mkCheck =
+    name: parts:
+    let
+      node = scenarios.${builtins.head parts}.node;
+      sameNode = builtins.all (part: scenarios.${part}.node == node) parts;
+    in
+    assert lib.assertMsg sameNode "approval-sudo group ${name} mixes nodes";
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-approval-sudo-${name}";
+      nodes.${node} = nodes.${node};
+
+      testScript = ''
+        import shlex
+
+        def sandbox_shell(node, package, script, *, expect_success=True):
+            # sudo refuses the driver's /tmp, which a sandbox has its own of.
+            line = f"cd /home/user/sandbox-cwd && runuser -u sandbox -- {package} -c {shlex.quote(script)}"
+            check = node.succeed if expect_success else node.fail
+            return check(line, timeout=60)
+
+        def run_unit(node, unit, cmd):
+            node.succeed(
+                f"systemd-run --unit={unit} --service-type=exec --working-directory=/home/user/sandbox-cwd "
+                f"--setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin runuser -u sandbox -- {cmd}"
+            )
+
+        start_all()
+        ${lib.concatMapStringsSep "\n" (part: scenarios.${part}.script) parts}
+      '';
+    });
   nodes = {
     sudo-approve =
       _:
@@ -283,39 +315,17 @@ let
       '';
     };
   };
+
 in
 {
-  # Boots one VM for the group's parts, which must share a node, and runs
-  # their scripts in order.
-  mkCheck =
-    name: parts:
-    let
-      node = scenarios.${builtins.head parts}.node;
-      sameNode = builtins.all (part: scenarios.${part}.node == node) parts;
-    in
-    assert lib.assertMsg sameNode "approval-sudo group ${name} mixes nodes";
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-approval-sudo-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.${node} = nodes.${node};
+  e2e-approval-sudo-approve = mkCheck "approve" [
+    "approve"
+    "approve-unlisted"
+    "approve-freeze"
+    "approve-cwd"
+    "approve-long"
+    "fuse"
+  ];
 
-      testScript = ''
-        import shlex
-
-        def sandbox_shell(node, package, script, *, expect_success=True):
-            # sudo refuses the driver's /tmp, which a sandbox has its own of.
-            line = f"cd /home/user/sandbox-cwd && runuser -u sandbox -- {package} -c {shlex.quote(script)}"
-            check = node.succeed if expect_success else node.fail
-            return check(line, timeout=60)
-
-        def run_unit(node, unit, cmd):
-            node.succeed(
-                f"systemd-run --unit={unit} --service-type=exec --working-directory=/home/user/sandbox-cwd "
-                f"--setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin runuser -u sandbox -- {cmd}"
-            )
-
-        start_all()
-        ${lib.concatMapStringsSep "\n" (part: scenarios.${part}.script) parts}
-      '';
-    });
+  e2e-approval-sudo-deny = mkCheck "deny" [ "deny" ];
 }

@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   # One backend for every port the test dials: the rogue's, the allowed
@@ -33,9 +33,16 @@ let
     done
     wait
   '';
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   expiringPort = 18202;
   gatePort = 18205;
+  mkCheck =
+    name: parts:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-sandbox-isolation-${name}";
+      nodes.isolation = if lib.elem "cache" parts then lib.recursiveUpdate node proxyModule else node;
+      testScript = preamble + lib.concatMapStringsSep "\n" (part: scenarios.${part}) parts;
+    });
   namedPort = 18209;
   # Every scenario runs against the same node: the daemon, the backends and
   # the helpers below. A check boots it once and runs its parts' scenarios in order.
@@ -688,14 +695,23 @@ let
         data, peer = sock.recvfrom(4096)
         sock.sendto(data, peer)
   '';
+
 in
 {
-  mkCheck =
-    name: parts:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-sandbox-isolation-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.isolation = if lib.elem "cache" parts then lib.recursiveUpdate node proxyModule else node;
-      testScript = preamble + lib.concatMapStringsSep "\n" (part: scenarios.${part}) parts;
-    });
+  e2e-sandbox-isolation-cache = mkCheck "cache" [
+    "cache"
+    "named"
+  ];
+
+  e2e-sandbox-isolation-policy = mkCheck "policy" [
+    "project"
+    "replay"
+    "session"
+    "pid"
+  ];
+
+  e2e-sandbox-isolation-scheduling = mkCheck "scheduling" [
+    "fairness"
+    "cap"
+  ];
 }

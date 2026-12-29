@@ -1,4 +1,8 @@
-{ pkgs, inputs, ... }:
+{
+  pkgs,
+  self,
+  ...
+}:
 let
   sgconfig = pkgs.writeText "no-tuple-type-sgconfig.yml" ''
     ruleDirs:
@@ -9,6 +13,6 @@ let
 in
 pkgs.runCommand "no-tuple-type" { nativeBuildInputs = [ pkgs.ast-grep ]; } ''
   ast-grep test --config ${sgconfig} --skip-snapshot-tests
-  ast-grep scan --config ${sgconfig} --report-style short ${inputs.self}/crates
+  ast-grep scan --config ${sgconfig} --report-style short ${self}/crates
   touch $out
 ''

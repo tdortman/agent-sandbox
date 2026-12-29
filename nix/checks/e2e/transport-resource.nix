@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   inherit (e2e)
@@ -209,11 +209,38 @@ let
     os.close(reader)
     print(subprocess.run(sys.argv[1:], stderr=writer, restore_signals=False).returncode)
   '';
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   emptySection = {
     allow = [ ];
     deny = [ ];
   };
+  mkCheck =
+    name: parts:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-transport-${name}";
+      nodes.resource = node;
+
+      testScript = ''
+        import json
+        import shlex
+
+        def command(*args):
+            return shlex.join(str(arg) for arg in args)
+
+        def sh(script, *, expect_success=True):
+            check = resource.succeed if expect_success else resource.fail
+            return check(command("runuser", "-u", "sandbox", "--", "sandbox-resource-bash", "-c", script), timeout=60)
+
+        start_all()
+        resource.wait_for_unit("multi-user.target")
+        resource.wait_for_unit("agent-sandbox-policy.service")
+        resource.wait_for_unit("user@1000.service")
+        resource.wait_for_unit("agent-sandbox-vm-resource-sinks.service")
+        for socket_path in ["${run}/echo.sock", "${run}/dgram-denied.sock", "/run/user/1000/agent-sandbox-test.sock"]:
+            resource.wait_until_succeeds(f"test -S {socket_path}")
+        ${lib.concatMapStringsSep "\n" (part: scenarios.${part}.script) parts}
+      '';
+    });
   node =
     _:
     lib.recursiveUpdate baseNode {
@@ -785,34 +812,18 @@ let
         results[name] = "ok" if libc.syscall(*args) >= 0 else errno.errorcode[ctypes.get_errno()]
     print(json.dumps(results))
   '';
+
 in
 {
-  mkCheck =
-    name: parts:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-transport-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.resource = node;
-
-      testScript = ''
-        import json
-        import shlex
-
-        def command(*args):
-            return shlex.join(str(arg) for arg in args)
-
-        def sh(script, *, expect_success=True):
-            check = resource.succeed if expect_success else resource.fail
-            return check(command("runuser", "-u", "sandbox", "--", "sandbox-resource-bash", "-c", script), timeout=60)
-
-        start_all()
-        resource.wait_for_unit("multi-user.target")
-        resource.wait_for_unit("agent-sandbox-policy.service")
-        resource.wait_for_unit("user@1000.service")
-        resource.wait_for_unit("agent-sandbox-vm-resource-sinks.service")
-        for socket_path in ["${run}/echo.sock", "${run}/dgram-denied.sock", "/run/user/1000/agent-sandbox-test.sock"]:
-            resource.wait_until_succeeds(f"test -S {socket_path}")
-        ${lib.concatMapStringsSep "\n" (part: scenarios.${part}.script) parts}
-      '';
-    });
+  e2e-transport-resource = mkCheck "resource" [
+    "gates"
+    "syscalls"
+    "ipc"
+    "datagram"
+    "aliases"
+    "terminals"
+    "swap"
+    "stderr"
+    "stderr-gone"
+  ];
 }

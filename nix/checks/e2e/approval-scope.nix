@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   # Every listener reads the client's line and answers `reached`.
@@ -20,7 +20,7 @@ let
       extraPkgs = e2e.commonExtraPkgs ++ [ pkgs.curl ];
     };
   device = "/dev/agent-sandbox-vm-scope-device";
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   fileNames = [
     "glob-a"
     "glob-b"
@@ -30,6 +30,13 @@ let
     "sibling"
   ];
   files = "/var/lib/agent-sandbox-test/scopes";
+  mkCheck =
+    name: parts:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-approval-scope-${name}";
+      nodes.approval = node;
+      testScript = preamble + lib.concatMapStringsSep "\n" (part: scenarios.${part}) parts;
+    });
   node = lib.recursiveUpdate e2e.baseNode {
     imports = [
       e2e.module
@@ -752,14 +759,21 @@ let
 
     ThreadingHTTPServer(("0.0.0.0", 8008), Handler).serve_forever()
   '';
+
 in
 {
-  mkCheck =
-    name: parts:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-approval-scope-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.approval = node;
-      testScript = preamble + lib.concatMapStringsSep "\n" (part: scenarios.${part}) parts;
-    });
+  e2e-approval-scope-rules = mkCheck "rules" [
+    "once"
+    "session"
+    "global"
+    "denies"
+    "broken"
+    "layers"
+    "session-deny"
+    "files"
+    "edited"
+    "keep"
+    "migrate"
+    "cwd"
+  ];
 }

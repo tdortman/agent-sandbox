@@ -1,7 +1,7 @@
 {
   lib,
   pkgs,
-  inputs,
+  self,
 }:
 let
   # Sends the control requests a sandbox must not reach on its policy socket.
@@ -68,8 +68,8 @@ let
         raise SystemExit("sandbox connected the host policy socket")
     print("control probe passed")
   '';
-  dialog = import ./dialog-answer.nix { inherit pkgs; };
-  e2e = import ./common.nix { inherit inputs lib pkgs; };
+  dialog = import ./_dialog-answer.nix { inherit pkgs; };
+  e2e = import ./_common.nix { inherit lib pkgs self; };
   # A second user's attempt to register a UI for someone else's sandbox
   # session on the host socket.
   foreignRegister = pkgs.writeText "agent-sandbox-vm-foreign-register.py" ''
@@ -103,6 +103,44 @@ let
     "/run/current-system/sw/../sw/bin/id"
     "/run/current-system/../../home/user/look/id"
   ];
+  mkCheck =
+    name: parts:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-control-plane-${name}";
+      nodes.control = node;
+      testScript = preamble + lib.concatMapStringsSep "\n" (part: scenarios.${part}) parts;
+    });
+  mkTrustCheck =
+    name:
+    pkgs.testers.runNixOSTest (_: {
+      name = "e2e-control-plane-${name}";
+
+      nodes.trust.imports = [
+        e2e.proxyNode
+        trustModule
+      ];
+
+      testScript =
+        trustPreamble
+        + lib.concatStrings (
+          map
+            (
+              part:
+              trustScenarios.${part}
+              + ''
+                with subtest("${part}"):
+                    scenario_${lib.replaceStrings [ "-" ] [ "_" ] part}()
+              ''
+            )
+            [
+              "ask"
+              "refuse"
+              "edit-and-copy"
+              "changed"
+              "created"
+            ]
+        );
+    });
   node = lib.recursiveUpdate e2e.baseNode {
     imports = [ e2e.module ];
 
@@ -1174,47 +1212,26 @@ let
           assert len(shown()) == before + 2 and pending() == [], pending()
     '';
   };
+
 in
 {
-  mkCheck =
-    name: parts:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-control-plane-${name}";
-      node.specialArgs = { inherit inputs; };
-      nodes.control = node;
-      testScript = preamble + lib.concatMapStringsSep "\n" (part: scenarios.${part}) parts;
-    });
+  e2e-control-plane-boundary = mkCheck "boundary" [
+    "sockets"
+    "foreign-uid"
+    "pid"
+    "self-grant"
+    "forged"
+    "symlinked"
+    "lookalike"
+    "deny-wins"
+    "sudo-scopes"
+    "line-limit"
+  ];
 
-  mkTrustCheck =
-    name:
-    pkgs.testers.runNixOSTest (_: {
-      name = "e2e-control-plane-${name}";
-      node.specialArgs = { inherit inputs; };
+  e2e-control-plane-grant = mkCheck "grant" [
+    "plant"
+    "confirm"
+  ];
 
-      nodes.trust.imports = [
-        e2e.proxyNode
-        trustModule
-      ];
-
-      testScript =
-        trustPreamble
-        + lib.concatStrings (
-          map
-            (
-              part:
-              trustScenarios.${part}
-              + ''
-                with subtest("${part}"):
-                    scenario_${lib.replaceStrings [ "-" ] [ "_" ] part}()
-              ''
-            )
-            [
-              "ask"
-              "refuse"
-              "edit-and-copy"
-              "changed"
-              "created"
-            ]
-        );
-    });
+  e2e-control-plane-trust = mkTrustCheck "trust";
 }
